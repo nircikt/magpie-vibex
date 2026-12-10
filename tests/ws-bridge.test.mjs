@@ -83,6 +83,9 @@ class FakeWS {
         this.emit({ type: "error", message: "boom from server" })
       } else if (FakeWS.script === "busy" && this.promptCount === 1) {
         this.emit({ type: "error", code: "SOURCE_TURN_RUNNING", message: "上一轮对话仍在进行中，请等本轮完成后再发送" })
+      } else if (FakeWS.script === "appdeleting") {
+        if (FakeWS.instances.length === 1) this.emit({ type: "error", message: "APP_DELETING" })
+        else this.runOkScript()
       }
       // hang / no-session：prompt 后不回任何帧，供 abort / 超时场景
     }
@@ -319,4 +322,54 @@ test("app 回合锁被占用（SOURCE_TURN_RUNNING）：不报错，等空闲重
   assert.equal(result.text, "可用")
   const prompts = FakeWS.instances[0].sent.filter((frame) => frame.type === "prompt")
   assert.ok(prompts.length >= 2, "被拒后必须重发 prompt")
+})
+
+test("APP_DELETING：丢 meta 缓存、重取新 app 并重试成功", async () => {
+  FakeWS.reset("appdeleting")
+  let gets = 0
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url).endsWith("/apps") && (init.method || "GET") === "GET") {
+      gets += 1
+      const app = gets === 1 ? META : { ...META, app_id: "app-2" }
+      return new Response(JSON.stringify({ apps: [app] }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ app_id: "app-2" }), { status: 200 })
+  }
+  const result = await codingChat({
+    token: `${TOKEN}.deleting`,
+    messages: [{ role: "user", content: "只回复两个字：可用" }],
+    timeoutMs: 8000,
+    WebSocketImpl: FakeWS,
+    fetchImpl
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.text, "可用")
+  assert.ok(FakeWS.instances.length >= 2, "必须用新 app 重连重试")
+})
+
+test("账号下没有 app：自动创建默认项目后再对话", async () => {
+  FakeWS.reset("ok")
+  let gets = 0
+  let created = 0
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method || "GET"
+    if (String(url).endsWith("/apps") && method === "GET") {
+      gets += 1
+      return new Response(JSON.stringify({ apps: gets === 1 ? [] : [META] }), { status: 200 })
+    }
+    if (String(url).endsWith("/apps") && method === "POST") {
+      created += 1
+      return new Response(JSON.stringify({ app_id: "app-new" }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ code: 0 }), { status: 200 })
+  }
+  const result = await codingChat({
+    token: `${TOKEN}.autocreate`,
+    messages: [{ role: "user", content: "只回复两个字：可用" }],
+    timeoutMs: 8000,
+    WebSocketImpl: FakeWS,
+    fetchImpl
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(created, 1, "必须自动创建一次项目")
 })

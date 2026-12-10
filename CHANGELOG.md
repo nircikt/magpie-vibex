@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 1.1.4 — 2026-12-10
+
+- **修 APP_DELETING 红条**：账号下旧 app 已被删除（GET /vc/api/apps 返回 `apps:[]`），但 metaCache 仍持有旧 app_id，所有免费模型都收到 `APP_DELETING`。1.1.4 遇 APP_DELETING/APP_NOT_FOUND 自动丢 meta 缓存、重取 app 并重试一次；账号下没有 app 时自动建默认 web 项目并 start，再继续对话；fetchAppMeta 跳过 status_cached 含 deleting 的项目。
+- 实测：旧 app 已删（apps:[]）→ POST /vc/api/apps 自动建新 app，含 host_ip/host_ports 完整 meta；测试 49/49（新增 APP_DELETING 缓存恢复、无 app 自动创建两条用例）。
+- **修测试假阳性**：流式不再先推空 role 帧（旧版 magpie test 3ms 假 ✓，实际 22.6s 后才取消）；首个真实 delta 到达才推 role 帧。
+- **修取消留尾巴**：abort/timeout 发 `{type:"cancel"}` 后留 400ms 再关连接（立刻 close 服务端来不及处理，上一轮继续跑、下一条撞回合锁）。
+- **修重复吐字**：流式已吐过 delta 后连接断了，不再整条重跑（旧版回退 attempt 会把答案完整再吐一遍），如实返回失败。
+- **修旧回合污染**：busy 等待期间到达的 `result` 帧一律丢弃（那是还在跑的旧回合的结果）；重发 prompt 时清空兜底文本累计；错误消息带 `(CODE)` 便于识别恢复条件；换 app 时清旧连接池条目。
+
 ## 1.1.3 — 2026-12-10
 
 - **修「上一轮对话仍在进行中」红条**（GUI 逐模型测试可见 `free-qwen-3.8-max 通过 OpenAI 协议没有响应：200 · 上一轮对话仍在进行中`）：上游 app 有**回合级锁**——上一轮还在生成时，下一条 prompt 会被 `SOURCE_TURN_RUNNING` / `SOURCE_SESSION_ACTIVE` 拒绝。旧版直接把这句当错误返回（GUI 显示红 ✗）；1.1.3 对齐官方网页客户端行为：**不报错，排队等待，每 2.5s 重发 prompt，收到 `source_turn_ready`/`done` 立即补发**，直到上一轮结束本轮正常执行。同时把「超时窗口」覆盖到整个等待期（timer 全局重置逻辑见 timeoutMs）。错误帧与 `result.is_error` 两种信封都识别。测试 47/47（新增 busy 重试用例）。

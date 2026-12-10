@@ -36,7 +36,7 @@ export async function fetchAppMeta({ token, fetchImpl, signal } = {}) {
       : Array.isArray(json)
         ? json
         : []
-  const app = apps[0]
+  const app = apps.find((entry) => entry && typeof entry === "object" && !/delet/iu.test(str(entry.status_cached || entry.status)))
   if (!app || typeof app !== "object") {
     return { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个" }
   }
@@ -81,6 +81,34 @@ export async function switchCodingModel({ token, appId, providerId, fetchImpl, s
     return { ok: false, error: describeError(result), reason: "http", status: result.status }
   }
   return { ok: true }
+}
+
+/**
+ * 账号下没有 app 时自动建一个默认 web 项目（免费通道的载体）。
+ * 实测 POST /vc/api/apps {name, app_type:"web"} 即返回完整 app（含 host_ip/host_ports）。
+ */
+export async function createDefaultApp({ token, fetchImpl, signal } = {}) {
+  const result = await request({
+    url: `${API}/apps`,
+    method: "POST",
+    headers: vibexHeaders(token, { "content-type": "application/json" }),
+    body: { name: "magpie-vibex", app_type: "web" },
+    fetchImpl,
+    signal
+  })
+  if (!result.ok) return { ok: false, error: describeError(result), reason: result.reason, status: result.status }
+  const app = result.json?.app_id ? result.json : result.json?.app || result.json?.data
+  if (!app?.app_id) return { ok: false, error: "自动创建项目失败：响应里没有 app_id", reason: "meta" }
+  // 建完顺手 start 容器（失败不致命：平台可能已自动拉起）
+  await request({
+    url: `${API}/apps/${encodeURIComponent(str(app.app_id))}/start`,
+    method: "POST",
+    headers: vibexHeaders(token, { "content-type": "application/json" }),
+    body: {},
+    fetchImpl,
+    signal
+  })
+  return { ok: true, appId: str(app.app_id) }
 }
 
 // OpenAI 风格 content：字符串或 [{type:"text",text}] 数组，其他块（图片等）忽略。
@@ -142,8 +170,9 @@ export function flattenMessages(messages) {
  */
 export async function runCodingPrompt(options = {}) {
   const first = await runOnce(options)
-  // 连接复用被服务端掐掉（closed/network）时，整条回退到全新连接再试一次
-  if (!first.ok && (first.reason === "closed" || first.reason === "network") && options.reuse !== false && typeof options.WebSocketImpl !== "function") {
+  // 连接复用被服务端掐掉（closed/network）时，整条回退到全新连接再试一次；
+  // 但本轮已吐过 delta 就不能整条重跑（会把完整答案再吐一遍），如实返回失败。
+  if (!first.ok && !first.deltasEmitted && (first.reason === "closed" || first.reason === "network") && options.reuse !== false && typeof options.WebSocketImpl !== "function") {
     return await runOnce({ ...options, reuse: false })
   }
   return first
@@ -226,6 +255,7 @@ async function runOnce({
     // 文案「上一轮对话仍在进行中」）。官方客户端的做法是排队等 source_turn_ready/done 再重发，这里照做。
     let busyWaiting = false
     let busyTimer = null
+    let cancelling = false
 
     const onAbort = () => cancelOut("已取消", "aborted")
 
@@ -259,6 +289,9 @@ async function runOnce({
     function finish(value) {
       if (settled) return
       settled = true
+      // 失败结果带上「本轮是否已吐过 delta」：供外层回退判断——已吐过就不能整条重跑
+      // （否则回退 attempt 会把完整答案再吐一遍，流式客户端看到重复全文）。
+      if (value && !value.ok && value.deltasEmitted === undefined) value.deltasEmitted = sawDelta
       // 复用连接且本轮成功：把连接连 ping 一起放回池子，供下一轮直接发 prompt
       const keepOpen = Boolean(poolable && reused && value?.ok && ws && ws.readyState === 1)
       cleanup({ keepOpen })
@@ -277,14 +310,21 @@ async function runOnce({
     }
 
     function cancelOut(error, reason) {
-      if (settled) return
+      if (settled || cancelling) return
+      cancelling = true
       send({ type: "cancel" })
-      finish({ ok: false, error, reason })
+      // 留 400ms 让服务端真正处理 cancel 再关连接：立刻 close 会让上一轮继续跑，
+      // 下一条请求撞 app 回合锁（SOURCE_TURN_RUNNING）。
+      const t = setTimeout(() => finish({ ok: false, error, reason }), 400)
+      if (t.unref) t.unref()
     }
 
     function sendPrompt() {
       if (promptSent || settled) return
       promptSent = true
+      // 兜底文本只认本轮 prompt 之后到达的 assistant 帧（busy 重发后旧值必须清掉）
+      assistantText = ""
+      lastAssistantText = ""
       if (settleTimer) {
         clearTimeout(settleTimer)
         settleTimer = null
@@ -355,6 +395,9 @@ async function runOnce({
         return
       }
       if (type === "result") {
+        // busy 等待期间到达的 result 属于还在跑的旧回合，绝不是本轮结果——直接丢弃，
+        // 否则会把旧答案当本轮返回（sawDelta=false 时兜底文本还是跨回合累计的旧值）。
+        if (busyWaiting) return
         if (event.is_error) {
           const errText = str(event.result) || "编码会话返回错误"
           if (errText.includes("上一轮对话仍在进行中")) {
@@ -400,7 +443,7 @@ async function runOnce({
           retryPromptSoon(2_500)
           return
         }
-        const value = { ok: false, error: message, reason: "server" }
+        const value = { ok: false, error: code && code !== message ? `${message} (${code})` : message, reason: "server" }
         if (message.includes("FREE_LLM")) value.hint = FREE_QUOTA_HINT
         finish(value)
         return
@@ -503,6 +546,17 @@ async function runOnce({
  */
 const META_TTL_MS = 5 * 60_000
 const metaCache = new Map()
+
+// 取 app meta；账号下没有 app 时自动建一个再取（免费通道必须有载体 app）。
+async function resolveAppMeta({ token, fetchImpl, signal }) {
+  let fetched = await fetchAppMeta({ token, fetchImpl, signal })
+  if (!fetched.ok && str(fetched.error).includes("没有 VibeX 项目")) {
+    const created = await createDefaultApp({ token, fetchImpl, signal })
+    if (!created.ok) return created
+    fetched = await fetchAppMeta({ token, fetchImpl, signal })
+  }
+  return fetched
+}
 export async function codingChat({
   token,
   messages,
@@ -521,7 +575,7 @@ export async function codingChat({
     if (hit && Date.now() - hit.at < META_TTL_MS) {
       appMeta = hit.meta
     } else {
-      const fetched = await fetchAppMeta({ token, fetchImpl, signal })
+      const fetched = await resolveAppMeta({ token, fetchImpl, signal })
       if (!fetched.ok) return { ok: false, error: fetched.error, reason: fetched.reason || "meta" }
       appMeta = fetched.meta
       metaCache.set(key, { meta: appMeta, at: Date.now() })
@@ -529,7 +583,8 @@ export async function codingChat({
   }
   const prompt = flattenMessages(messages)
   if (!prompt) return { ok: false, error: "messages 里没有可用的文本内容", reason: "input" }
-  return await runCodingPrompt({
+  const key = str(token).slice(-24)
+  let result = await runCodingPrompt({
     token,
     meta: appMeta,
     text: prompt,
@@ -540,4 +595,29 @@ export async function codingChat({
     WebSocketImpl,
     fetchImpl
   })
+  // 缓存里的 app 已被删除/正在删除（APP_DELETING / APP_NOT_FOUND）：丢缓存重取 app 再试一次。
+  // 实测 2026-12-10：旧 app 被删后 metaCache 仍指向它，所有免费模型红 ✗「APP_DELETING」。
+  if (!result.ok && /APP_DELETING|APP_NOT_FOUND/iu.test(str(result.error))) {
+    metaCache.delete(key)
+    const fresh = await resolveAppMeta({ token, fetchImpl, signal })
+    if (fresh.ok && str(fresh.meta.app_id) !== str(appMeta.app_id)) {
+      connectionPool.delete(poolKey(token, appMeta)) // 旧 app 的池条目作废
+      appMeta = fresh.meta
+      metaCache.set(key, { meta: appMeta, at: Date.now() })
+      result = await runCodingPrompt({
+        token,
+        meta: appMeta,
+        text: prompt,
+        providerId,
+        signal,
+        timeoutMs,
+        onDelta,
+        WebSocketImpl,
+        fetchImpl
+      })
+    } else if (!fresh.ok) {
+      result = { ok: false, error: fresh.error, reason: fresh.reason || "meta" }
+    }
+  }
+  return result
 }

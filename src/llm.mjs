@@ -356,10 +356,19 @@ function quotaHintResult(result) {
           }
         }
       }
-      push(chunk({ role: "assistant", content: "" }))
+      // 首帧 role 只在真正有内容时发：提前发空 role 帧会让 magpie provider test
+      // 在 3ms 内假 ✓（没等到任何模型输出就判通过），掩盖上游错误。
+      let roleSent = false
+      const sendRole = () => {
+        if (!roleSent) {
+          roleSent = true
+          push(chunk({ role: "assistant", content: "" }))
+        }
+      }
       ;(async () => {
         try {
           const onDelta = (piece) => {
+            sendRole()
             pushedBuffer += str(piece)
             push(chunk({ content: str(piece) }))
           }
@@ -376,6 +385,7 @@ function quotaHintResult(result) {
             debugLog("freeChatResult", { ok: true, ms: Date.now() - startedAt, textLen: str(result.text).length, deltaLen: pushedBuffer.length })
             const finalText = str(result.text)
             // 兜底路径（没有任何 delta）或补齐漏掉的尾巴
+            if (finalText) sendRole()
             if (finalText && !finalText.startsWith(pushedBuffer)) push(chunk({ content: finalText }))
             else if (finalText.length > pushedBuffer.length) push(chunk({ content: finalText.slice(pushedBuffer.length) }))
             push(chunk({}, "stop", { usage: openAiUsage(result.usage) }))
