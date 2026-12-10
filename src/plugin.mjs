@@ -40,7 +40,7 @@ export function createVibexPlugin(options = {}, fetchImpl) {
       icon: PROVIDER_ICON,
       maxConcurrency: MAX_CONCURRENCY,
       methods: methodsHook({ options: { ...options, rhApiKey: presetKey }, fetchImpl: doFetch }),
-      loader: createLoader({ region, fetchImpl: doFetch }),
+      loader: createLoader({ region, fetchImpl: doFetch, directory: options.directory, timeoutMs: options.timeoutMs }),
       usage: usageHook({ fetchImpl: doFetch })
     },
 

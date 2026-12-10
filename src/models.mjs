@@ -8,7 +8,7 @@ export const FREE_CODING_MODELS = [
   // 排序即 magpie「连接测试/默认探测」顺序：把实测最快的 DeepSeek 放第一，避免 23 秒探测超时
   { id: "free-deepseek-v4.1-flash", name: "Free·DeepSeek V4.1 Flash（0.5×）", context: 1_048_576, multiplier: 0.5 },
   { id: "free-qwen-3.8-flash-next", name: "Free·Qwen3.8 Flash Next（0.01×）", context: 262_144, multiplier: 0.01 },
-  { id: "free-glm-5.2", name: "Free·GLM 5.3 Flash（0.5×）", context: 1_048_576, multiplier: 0.5 },
+  { id: "free-glm-5.2", name: "Free·GLM 5.2（0.5×）", context: 1_048_576, multiplier: 0.5 }, // 上游 display_model 是 glm-5.3-flash：展示名与 id 对齐，避免「id 说 5.2、名字说 5.3」误导
   { id: "free-qwen-3.8-max", name: "Free·Qwen3.8 Max（2×）", context: 1_000_000, multiplier: 2 },
   { id: "free-doubao-2.1-pro", name: "Free·Doubao 2.1 Pro（1×）", context: 262_144, multiplier: 1, upstreamProviderId: "0" }
 ]

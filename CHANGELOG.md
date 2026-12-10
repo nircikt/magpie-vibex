@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## 1.1.10 — 2026-12-10
+
+- 本版含 1.1.9 的路由级修复（错误码分层 `freeErrorResult`、usage `name/resetsAt`、业务信封归一、role 宽限帧、池化/缓存等，详见 `docs/KNOWN_ISSUES.md` ⑯）与下列深层修复。
+- **C3 多账号隔离**：loader 以 `getAuth()` 账号记录为权威；会话/meta/连接池/切模型记录按账号指纹（userId，缺省取凭据 SHA-256 前 16 位）隔离，`vibex-session-<fp>.json` 分文件；旧全局会话仅在 userId/指纹一致时收养迁移；不同账号不再串令牌/串 key。
+- **C4 两阶段流**：流式在「首个真实 delta / 最终结果 / role 宽限帧」之前不提交 HTTP 200；握手/额度/超时失败改走真实状态码（429/404/403/503+kept/401/502）让网关正常 failover，已开始吐字节后才用 SSE error 帧；非流空文本 → 502 `empty_content`。
+- **H4 看门狗**：首字节看门狗（stream 120s / 非流 20s）、空闲看门狗 45s（只认真实 text delta 续期）、宿主 `options.timeoutMs` 经 `num()` 读入作硬总上限；修复 `onPromptSent` 引用未绑定 `options` 被 try/catch 吞掉（role 宽限帧此前实际从未触发）。
+- **H5 防双扣费**：prompt 已发出后连接中断（closed/network/1002）不再整条重跑，如实 503；只有 prompt 未发出时才回退全新连接。
+- **M2 连接池**：池/模型缓存/切模型记录挂 `globalThis.__magpieVibex*`（网关与 GUI 双份加载共享一套）；放回池即登记定时驱逐（TTL 4 分钟）、池容量封顶 4，空闲 WS 不再无主 ping。
+- **M5 会话文件**：tmp+rename 原子写（半截 JSON 不再砸掉有效会话），mode 0600。
+- **M6 拍平**：跳过 harness 注入消息（`Time sampled while preparing turn` / `<system-reminder` / `Elapsed since`），prompt 总长 60k 截断（system 与本轮问题优先，历史从最旧截）。
+- **M7 工具重试**：写工具（建/删项目、收藏、提交任务、改 key）只有鉴权层明确拒绝（`authRejected`）才刷新重跑；鉴权正则收窄为 `TOKEN_INVALID|TOKEN_MISSION|412`（去掉「已过期」误判）。
+- **M8 并发**：免费通道按「账号+app」串行闸门（排队上限 30s → 429）；app 回合锁 busy 等待独立上限 30s → 429。
+- **M12 凭据库缓存**：`plugin-auth.json`/会话文件读取走进程内缓存（命中 30s / 未命中 5s，mtime+size 失效），不再每请求读盘解析。
+- **L1–L4**：`free-glm-5.2` 展示名与 id 对齐；`registry-entry.json` name/version 与 package.json 同步；`keyPreview` 只留末 4 位；流式 `cancel()` → AbortController → 桥 signal（客户端取消真正停掉上游）。
+- 测试 50 → 63（新增隔离/两阶段流/空文本/看门狗/池驱逐/闸门/缓存/重试守卫/flatten 注入/usage 窗口等用例）。
+
 ## 1.1.8 — 2026-12-10
 
 - **修模型路由未激活**：`free-qwen-3.8-max` 上游代理未激活时报 `400 VIBEX_CODING_PROXY_MODEL_UNSUPPORTED`；现命中即用 PATCH llm-provider `llm_test:true` 激活一次再重试（实测激活一次后恢复可用）。新增回归测试（50/50）。

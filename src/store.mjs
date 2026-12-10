@@ -1,8 +1,9 @@
-import { readFileSync } from "node:fs"
+import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
 import { PROVIDER } from "./context.mjs"
+import { readJsonCached } from "./json-cache.mjs"
 import { readSession } from "./session.mjs"
 
 // 和 magpie 自己的凭据库对齐：Linux/mac 走 XDG_CONFIG_HOME，Windows 走 %USERPROFILE%\.config。
@@ -16,11 +17,9 @@ export function storePath(directory) {
 }
 
 export function readStore(directory) {
-  try {
-    return JSON.parse(readFileSync(storePath(directory), "utf8")) ?? {}
-  } catch {
-    return {}
-  }
+  // M12：进程内缓存（命中 30s / 未命中 5s，mtime+size 失效），不再每请求读盘解析
+  const parsed = readJsonCached(storePath(directory))
+  return parsed && typeof parsed === "object" ? parsed : {}
 }
 
 export function accountKeys(store = readStore()) {
@@ -49,16 +48,54 @@ export function readCredential(auth) {
   }
 }
 
-/** 当前登录的 VibeX 账号（多账号时取第一个）；插件会话缓存里的新令牌/新 key 覆盖账号库旧值 */
-export function currentCredential(directory) {
+/**
+ * 账号指纹（C3）：userId 优先（令牌轮换也不变），否则取凭据 SHA-256 前 16 位。
+ * 只用于分文件/分缓存，绝不进日志或返回值里的凭据字段。
+ */
+export function credentialFingerprint({ webToken, apiKey, userId } = {}) {
+  const uid = String(userId ?? "").trim().replace(/[^A-Za-z0-9_-]/gu, "")
+  if (uid) return uid
+  const seed = String(webToken || apiKey || "").trim()
+  if (!seed) return ""
+  return createHash("sha256").update(seed).digest("hex").slice(0, 16)
+}
+
+/**
+ * 按账号读会话（C3）：只认本账号指纹的分文件；分文件不存在时才考虑旧全局文件，
+ * 且仅当 userId 一致或凭据指纹一致才收养（升级迁移），绝不把别的账号的会话拿过来。
+ */
+export function accountSession(directory, credential = {}) {
+  const fp = credentialFingerprint(credential)
+  if (!fp) return { fingerprint: "", session: readSession(directory) }
+  let session = readSession(directory, fp)
+  if (!session.webToken && !session.apiKey && !session.userId) {
+    const legacy = readSession(directory)
+    const legacyUserId = String(legacy.userId ?? "")
+    const userId = String(credential.userId ?? "")
+    const legacyFp = credentialFingerprint({ webToken: legacy.webToken, apiKey: legacy.apiKey })
+    if ((legacyUserId && userId && legacyUserId === userId) || (legacyFp && legacyFp === fp)) {
+      session = legacy
+    }
+  }
+  return { fingerprint: fp, session }
+}
+
+/**
+ * 当前登录的 VibeX 账号。传 accountKey 时取指定账号（请求方账号是权威，C3）；
+ * 不传时取第一个（仅供无账号作用域的工具兜底）。会话缓存按账号指纹隔离，
+ * 同账号的新令牌/新 key 覆盖账号库旧值，跨账号绝不串。
+ */
+export function currentCredential(directory, accountKey) {
   const store = readStore(directory)
-  const key = accountKeys(store)[0]
-  const session = readSession(directory)
+  const keys = accountKeys(store)
+  const key = accountKey && keys.includes(accountKey) ? accountKey : keys[0]
   if (!key) {
     // 账号库还没写（例如刚装完插件），但会话缓存里已有可用凭据时也要能干活
+    const session = readSession(directory)
     if (!session.webToken && !session.apiKey) return null
     return {
       accountKey: PROVIDER,
+      fingerprint: "",
       webToken: String(session.webToken ?? ""),
       apiKey: String(session.apiKey ?? ""),
       userId: String(session.userId ?? ""),
@@ -71,6 +108,8 @@ export function currentCredential(directory) {
   const entry = store[key]
   if (!entry || typeof entry !== "object") return null
   const base = { accountKey: key, ...readCredential(entry) }
+  const { fingerprint, session } = accountSession(directory, base)
+  base.fingerprint = fingerprint
   const webToken = String(session.webToken ?? "").trim()
   const apiKey = String(session.apiKey ?? "").trim()
   if (webToken) base.webToken = webToken

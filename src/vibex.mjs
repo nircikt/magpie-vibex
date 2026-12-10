@@ -38,7 +38,9 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
       return { ok: true, reason: "ok", status: result.status, data: result.json ?? result.text }
     }
     if (isVibexAuthFailure(result.json) || result.status === 401 || result.status === 403) {
-      return { ok: false, reason: "auth", status: result.status, error: "VibeX 登录态无效或已过期", json: result.json }
+      // authRejected：鉴权层在业务 handler 之前就拒了，请求可证明没执行——写操作（POST/DELETE/PATCH）
+      // 只有带上这个标记才允许刷新令牌后重试（M7，防重复建项目/重复删/重复提交）。
+      return { ok: false, reason: "auth", authRejected: true, status: result.status, error: "VibeX 登录态无效或已过期", json: result.json }
     }
     return {
       ok: false,

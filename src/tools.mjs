@@ -72,19 +72,27 @@ export async function refreshWebToken(ctx = {}) {
   if (!picked?.token) return { ok: false, error: "本机浏览器里没有可用的 RunningHub 登录态" }
   const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal })
   if (!verified.ok) return { ok: false, reason: verified.reason, error: verified.error }
-  writeSession(ctx.directory, {
-    webToken: picked.token,
-    userId: verified.userId,
-    name: verified.name,
-    chatKeySource: "local-refresh"
-  })
+  // C3：写进该账号自己的分会话（无账号作用域时 fp="" 走旧全局文件），不污染别的账号
+  const fp = currentCredential(ctx.directory)?.fingerprint ?? ""
+  writeSession(
+    ctx.directory,
+    {
+      webToken: picked.token,
+      userId: verified.userId,
+      name: verified.name,
+      chatKeySource: "local-refresh"
+    },
+    fp
+  )
   return { ok: true, token: picked.token, verified }
 }
 
 function isAuthFailure(result) {
   if (!result || result.ok !== false) return false
   if (result.reason === "auth") return true
-  return /TOKEN_INVALID|已过期/u.test(str(result.error))
+  // M7：只认确切的鉴权业务码（旧正则里的“已过期”会把 "model requires premium token expired"
+  // 这类模型级错误误判成登录失效，触发无意义刷新+重跑）
+  return /TOKEN_INVALID|TOKEN_MISSION|412/u.test(str(result.error))
 }
 
 function needToken(ctx = {}) {
@@ -106,6 +114,8 @@ function fail(result) {
     status: result.status,
     reason: result.reason,
     error: result.error,
+    // M7：写操作只有「鉴权层拒了、可证明未执行」才允许重试
+    ...(result.authRejected === true ? { authRejected: true } : {}),
     ...(result.reason === "auth" ? { hint: NOT_LOGGED_IN.hint } : {})
   }
 }
@@ -193,19 +203,21 @@ async function toolAccount(ctx) {
 // ---------------------------------------------------------------- API Key（对话/OpenAPI 用）
 
 // 全程只输出掩码：完整 key 只进插件会话缓存，绝不进模型上下文。
+// L3：只露末 4 位（前 6 位也会泄漏 key 的公共前缀，够拼枚举线索）。
 function keyPreview(key) {
   const value = str(key)
-  return value.length > 10 ? `${value.slice(0, 6)}…${value.slice(-4)}` : "已保存"
+  return value.length > 10 ? `…${value.slice(-4)}` : "已保存"
 }
 
 async function toolApiKey(ctx, args = {}) {
   const credential = currentCredential(ctx?.directory)
   if (!credential?.webToken) return { ...NOT_LOGGED_IN }
+  const fp = str(credential.fingerprint)
   const action = str(args.action || "status").toLowerCase()
   const opts = { fetchImpl: ctx.fetchImpl, signal: ctx.signal }
   if (action === "status") {
     const status = await apiKeyStatus(credential.webToken, opts)
-    const session = readSession(ctx?.directory)
+    const session = readSession(ctx?.directory, fp)
     const saved = str(session.apiKey)
     if (!status.ok) return { ok: false, reason: status.reason, error: status.error, status: status.status }
     return {
@@ -225,14 +237,14 @@ async function toolApiKey(ctx, args = {}) {
           : {})
       }
     }
-    writeSession(ctx?.directory, { apiKey: resolved.key, chatKeySource: resolved.source })
+    writeSession(ctx?.directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp)
     return { ok: true, created: true, keyPreview: keyPreview(resolved.key), hint: "对话已可用" }
   }
   if (action === "reset") {
     if (args.confirm !== true) return { ok: false, error: "重置会让旧 API Key 立即失效", needConfirm: true }
     const reset = await resetOpenapiKey(credential.webToken, opts)
     if (!reset.ok) return { ok: false, error: reset.error, status: reset.status }
-    writeSession(ctx?.directory, { apiKey: reset.key, chatKeySource: "auto:reset" })
+    writeSession(ctx?.directory, { apiKey: reset.key, chatKeySource: "auto:reset" }, fp)
     return { ok: true, reset: true, keyPreview: keyPreview(reset.key), hint: "对话已可用（旧 key 已失效）" }
   }
   return { ok: false, error: `不支持的 action: ${action}（status | create | reset）` }
@@ -753,6 +765,8 @@ export const TOOL_DEFINITIONS = {
       },
       additionalProperties: false
     },
+    // 写操作（POST/PATCH/DELETE）：auth 重试必须能证明首个请求未执行（M7）
+    writes: true,
     execute: toolApiKey
   },
   vibex_models: {
@@ -820,6 +834,8 @@ export const TOOL_DEFINITIONS = {
       },
       additionalProperties: false
     },
+    // 写操作（POST/PATCH/DELETE）：auth 重试必须能证明首个请求未执行（M7）
+    writes: true,
     execute: toolAppCreate
   },
   vibex_app_action: {
@@ -835,6 +851,8 @@ export const TOOL_DEFINITIONS = {
       required: ["appId", "action"],
       additionalProperties: false
     },
+    // 写操作（POST/PATCH/DELETE）：auth 重试必须能证明首个请求未执行（M7）
+    writes: true,
     execute: toolAppAction
   },
   vibex_app_detail: {
@@ -917,6 +935,8 @@ export const TOOL_DEFINITIONS = {
       },
       additionalProperties: false
     },
+    // 写操作（POST/PATCH/DELETE）：auth 重试必须能证明首个请求未执行（M7）
+    writes: true,
     execute: toolFavorites
   },
   vibex_comments: {
@@ -950,6 +970,8 @@ export const TOOL_DEFINITIONS = {
       },
       additionalProperties: false
     },
+    // 写操作（POST/PATCH/DELETE）：auth 重试必须能证明首个请求未执行（M7）
+    writes: true,
     execute: toolGenerate
   }
 }
@@ -966,6 +988,9 @@ export function buildTools(ctx = {}) {
         if (merged.abort && !merged.signal) merged.signal = merged.abort
         const result = await definition.execute(merged, args)
         if (!isAuthFailure(result)) return result
+        // M7：写工具（建项目/删项目/收藏/提交任务/改 key）只有「鉴权层明确拒绝、可证明首个请求
+        // 未执行」时才允许刷新后重跑；网络中断/5xx/无标记的 auth 失败一律不重跑，防重复写。
+        if (definition.writes === true && !(result.reason === "auth" && result.authRejected === true)) return result
         // RH 令牌按 epoch 轮换：先从本机浏览器就地刷新一次，成功才重跑（只重试一次）
         const doRefresh = typeof merged.refreshWebToken === "function" ? merged.refreshWebToken : refreshWebToken
         const refreshed = await doRefresh(merged)

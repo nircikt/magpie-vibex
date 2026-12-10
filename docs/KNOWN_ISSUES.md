@@ -103,3 +103,27 @@
   - ④ 错误帧 code 单独成字段时拼成 `消息 (CODE)` 保证正则可命中；role 帧只在首个真实 delta 到达才推（1.1.4），探测不再假 ✓。
 - **复发检测**：`magpie provider test vibex` 应 `✓ chat 8-15s`（毫秒级 ✓ 是假阳性）；5 个免费模型逐个 `POST http://127.0.0.1:3425/v1/chat/completions`（Bearer=lanKey，model=`vibex/<id>`）应回真实文本。app 列表：`GET /vc/api/apps`（cookie Rh-Accesstoken）看 `status_cached`。
 - **注意**：平台会把长期 `not_created` 的容器回收（`APP_DELETING` 之外的第二种自愈触发点）；新 app 首次冷启动 2-10 分钟属正常，DEPLOY_ERROR 期间探测会等到容器就绪（magpie 23s 探测超时可能不够，冷启动窗口内看到 ✗ 直接重跑即可）。
+
+## ⑯ dsh-plugin-dev 57 项清单全面审计（2026-12-10）
+
+按 skill `dsh-plugin-dev`（契约基线 magpie 0.1.5560）对全源码逐条审计，判定 ✅10 / ⚠️4 / ❌22 / N/A21。已修与待修：
+
+**已修（路由级，1.1.9）**：
+- 错误码分层：免费通道失败不再一律 502。额度→429（体含「额度已用完」命中 creditWords+brokeWords，网关 failCredit 立即透传不指数重试）；模型级 MODEL_UNSUPPORTED/LLM_PROVIDER_INVALID→404、内容拦截→403（只搁置该模型）；网络/容器/超时/回合锁→503+`X-Magpie-Sign-In: kept`（不标账号坏）；真鉴权→401。`freeErrorResult()` 统一出口。
+- 额度死分支：ws-bridge 错误帧含 FREE_LLM/QUOTA 时置 `reason:"quota"` 并把额度文案拼进 error（旧版 429 分支永不触发）。
+- 仅 API Key 账号调 free-*：401→404+kept（模型级能力缺失，不是鉴权失败，避免整账号被标掉登录）。
+- 探测假 ✓/慢 ✗：role 帧改「首个真实 delta 即发；prompt 被服务端接收后 3s 宽限期满且无错误也发」。早期错误（APP_DELETING/DEPLOY_ERROR/MODEL_UNSUPPORTED，<3s 到达）仍先于宽限 → 如实 ✗；慢模型不必等满 15-85s 生成。实测 role 帧 = promptSent+3s。
+- 站点客户端 200 业务错误信封归一（vibex.mjs call()，code≠0/200 → 失败），17 个工具不再假成功。
+- usage 窗口字段改契约权威 `name/resetsAt`；used 与 limit 解耦（limit 缺失仍原样报 used）；真 401/403 报 `signIn:"expired"`+error。
+- 兜底目录 toolcall 全 false → `{tools:true,streaming:true}`（目录拉取失败窗口不再静默不发 tools）。
+- loadModels 4s 预算假超时（返回未 settle Promise 外层继续等满 20s）→ 返回同步缓存 + 后台刷新填缓存。
+- 模型声明 `quotaMultiplier`→`rate`、`pricing`→`cost:{input,output}`、补 `limit.output`。
+- 同 app 同模型 60s 内不重复 PATCH 切模型（lastSwitch 缓存，省 RTT）。
+- mapGatewayError 重建响应头删 content-length/content-encoding（gzip 残留）。
+- 调试默认路径去开发者硬编码（用 USERPROFILE/HOME）；npm test 改 `node --test` 全量发现（旧版漏 ws-bridge 12 条）。
+
+**待修（深层，1.1.10）**：多账号凭据隔离（store/session/loader 按账号分���，杜绝串号烧额度）；流式两阶段（首字节前失败按真实状态码抛，不吞成 200）；body 空闲看门狗（真实 delta 续期）+ 首字节分档；prompt 已发后断连不整条重跑（防双倍扣额度）；连接池定时驱逐 + globalThis 共享 + 容量上限；session 原子写 0600 按账号分文件；flatten 跳过 harness 注入条 + 长度截断；tools 写型操作鉴权重试守卫；免费通道按账号串行闸门（回合锁实际 1/app）；store 读盘缓存。
+
+**已修（深层，1.1.10 落地，2026-12-10）**：上述十项全部完成——`store.credentialFingerprint/accountSession` + `vibex-session-<fp>.json`（旧全局会话按 userId/指纹收养）；`llm.freeChatResponse` 两阶段提交（首字节前失败走 `freeErrorResult` 真实状态码，非流空文本 502 `empty_content`）；`ws-bridge` 首字节（stream 120s/非流 20s）/空闲 45s 看门狗 + `num(options.timeoutMs)` 硬上限，并修好 `onPromptSent` 未绑定 `options` 被 try/catch 吞掉（宽限帧此前实际未触发）；`finish()` 带 `promptSent`，已发出后断线只如实 503；池 `putPooled` 定时驱逐 + `POOL_MAX=4` + `globalThis.__magpieVibex{Pool,MetaCache,LastSwitch,FreeGates}`；`writeSession` tmp+rename+0600；`flattenMessages` 跳过注入消息 + 60k 截断；`buildTools` 写工具仅 `authRejected` 重试、鉴权正则收窄 `TOKEN_INVALID|TOKEN_MISSION|412`；免费通道/回合锁 30s 上限 → 429；`json-cache.mjs` 30s/5s + mtime+size 失效。测试 50 → 69。
+
+**效率结论**：prompt_tokens ~40k 是上游编码智能体服务端巨型 system prompt 固定税（插件侧无解，⑫ 实测 2 字回答 output 168 tokens 证实内部开销）；连接池复用已省 TLS+init_root+new_session ~3-5s（1.1.1 实测 24s→12-16s）；冷握手 12-20s 是服务端 init_root/容器就绪延迟，宽限帧已把探测从「等满生成」降到「握手+3s」。协议层面 WS ping 20s 合理，无多余 keepalive SSE 帧。

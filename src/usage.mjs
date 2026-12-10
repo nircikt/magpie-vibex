@@ -45,12 +45,14 @@ async function fetchLiteUsage({ token, fetchImpl, signal }) {
 }
 
 function buildWindows({ lite, points }) {
+  // /me/lite-usage 的字段可能在信封顶层，也可能在 data 里：两种都认，避免额度卡整块空白
+  const liteData = lite && typeof lite === "object" && lite.data && typeof lite.data === "object" ? lite.data : lite
   const windows = []
-  if (lite) {
-    const used = num(lite.tokens_weighted)
-    const limit = num(lite.daily_token_limit_weighted)
+  if (liteData) {
+    const used = num(liteData.tokens_weighted)
+    const limit = num(liteData.daily_token_limit_weighted)
     // 铁律：厂商没报 used（tokens_weighted 缺失）就绝不写 used=0（0=已用尽会误路由）
-    const hasUsed = Number.isFinite(Number(lite?.tokens_weighted))
+    const hasUsed = Number.isFinite(Number(liteData?.tokens_weighted))
     const hasLimit = limit > 0
     const pct = hasUsed && hasLimit ? Number(((used / limit) * 100).toFixed(2)) : undefined
     windows.push(
@@ -64,8 +66,8 @@ function buildWindows({ lite, points }) {
         display: hasUsed
           ? `${(used / 10_000).toFixed(1)} 万${hasLimit ? ` / ${(limit / 10_000).toFixed(0)} 万` : ""} tokens`
           : undefined,
-        aside: lite.cost_yuan ? `≈¥${num(lite.cost_yuan).toFixed(2)}` : undefined,
-        resetAt: str(lite.reset_at) || undefined
+        aside: liteData.cost_yuan ? `≈¥${num(liteData.cost_yuan).toFixed(2)}` : undefined,
+        resetAt: str(liteData.reset_at) || undefined
       })
     )
   }

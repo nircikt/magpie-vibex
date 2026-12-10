@@ -14,6 +14,12 @@ const WS_BASE = `${WEB_ORIGIN.replace(/^http/u, "ws")}/app-ws`
 const CWD = "/workspace/app"
 const PING_INTERVAL_MS = 20_000
 const SESSION_SETTLE_MS = 1_200
+// H4：空闲看门狗 45s（只在真实 text delta 到达时续期）；首字节看门狗 stream 120s / 非流 20s；
+// M8：app 回合锁 busy 等待自己的独立上限（到点如实 429，不无限排队）。
+const IDLE_TIMEOUT_MS = 45_000
+const FIRST_BYTE_STREAM_MS = 120_000
+const FIRST_BYTE_NONSTREAM_MS = 20_000
+const BUSY_WAIT_CAP_MS = 30_000
 const FREE_QUOTA_HINT = "今日免费额度已用完，明天 0 点重置或切 pro 档"
 
 /**
@@ -139,9 +145,28 @@ function contentText(content) {
   return ""
 }
 
+// harness 往 messages 里塞的注入消息（时间采样 / 系统提醒 / 耗时），不是用户真问题。
+// 挑「本轮问题」和拼历史时都必须跳过，否则会把注入文本当用户问题发给编码智能体。
+const HARNESS_INJECTION = [
+  /^Time sampled while preparing turn/iu,
+  /^Elapsed since/iu,
+  /<system-reminder/iu
+]
+
+function isHarnessInjection(text) {
+  const value = str(text)
+  return value !== "" && HARNESS_INJECTION.some((pattern) => pattern.test(value))
+}
+
+// 上游编码智能体对 prompt 总长有硬限（超长直接断连/报错），拍平时留出截断预算。
+const MAX_PROMPT_CHARS = 60_000
+const PROMPT_STYLE =
+  "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。"
+
 /**
  * 把 OpenAI 风格 messages 拍平成一段 prompt：
  *   system 最前（「系统要求：」前缀）→ 历史按「用户：/助手：」交替 → 最后一条 user 是本轮问题。
+ * M6：跳过 harness 注入消息；总长超限时从最旧的历史开始截断（system 与本轮问题优先保留）。
  */
 export function flattenMessages(messages) {
   const list = Array.isArray(messages) ? messages : []
@@ -153,7 +178,10 @@ export function flattenMessages(messages) {
     if (!text) continue
     if (role === "system" || role === "developer") systems.push(text)
     else if (role === "assistant") turns.push({ role: "assistant", text })
-    else if (role === "user") turns.push({ role: "user", text })
+    else if (role === "user") {
+      if (isHarnessInjection(text)) continue // 注入消息既不进历史也不当本轮问题
+      turns.push({ role: "user", text })
+    }
     // tool / function 等角色没有可拍平的文本语义，跳过。
   }
   let lastUser = -1
@@ -163,17 +191,21 @@ export function flattenMessages(messages) {
       break
     }
   }
-  const parts = []
-  if (systems.length > 0) parts.push(`系统要求：\n${systems.join("\n")}`)
+  if (systems.length === 0 && turns.length === 0) return ""
+  const systemPart = systems.length > 0 ? `系统要求：\n${systems.join("\n")}` : ""
   const history = lastUser >= 0 ? turns.slice(0, lastUser) : turns
-  if (history.length > 0) {
-    parts.push(`对话历史：\n${history.map((turn) => `${turn.role === "user" ? "用户" : "助手"}：${turn.text}`).join("\n")}`)
-  }
-  if (lastUser >= 0) parts.push(`用户：${turns[lastUser].text}`)
-  if (parts.length === 0) return ""
+  const lastPart = lastUser >= 0 ? `用户：${turns[lastUser].text}` : ""
+  let historyPart =
+    history.length > 0
+      ? `对话历史：\n${history.map((turn) => `${turn.role === "user" ? "用户" : "助手"}：${turn.text}`).join("\n")}`
+      : ""
+  const budget = MAX_PROMPT_CHARS - PROMPT_STYLE.length - systemPart.length - lastPart.length - 8
+  if (historyPart && budget <= 0) historyPart = ""
+  else if (historyPart.length > budget) historyPart = historyPart.slice(historyPart.length - budget) // 保留最近的历史
   // 上游是「AI 写代码」智能体：不加指令会对寒暄类问题生成超长回答/拒绝回答（实测 "hi" 142 秒）
-  const STYLE = "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。"
-  return `${STYLE}\n\n${parts.join("\n\n")}`
+  let out = [PROMPT_STYLE, systemPart, historyPart, lastPart].filter(Boolean).join("\n\n")
+  if (out.length > MAX_PROMPT_CHARS) out = out.slice(0, MAX_PROMPT_CHARS)
+  return out
 }
 
 /**
@@ -190,6 +222,7 @@ export async function runCodingPrompt(options = {}) {
   while (
     !first.ok &&
     !first.deltasEmitted &&
+    !first.promptSent &&
     Date.now() < deadline &&
     !(options.signal?.aborted) &&
     options.reuse !== false &&
@@ -202,31 +235,80 @@ export async function runCodingPrompt(options = {}) {
   }
   // 连接复用被服务端掐掉（closed/network）时，整条回退到全新连接再试一次；
   // 但本轮已吐过 delta 就不能整条重跑（会把完整答案再吐一遍），如实返回失败。
-  if (!first.ok && !first.deltasEmitted && (first.reason === "closed" || first.reason === "network") && options.reuse !== false && typeof options.WebSocketImpl !== "function") {
+  // H5：prompt 已经发出去后服务端可能已执行（计费/写代码）——连接掉了也只能如实 503，绝不重跑（双扣费）。
+  if (
+    !first.ok &&
+    !first.deltasEmitted &&
+    !first.promptSent &&
+    (first.reason === "closed" || first.reason === "network") &&
+    options.reuse !== false &&
+    typeof options.WebSocketImpl !== "function"
+  ) {
     return await runOnce({ ...options, reuse: false })
   }
   return first
 }
 
 // —— 连接池：把跑完一轮的健康 WS 留着复用，省掉 TLS+init_root+new_session 的 ~3-5 秒 ——
+// M2：池/模型缓存/切模型记录挂 globalThis，网关与 GUI 双份加载共享同一份（不再各泄漏一套）；
+// 放回池即登记定时驱逐（空闲连接不会 ping 到天荒地老），并给池容量封顶。
 const POOL_TTL_MS = 4 * 60_000
-const connectionPool = new Map()
-const lastSwitch = new Map()
+const POOL_MAX = 4
+const META_TTL_MS = 5 * 60_000
+const connectionPool = (globalThis.__magpieVibexPool ??= new Map())
+const lastSwitch = (globalThis.__magpieVibexLastSwitch ??= new Map())
+const metaCache = (globalThis.__magpieVibexMetaCache ??= new Map())
+const freeGates = (globalThis.__magpieVibexFreeGates ??= new Map())
 const poolKey = (token, meta) => `${str(meta?.app_id)}:${str(token).slice(-24)}`
+
+function evictPoolEntry(entry) {
+  if (!entry) return
+  if (entry.evictTimer) {
+    clearTimeout(entry.evictTimer)
+    entry.evictTimer = null
+  }
+  if (entry.pingTimer) {
+    clearInterval(entry.pingTimer)
+    entry.pingTimer = null
+  }
+  try {
+    if (entry.ws?.readyState !== 3) entry.ws.close()
+  } catch {
+    // 已断开
+  }
+}
+
+function putPooled(key, entry, ttlMs = POOL_TTL_MS) {
+  const old = connectionPool.get(key)
+  if (old) evictPoolEntry(old)
+  connectionPool.delete(key)
+  entry.evictTimer = setTimeout(() => {
+    if (connectionPool.get(key) === entry) connectionPool.delete(key)
+    evictPoolEntry(entry)
+  }, ttlMs)
+  if (entry.evictTimer.unref) entry.evictTimer.unref()
+  connectionPool.set(key, entry)
+  // 容量封顶：超出就从最久没用的开始驱逐（Map 迭代 = 插入序）
+  while (connectionPool.size > POOL_MAX) {
+    const oldestKey = connectionPool.keys().next().value
+    const victim = connectionPool.get(oldestKey)
+    connectionPool.delete(oldestKey)
+    evictPoolEntry(victim)
+  }
+}
 
 function takePooled(token, meta) {
   const key = poolKey(token, meta)
   const entry = connectionPool.get(key)
   if (!entry) return null
   connectionPool.delete(key)
+  if (entry.evictTimer) {
+    clearTimeout(entry.evictTimer)
+    entry.evictTimer = null
+  }
   const stale = Date.now() - entry.bornAt > POOL_TTL_MS || entry.ws?.readyState !== 1
   if (stale) {
-    clearInterval(entry.pingTimer)
-    try {
-      if (entry.ws?.readyState !== 3) entry.ws.close()
-    } catch {
-      // 已断开
-    }
+    evictPoolEntry(entry)
     return null
   }
   return entry
@@ -239,7 +321,11 @@ async function runOnce({
   providerId,
   signal,
   timeoutMs = 120_000,
+  idleTimeoutMs,
+  firstByteMs,
+  busyWaitMs,
   onDelta,
+  onPromptSent,
   WebSocketImpl,
   fetchImpl,
   reuse
@@ -292,7 +378,15 @@ async function runOnce({
     // 文案「上一轮对话仍在进行中」）。官方客户端的做法是排队等 source_turn_ready/done 再重发，这里照做。
     let busyWaiting = false
     let busyTimer = null
+    let busySince = 0
     let cancelling = false
+    // H4 看门狗：首字节（stream 120s / 非流 20s）→ 首个真实 delta 后换成空闲看门狗（真实 delta 才续期，
+    // keepalive/ping 不算）；总时长另设硬上限（宿主 options.timeoutMs 经 num 读入）。
+    const idleMs = num(idleTimeoutMs, IDLE_TIMEOUT_MS)
+    const firstByteLimitMs = num(firstByteMs, typeof onDelta === "function" ? FIRST_BYTE_STREAM_MS : FIRST_BYTE_NONSTREAM_MS)
+    const busyCapMs = num(busyWaitMs, BUSY_WAIT_CAP_MS)
+    let idleTimer = null
+    let firstByteTimer = null
 
     const onAbort = () => cancelOut("已取消", "aborted")
 
@@ -308,6 +402,14 @@ async function runOnce({
       if (timeoutTimer) {
         clearTimeout(timeoutTimer)
         timeoutTimer = null
+      }
+      if (idleTimer) {
+        clearTimeout(idleTimer)
+        idleTimer = null
+      }
+      if (firstByteTimer) {
+        clearTimeout(firstByteTimer)
+        firstByteTimer = null
       }
       if (!keepOpen && pingTimer) {
         clearInterval(pingTimer)
@@ -326,14 +428,17 @@ async function runOnce({
     function finish(value) {
       if (settled) return
       settled = true
-      // 失败结果带上「本轮是否已吐过 delta」：供外层回退判断——已吐过就不能整条重跑
-      // （否则回退 attempt 会把完整答案再吐一遍，流式客户端看到重复全文）。
-      if (value && !value.ok && value.deltasEmitted === undefined) value.deltasEmitted = sawDelta
+      // 失败结果带上「本轮是否已吐过 delta / prompt 是否已发出」：供外层回退判断——
+      // 已吐过不能整条重跑（重复全文）；prompt 已发出后连接掉了也不能重跑（服务端可能已执行 = 双扣费，H5）。
+      if (value && !value.ok) {
+        if (value.deltasEmitted === undefined) value.deltasEmitted = sawDelta
+        if (value.promptSent === undefined) value.promptSent = promptSent
+      }
       // 复用连接且本轮成功：把连接连 ping 一起放回池子，供下一轮直接发 prompt
       const keepOpen = Boolean(poolable && reused && value?.ok && ws && ws.readyState === 1)
       cleanup({ keepOpen })
       if (keepOpen) {
-        connectionPool.set(poolKey(token, meta), { ws, pingTimer, bornAt: Date.now() })
+        putPooled(poolKey(token, meta), { ws, pingTimer, bornAt: Date.now() })
       }
       resolve(value)
     }
@@ -356,6 +461,26 @@ async function runOnce({
       if (t.unref) t.unref()
     }
 
+    // —— H4 看门狗：首字节 / 空闲（只在真实 text delta 时续期） ——
+    function armFirstByte() {
+      if (firstByteTimer) clearTimeout(firstByteTimer)
+      if (settled) return
+      firstByteTimer = setTimeout(() => cancelOut("超时（未收到首字节）", "timeout"), firstByteLimitMs)
+      if (firstByteTimer.unref) firstByteTimer.unref()
+    }
+    function disarmFirstByte() {
+      if (firstByteTimer) {
+        clearTimeout(firstByteTimer)
+        firstByteTimer = null
+      }
+    }
+    function armIdle() {
+      if (idleTimer) clearTimeout(idleTimer)
+      if (settled) return
+      idleTimer = setTimeout(() => cancelOut("超时（空闲看门狗）", "timeout"), idleMs)
+      if (idleTimer.unref) idleTimer.unref()
+    }
+
     function sendPrompt() {
       if (promptSent || settled) return
       promptSent = true
@@ -367,13 +492,33 @@ async function runOnce({
         settleTimer = null
       }
       send({ type: "prompt", text: prompt, permission_mode: "dontAsk" })
+      if (!sawDelta) armFirstByte() // 从 prompt 发出起算首字节窗口
       // 通知上层「prompt 已被服务端接收」：llm 据此在短宽限后发 role 帧，
       // 让 magpie 探测在 ~3-5s 内 ✓（不必等慢模型 15-85s 的首个 delta），
       // 而 init/prompt 阶段的早期错误（APP_DELETING/DEPLOY_ERROR/MODEL_UNSUPPORTED）仍先于宽限到达 → 如实 ✗。
-      try { options.onPromptSent?.() } catch {}
+      if (typeof onPromptSent === "function") {
+        try {
+          onPromptSent()
+        } catch {
+          // 回调异常不影响主流程
+        }
+      }
     }
 
-    // app 级回合锁被占用：等一会儿重发 prompt（官方客户端排队重发的等价实现）
+    // app 级回合锁被占用：等一会儿重发 prompt（官方客户端排队重发的等价实现）。
+    // M8：busy 等待有独立上限（默认 30s），到点如实 429（reason busy），不无限排队。
+    function enterBusy() {
+      if (settled || cancelling) return
+      if (!busySince) busySince = Date.now()
+      if (Date.now() - busySince > busyCapMs) {
+        finish({ ok: false, error: "上一轮对话仍在进行中（app 回合锁等待超过 30 秒）", reason: "busy", hint: FREE_QUOTA_HINT })
+        return
+      }
+      busyWaiting = true
+      disarmFirstByte() // 排队期间服务端活着，首字节窗口暂停（由 busy 上限兜底）
+      retryPromptSoon(2_500)
+    }
+
     function retryPromptSoon(delayMs) {
       if (busyTimer) clearTimeout(busyTimer)
       busyTimer = setTimeout(() => {
@@ -412,6 +557,8 @@ async function runOnce({
           if (chunk && turnStarted && textBlockOpen) {
             sawDelta = true
             deltaText += chunk
+            disarmFirstByte() // 首字节已到：换成空闲看门狗
+            armIdle() // H4：真实 delta 才续期（keepalive/pong 不续）
             if (typeof onDelta === "function") {
               try {
                 onDelta(chunk)
@@ -431,7 +578,12 @@ async function runOnce({
             .map((part) => part.text)
             .join("")
           assistantText += text
-          if (text) lastAssistantText = text
+          if (text) {
+            lastAssistantText = text
+            // 有真实文本输出（非流式兜底路径）：也算首字节到达
+            disarmFirstByte()
+            armIdle()
+          }
         }
         return
       }
@@ -442,8 +594,7 @@ async function runOnce({
         if (event.is_error) {
           const errText = str(event.result) || "编码会话返回错误"
           if (errText.includes("上一轮对话仍在进行中")) {
-            busyWaiting = true
-            retryPromptSoon(2_500)
+            enterBusy()
             return
           }
           finish({ ok: false, error: errText, reason: "result" })
@@ -478,10 +629,9 @@ async function runOnce({
       if (type === "error") {
         const message = str(frame?.message, "服务端错误")
         const code = str(frame?.code)
-        // app 级回合锁：上一轮还在跑。不报错，排队等空闲再重发（对齐官方客户端）。
+        // app 级回合锁：上一轮还在跑。不报错，排队等空闲再重发（对齐官方客户端；超上限如实 429）。
         if (code === "SOURCE_TURN_RUNNING" || code === "SOURCE_SESSION_ACTIVE" || message.includes("上一轮对话仍在进行中")) {
-          busyWaiting = true
-          retryPromptSoon(2_500)
+          enterBusy()
           return
         }
         const isQuota = /FREE_LLM|QUOTA|TOKEN_LIMIT|BUDGET/iu.test(message) || /FREE_LLM|QUOTA|TOKEN_LIMIT|BUDGET/iu.test(code)
@@ -542,6 +692,7 @@ async function runOnce({
         pingTimer = reused.pingTimer
         timeoutTimer = setTimeout(() => cancelOut("超时", "timeout"), num(timeoutMs, 120_000))
         if (timeoutTimer.unref) timeoutTimer.unref()
+        armFirstByte()
         if (signal) {
           if (signal.aborted) {
             cancelOut("已取消", "aborted")
@@ -570,6 +721,7 @@ async function runOnce({
 
     timeoutTimer = setTimeout(() => cancelOut("超时", "timeout"), num(timeoutMs, 120_000))
     if (timeoutTimer.unref) timeoutTimer.unref()
+    armFirstByte() // H4：连接建立即起首字节看门狗（握手挂死也能收口）
     pingTimer = setInterval(() => send({ type: "ping" }), PING_INTERVAL_MS)
     if (pingTimer.unref) pingTimer.unref()
     if (signal) {
@@ -590,8 +742,42 @@ async function runOnce({
  * loader 入口：meta 缺省时先 fetchAppMeta；messages 拍平后走 runCodingPrompt。
  * 返回形状与 runCodingPrompt 一致。
  */
-const META_TTL_MS = 5 * 60_000
-const metaCache = new Map()
+// M8：免费通道同账号串行闸门（app 回合锁是 1/app，插件侧再抢并发只会撞 SOURCE_TURN_RUNNING）。
+// 排队超时 → 429（reason busy），由调用方如实返回；闸门挂 globalThis，网关/GUI 双份加载共享。
+async function acquireFreeGate(gateKey, waitMs) {
+  let gate = freeGates.get(gateKey)
+  if (!gate) {
+    gate = { active: false, queue: [] }
+    freeGates.set(gateKey, gate)
+  }
+  if (!gate.active) {
+    gate.active = true
+    return true
+  }
+  return await new Promise((resolve) => {
+    const waiter = { resolve }
+    waiter.timer = setTimeout(() => {
+      const index = gate.queue.indexOf(waiter)
+      if (index >= 0) gate.queue.splice(index, 1)
+      resolve(false)
+    }, waitMs)
+    if (waiter.timer.unref) waiter.timer.unref()
+    gate.queue.push(waiter)
+  })
+}
+
+function releaseFreeGate(gateKey) {
+  const gate = freeGates.get(gateKey)
+  if (!gate) return
+  const next = gate.queue.shift()
+  if (next) {
+    clearTimeout(next.timer)
+    next.resolve(true)
+    return
+  }
+  gate.active = false
+  freeGates.delete(gateKey)
+}
 
 // 取 app meta；账号下没有 app 时自动建一个再取（免费通道必须有载体 app）。
 async function resolveAppMeta({ token, fetchImpl, signal }) {
@@ -610,6 +796,10 @@ export async function codingChat({
   meta,
   signal,
   timeoutMs,
+  idleTimeoutMs,
+  firstByteMs,
+  busyWaitMs,
+  gateWaitMs,
   onDelta,
   onPromptSent,
   WebSocketImpl,
@@ -631,27 +821,66 @@ export async function codingChat({
   const prompt = flattenMessages(messages)
   if (!prompt) return { ok: false, error: "messages 里没有可用的文本内容", reason: "input" }
   const key = str(token).slice(-24)
-  let result = await runCodingPrompt({
-    token,
-    meta: appMeta,
-    text: prompt,
-    providerId,
-    signal,
-    timeoutMs,
-    onDelta,
-    onPromptSent,
-    WebSocketImpl,
-    fetchImpl
-  })
-  // 缓存里的 app 已被删除/正在删除（APP_DELETING / APP_NOT_FOUND）：丢缓存重取 app 再试一次。
-  // 实测 2026-12-10：旧 app 被删后 metaCache 仍指向它，所有免费模型红 ✗「APP_DELETING」。
-  if (!result.ok && /APP_DELETING|APP_NOT_FOUND/iu.test(str(result.error))) {
-    metaCache.delete(key)
-    const fresh = await resolveAppMeta({ token, fetchImpl, signal })
-    if (fresh.ok && str(fresh.meta.app_id) !== str(appMeta.app_id)) {
-      connectionPool.delete(poolKey(token, appMeta)) // 旧 app 的池条目作废
-      appMeta = fresh.meta
-      metaCache.set(key, { meta: appMeta, at: Date.now() })
+  // M8：同一账号同一个 app 的免费通道串行（排队上限默认 30s，到点 429）
+  const gateKey = `${str(appMeta.app_id)}:${key}`
+  const acquired = await acquireFreeGate(gateKey, num(gateWaitMs, 30_000))
+  if (!acquired) {
+    return { ok: false, error: "免费通道同账号串行排队超时（30 秒），请稍后重试", reason: "busy" }
+  }
+  try {
+    let result = await runCodingPrompt({
+      token,
+      meta: appMeta,
+      text: prompt,
+      providerId,
+      signal,
+      timeoutMs,
+      idleTimeoutMs,
+      firstByteMs,
+      busyWaitMs,
+      onDelta,
+      onPromptSent,
+      WebSocketImpl,
+      fetchImpl
+    })
+    // 缓存里的 app 已被删除/正在删除（APP_DELETING / APP_NOT_FOUND）：丢缓存重取 app 再试一次。
+    // 实测 2026-12-10：旧 app 被删后 metaCache 仍指向它，所有免费模型红 ✗「APP_DELETING」。
+    if (!result.ok && /APP_DELETING|APP_NOT_FOUND/iu.test(str(result.error))) {
+      metaCache.delete(key)
+      const fresh = await resolveAppMeta({ token, fetchImpl, signal })
+      if (fresh.ok && str(fresh.meta.app_id) !== str(appMeta.app_id)) {
+        const oldEntry = connectionPool.get(poolKey(token, appMeta))
+        if (oldEntry) {
+          connectionPool.delete(poolKey(token, appMeta)) // 旧 app 的池条目作废
+          evictPoolEntry(oldEntry)
+        }
+        appMeta = fresh.meta
+        metaCache.set(key, { meta: appMeta, at: Date.now() })
+        result = await runCodingPrompt({
+          token,
+          meta: appMeta,
+          text: prompt,
+          providerId,
+          signal,
+          timeoutMs,
+          idleTimeoutMs,
+          firstByteMs,
+          busyWaitMs,
+          onDelta,
+          onPromptSent,
+          WebSocketImpl,
+          fetchImpl
+        })
+      } else if (!fresh.ok) {
+        result = { ok: false, error: fresh.error, reason: fresh.reason || "meta" }
+      }
+    }
+    // 模型代理路由没激活（VIBEX_CODING_PROXY_MODEL_UNSUPPORTED）：用 llm_test:true 激活再重试。
+    // 激活是异步生效的，首次重试可能仍报 unsupported → 退避 3s 再激活+重试，最多 3 轮。
+    for (let attempt = 0; attempt < 3 && !result.ok && /MODEL_UNSUPPORTED/iu.test(str(result.error)) && providerId; attempt += 1) {
+      if (attempt > 0) await sleep(3000)
+      const act = await switchCodingModel({ token, appId: appMeta.app_id, providerId, llmTest: true, fetchImpl, signal })
+      if (!act.ok) break
       result = await runCodingPrompt({
         token,
         meta: appMeta,
@@ -659,32 +888,32 @@ export async function codingChat({
         providerId,
         signal,
         timeoutMs,
+        idleTimeoutMs,
+        firstByteMs,
+        busyWaitMs,
         onDelta,
+        onPromptSent,
         WebSocketImpl,
         fetchImpl
       })
-    } else if (!fresh.ok) {
-      result = { ok: false, error: fresh.error, reason: fresh.reason || "meta" }
     }
+    return result
+  } finally {
+    releaseFreeGate(gateKey)
   }
-  // 模型代理路由没激活（VIBEX_CODING_PROXY_MODEL_UNSUPPORTED）：用 llm_test:true 激活再重试。
-  // 激活是异步生效的，首次重试可能仍报 unsupported → 退避 3s 再激活+重试，最多 3 轮。
-  for (let attempt = 0; attempt < 3 && !result.ok && /MODEL_UNSUPPORTED/iu.test(str(result.error)) && providerId; attempt += 1) {
-    if (attempt > 0) await sleep(3000)
-    const act = await switchCodingModel({ token, appId: appMeta.app_id, providerId, llmTest: true, fetchImpl, signal })
-    if (!act.ok) break
-    result = await runCodingPrompt({
-      token,
-      meta: appMeta,
-      text: prompt,
-      providerId,
-      signal,
-      timeoutMs,
-      onDelta,
-      onPromptSent,
-      WebSocketImpl,
-      fetchImpl
-    })
-  }
-  return result
+}
+
+// 测试入口（池驱逐 / 共享实例 / 闸门）：不参与运行时契约
+export const poolInternals = {
+  connectionPool,
+  metaCache,
+  lastSwitch,
+  freeGates,
+  putPooled,
+  takePooled,
+  evictPoolEntry,
+  acquireFreeGate,
+  releaseFreeGate,
+  POOL_MAX,
+  POOL_TTL_MS
 }

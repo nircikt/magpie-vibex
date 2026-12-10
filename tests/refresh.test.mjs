@@ -75,14 +75,17 @@ test("store：plugin-auth.json 没有该 provider 时用 session 兜底；sessio
     assert.equal(fallback.chatReady, true)
     assert.equal(fallback.userId, "42")
 
-    // 2. 账号库里是旧令牌，session 里是新令牌 → 覆盖
+    // 2. 账号库里是旧令牌，该账号自己的分会话里是新令牌 → 覆盖（C3：会话按账号指纹分文件，
+    //    全局文件里的别的账号会话不会串过来）
     const oldToken = fakeToken({ epoch: 0, exp: Math.floor(Date.now() / 1000) + 60 })
     const newToken = fakeToken({ epoch: 2 })
     writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ vibex: { key: oldToken, metadata: { vibexToken: oldToken, userId: "9" } } }))
-    writeSession(dir, { webToken: newToken })
+    writeSession(dir, { webToken: newToken, apiKey: FAKE_KEY }, "9")
     const merged = currentCredential(dir)
     assert.equal(merged.webToken, newToken)
     assert.equal(merged.apiKey, FAKE_KEY)
+    // 旧全局文件里 userId 42 的会话不得染到账号 9（多账号隔离）
+    assert.equal(merged.userId, "9")
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -280,7 +283,7 @@ test("vibex_api_key：create 成功只输出掩码并写 session；reset 未确�
     const created = await tools.vibex_api_key.execute({ action: "create" }, {})
     assert.equal(created.ok, true, JSON.stringify(created).slice(0, 200))
     assert.equal(created.created, true)
-    assert.equal(created.keyPreview, `${FAKE_KEY.slice(0, 6)}…${FAKE_KEY.slice(-4)}`)
+    assert.equal(created.keyPreview, `…${FAKE_KEY.slice(-4)}`)
     assert.equal(created.hint, "对话已可用")
     assert.ok(!JSON.stringify(created).includes(FAKE_KEY), "输出绝不能带完整 key")
     assert.equal(readSession(dir).apiKey, FAKE_KEY)
