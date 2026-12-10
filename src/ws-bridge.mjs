@@ -38,7 +38,16 @@ export async function fetchAppMeta({ token, fetchImpl, signal } = {}) {
       : Array.isArray(json)
         ? json
         : []
-  const app = apps.find((entry) => entry && typeof entry === "object" && !/delet/iu.test(str(entry.status_cached || entry.status)))
+  // status_cached 实测会翻转：running=容器在跑，created=刚建待部署，not_created=容器没起来（坏）。
+  // 优先 running，其次 created；deleting / not_created 一律跳过——选中 not_created 会连吃 DEPLOY_ERROR。
+  const usable = apps.filter(
+    (entry) => entry && typeof entry === "object" && !/delet|not_created/iu.test(str(entry.status_cached || entry.status))
+  )
+  const app = usable.find((entry) => str(entry.status_cached || entry.status) === "running") || usable[0]
+  if (apps.length > 0 && usable.length === 0) {
+    // 有 app 但全没起来（not_created/deleting）：不要自动再建新的（会越建越多），交给 DEPLOY_ERROR 退避重试
+    return { ok: false, error: "VibeX 项目容器都在部署中（not_created），稍后重试" }
+  }
   if (!app || typeof app !== "object") {
     return { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个" }
   }
