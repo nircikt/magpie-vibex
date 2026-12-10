@@ -234,11 +234,11 @@ test("flattenMessages：system 最前 + 多轮交替 + 数组 content 拍平", (
   ]
   assert.equal(
     flattenMessages(messages),
-    "系统要求：\n你是编码助手\n\n对话历史：\n用户：你好\n助手：你好！\n\n用户：写个贪吃蛇"
+    "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。\n\n系统要求：\n你是编码助手\n\n对话历史：\n用户：你好\n助手：你好！\n\n用户：写个贪吃蛇"
   )
-  assert.equal(flattenMessages([{ role: "user", content: "hi" }]), "用户：hi")
+  assert.equal(flattenMessages([{ role: "user", content: "hi" }]), "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。\n\n用户：hi")
   assert.equal(flattenMessages([]), "")
-  assert.equal(flattenMessages([{ role: "assistant", content: "x" }]), "对话历史：\n助手：x")
+  assert.equal(flattenMessages([{ role: "assistant", content: "x" }]), "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。\n\n对话历史：\n助手：x")
 })
 
 test("fetchAppMeta：取第一个 app 组装 meta；空 apps 给建站指引", async () => {
@@ -296,5 +296,5 @@ test("codingChat：meta 缺省自动 fetchAppMeta，messages 拍平后进 prompt
   assert.equal(result.ok, true, JSON.stringify(result))
   assert.equal(result.text, "可用")
   const prompt = FakeWS.instances[0].sent.find((frame) => frame.type === "prompt")
-  assert.equal(prompt.text, "用户：只回复两个字：可用")
+  assert.equal(prompt.text, "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。\n\n用户：只回复两个字：可用")
 })

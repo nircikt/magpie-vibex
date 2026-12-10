@@ -129,7 +129,10 @@ export function flattenMessages(messages) {
     parts.push(`对话历史：\n${history.map((turn) => `${turn.role === "user" ? "用户" : "助手"}：${turn.text}`).join("\n")}`)
   }
   if (lastUser >= 0) parts.push(`用户：${turns[lastUser].text}`)
-  return parts.join("\n\n")
+  if (parts.length === 0) return ""
+  // 上游是「AI 写代码」智能体：不加指令会对寒暄类问题生成超长回答/拒绝回答（实测 "hi" 142 秒）
+  const STYLE = "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。"
+  return `${STYLE}\n\n${parts.join("\n\n")}`
 }
 
 /**
