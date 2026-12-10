@@ -1,0 +1,252 @@
+import { API_KEY_PAGE, SSO_LOGIN, VIBEX_HOME } from "./context.mjs"
+import { accountLabel, credentialKind, isExpired, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
+import { pickFetch, request, str } from "./http.mjs"
+import { LOCAL_IMPORT_HINT, scanLocalApiKey, scanLocalTokens } from "./local-import.mjs"
+import { API } from "./context.mjs"
+
+const POLL_INTERVAL_MS = 2_000
+const POLL_BUDGET_MS = 180_000
+
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    if (timer.unref) timer.unref()
+    signal?.addEventListener?.(
+      "abort",
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+      { once: true }
+    )
+  })
+}
+
+/** 插件 options 里能放一把常驻 API Key（不想每次登录时用） */
+export function optionApiKey(options = {}) {
+  const candidate = normalizeKey(options.rhApiKey ?? options.apiKey ?? options.runninghubApiKey ?? "")
+  if (candidate && credentialKind(candidate) === "apiKey") return candidate
+  return ""
+}
+
+function chatKeyFor({ webToken, options, localApiKey }) {
+  const fromOptions = optionApiKey(options)
+  if (fromOptions) return { key: fromOptions, source: "options" }
+  if (localApiKey?.key) return { key: localApiKey.key, source: localApiKey.source }
+  if (webToken) return { key: webToken, source: "web-token" }
+  return { key: "", source: "none" }
+}
+
+function successOf({ webToken, userId, name, plan, chatKey, source, expiresAt, extra = {} }) {
+  const record = {
+    access: chatKey || webToken,
+    accountId: accountLabel({ name, userId }),
+    metadata: {
+      userId: str(userId),
+      displayName: str(name),
+      plan: plan || "",
+      source,
+      chatReady: Boolean(chatKey) && !/^eyJ/u.test(str(chatKey)),
+      vibexToken: str(webToken),
+      vibexExpiresAt: expiresAt ?? null,
+      ...extra
+    },
+    // key 放顶层；type 必须最后写（防 recordOf 用 type:"oauth" 覆盖）
+    key: chatKey || webToken
+  }
+  return { ...record, type: "success" }
+}
+
+async function verifyCandidate(token, { fetchImpl, signal } = {}) {
+  if (!token) return { ok: false, error: "空令牌" }
+  if (isExpired(token)) return { ok: false, error: "本机这份登录态已过期（JWT exp 已过），请在浏览器里重新登录一次" }
+  return verifyWebToken(token, { fetchImpl, signal })
+}
+
+/** 用一把 RH API Key 探一次模型目录，确认这把 key 至少能被网关接受（目录本身公开，但 401 会在 chat 时才暴露） */
+async function probeApiKey(apiKey, { fetchImpl, signal } = {}) {
+  const result = await request({
+    url: `${API}/capabilities`,
+    headers: { ...vibexHeaders(apiKey) },
+    timeoutMs: 12_000,
+    fetchImpl,
+    signal
+  })
+  // 这里只是「顺手看看」：网页接口不接受 API Key，返回 401 才是正常的，不当成失败。
+  return result.status > 0
+}
+
+// api 型 authorize 必须秒回（技能铁律 4）：验证只给 8 秒预算，超时视为「先收下，稍后懒验证」，
+// 深度验真（钱包/资料/能力）挪到 usage 与工具调用时做。
+async function verifyFast(token, { fetchImpl, signal } = {}) {
+  if (!token) return { ok: false, error: "空令牌" }
+  if (isExpired(token)) return { ok: false, error: "这份令牌已过期（JWT exp 已过），请重新获取" }
+  const budget = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ ok: true, unverified: true }), 8_000)
+    if (timer.unref) timer.unref()
+  })
+  return Promise.race([verifyCandidate(token, { fetchImpl, signal }), budget])
+}
+
+export function methodsHook({ options = {}, fetchImpl } = {}) {
+  const doFetch = pickFetch(fetchImpl)
+
+  return [
+    {
+      // 最快的一条：本机浏览器里已经登录过 VibeX，直接读 LevelDB 里的 Rh-Accesstoken，用户零操作。
+      type: "oauth",
+      label: "一键导入本机登录态（最快）",
+      authorize: async () => ({
+        url: VIBEX_HOME,
+        method: "auto",
+        instructions:
+          "正在扫描本机浏览器里的 VibeX 登录态（Chrome / Edge / Brave / Chromium…）。若没找到，请先用浏览器打开 vibex.runninghub.cn 登录一次，再回到这里重试。",
+        async callback(_value, { signal } = {}) {
+          const candidates = scanLocalTokens().filter((item) => item.token)
+          if (candidates.length === 0) return { type: "failed", error: LOCAL_IMPORT_HINT }
+          let lastError = ""
+          for (const candidate of candidates) {
+            if (signal?.aborted) return { type: "failed", error: "已取消" }
+            const verified = await verifyCandidate(candidate.token, { fetchImpl: doFetch, signal })
+            if (!verified.ok) {
+              lastError = verified.error || lastError
+              continue
+            }
+            const chat = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
+            return successOf({
+              webToken: candidate.token,
+              userId: verified.userId || candidate.userId,
+              name: verified.name,
+              plan: verified.wallet?.billing_version,
+              chatKey: chat.key,
+              source: `local:${candidate.browser}/${candidate.profile}`,
+              expiresAt: verified.expiresAt,
+              extra: { chatKeySource: chat.source, capabilities: verified.capabilities }
+            })
+          }
+          return {
+            type: "failed",
+            error: `读到 ${candidates.length} 份本机登录态但都验不过（${lastError || "已过期"}）。请重新登录一次 VibeX 后再试。`
+          }
+        }
+      })
+    },
+    {
+      // 浏览器里没登录过时：打开 RunningHub SSO，用户在网页里登录，插件轮询本机 LevelDB 拿新令牌。
+      type: "oauth",
+      label: "打开 RunningHub 登录页（登录后自动完成）",
+      authorize: async () => {
+        const baseline = new Set(scanLocalTokens().map((item) => item.token))
+        const url = `${SSO_LOGIN}?returnUrl=${encodeURIComponent(`${VIBEX_HOME}/`)}`
+        return {
+          url,
+          method: "auto",
+          instructions:
+            "已打开 RunningHub 登录页：用手机号/微信登录后会自动跳回 VibeX。登录成功后本窗口会自动完成，无需复制任何东西。",
+          async callback(_value, { signal } = {}) {
+            const deadline = Date.now() + POLL_BUDGET_MS
+            let lastError = ""
+            while (Date.now() < deadline) {
+              if (signal?.aborted) return { type: "failed", error: "已取消" }
+              const fresh = scanLocalTokens().filter((item) => !baseline.has(item.token))
+              for (const candidate of fresh) {
+                const verified = await verifyCandidate(candidate.token, { fetchImpl: doFetch, signal })
+                if (!verified.ok) {
+                  lastError = verified.error || lastError
+                  continue
+                }
+                const chat = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
+                return successOf({
+                  webToken: candidate.token,
+                  userId: verified.userId || candidate.userId,
+                  name: verified.name,
+                  plan: verified.wallet?.billing_version,
+                  chatKey: chat.key,
+                  source: `sso:${candidate.browser}`,
+                  expiresAt: verified.expiresAt,
+                  extra: { chatKeySource: chat.source }
+                })
+              }
+              await sleep(POLL_INTERVAL_MS, signal)
+            }
+            return {
+              type: "failed",
+              error: `等待登录超时（3 分钟）${lastError ? `：${lastError}` : ""}。登录完成后可改点「一键导入本机登录态」。`
+            }
+          }
+        }
+      }
+    },
+    {
+      type: "api",
+      label: "粘贴 VibeX 网页令牌（Rh-Accesstoken）",
+      placeholder: "eyJhbGciOi…（浏览器里 cookie Rh-Accesstoken 的值）",
+      async authorize(inputs) {
+        const raw = normalizeKey(typeof inputs === "string" ? inputs : inputs?.key ?? inputs?.token ?? "")
+        if (!raw) return { type: "failed", error: "请粘贴 Rh-Accesstoken 的值" }
+        if (credentialKind(raw) === "apiKey") {
+          // 粘顺手粘成 API Key 了：按 API Key 收，站点工具再靠「一键导入」补
+          const chat = chatKeyFor({ webToken: "", options, localApiKey: { key: raw, source: "pasted" } })
+          return successOf({
+            webToken: "",
+            userId: "",
+            name: "RunningHub API Key",
+            plan: "RunningHub API Key",
+            chatKey: chat.key,
+            source: "paste:apiKey",
+            expiresAt: null
+          })
+        }
+        const verified = await verifyFast(raw, { fetchImpl: doFetch })
+        if (!verified.ok) return { type: "failed", error: verified.error || "令牌验证失败" }
+        const chat = chatKeyFor({ webToken: raw, options, localApiKey: scanLocalApiKey() })
+        return successOf({
+          webToken: raw,
+          userId: verified.userId,
+          name: verified.name,
+          plan: verified.wallet?.billing_version,
+          chatKey: chat.key,
+          source: "paste:web-token",
+          expiresAt: verified.expiresAt,
+          extra: { chatKeySource: chat.source, verified: verified.unverified !== true }
+        })
+      }
+    },
+    {
+      type: "api",
+      label: "粘贴 RunningHub API Key（模型对话用）",
+      placeholder: "RunningHub 控制台 → API Key（企业级-共享）",
+      async authorize(inputs) {
+        const raw = normalizeKey(typeof inputs === "string" ? inputs : inputs?.key ?? inputs?.token ?? "")
+        if (!raw) return { type: "failed", error: `请粘贴 API Key（获取地址：${API_KEY_PAGE}）` }
+        if (credentialKind(raw) === "web") {
+          return { type: "failed", error: "这看起来是网页令牌（JWT）。模型对话要 RunningHub API Key；站点功能请用「一键导入本机登录态」。" }
+        }
+        // 探测放后台（authorize 秒回铁律），结果只在失败时由 usage/工具暴露
+        probeApiKey(raw, { fetchImpl: doFetch }).catch(() => {})
+        const local = scanLocalTokens()[0]
+        let vibexToken = ""
+        let userId = ""
+        let name = "RunningHub API Key"
+        if (local) {
+          const verified = await verifyCandidate(local.token, { fetchImpl: doFetch })
+          if (verified.ok) {
+            vibexToken = local.token
+            userId = verified.userId
+            name = verified.name
+          }
+        }
+        return successOf({
+          webToken: vibexToken,
+          userId,
+          name,
+          plan: "RunningHub API Key",
+          chatKey: raw,
+          source: "paste:api-key",
+          expiresAt: null,
+          extra: { chatKeySource: "pasted" }
+        })
+      }
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+// 常量集中在这里：改站点/网关地址只改这一处。
+// 所有地址都来自实测（见 README「逆向依据」），不要凭印象改。
+
+export const PROVIDER = "vibex"
+export const PROVIDER_NAME = "VibeX"
+export const PROVIDER_WEBSITE = "https://vibex.runninghub.cn"
+export const PROVIDER_ICON =
+  "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwZjE3MjYiLz48cGF0aCBkPSJNMTQgMTlsMTAgMjZoN2wxMC0yNmgtOGwtNS41IDE2LjJMMjIgMTl6IiBmaWxsPSIjNDVlMGIwIi8+PHBhdGggZD0iTTM4IDQwaDEydi01SDQweiIgZmlsbD0iI2ZmZiIgb3BhY2l0eT0iLjg1Ii8+PC9zdmc+"
+export const MAX_CONCURRENCY = 2
+export const PROVIDER_SDK = "@ai-sdk/openai-compatible"
+
+// VibeX 前端：base = origin + "/vc"，接口前缀 /vc/api（实测 401 信封 {"code":403,"msg":"TOKEN_MISSION"}）
+export const WEB_ORIGIN = "https://vibex.runninghub.cn"
+export const VC = `${WEB_ORIGIN}/vc`
+export const API = `${VC}/api`
+
+// RunningHub 用户中心（同一个 Rh-Accesstoken，两个域名都能用；实测 200 code:0）
+export const UC_HOST = "https://www.runninghub.cn"
+export const UC = `${UC_HOST}/uc`
+
+// RunningHub LLM 网关：OpenAI 兼容，模型目录公开可读，对话需要「企业级-共享」API Key
+export const LLM_REGIONS = {
+  cn: "https://llm.runninghub.cn/v1",
+  hk: "https://llm.runninghub.ai/v1"
+}
+export const DEFAULT_REGION = "cn"
+
+// RunningHub OpenAPI v2（模型/AI应用/工作流，任务型：submit -> query）
+export const OPENAPI = "https://www.runninghub.cn/openapi/v2"
+
+// 快速登录入口：VibeX 未登录时前端就是跳这里（源码 Wf 常量）
+export const SSO_LOGIN = "https://www.runninghub.cn/sso-login"
+export const API_KEY_PAGE = "https://www.runninghub.cn/user-center/api-key"
+export const VIBEX_HOME = WEB_ORIGIN
+
+// 目录请求失败时的兜底（实测 llm.runninghub.cn/v1/models 的 30 个 id，2026-12-10）
+export const FALLBACK_MODELS = [
+  "qwen/qwen3.8-flash-next",
+  "qwen/qwen4-35b-a3b",
+  "deepseek/deepseek-v4.1-flash",
+  "glm/glm-5.4",
+  "glm/glm-5.3-flash",
+  "deepseek/deepseek-v4-flash-vision-exp",
+  "glm/glm-5.3",
+  "glm/glm-5.2",
+  "qwen/qwen3.8-max",
+  "qwen/qwen3.7-max",
+  "qwen/qwen3.8-omni-flash",
+  "qwen/qwen3.7-plus",
+  "deepseek/deepseek-v4-pro",
+  "qwen/qwen3.6-plus",
+  "moonshotai/kimi-k3.1-pro",
+  "moonshotai/kimi-k3",
+  "bytedance/doubao-seed-evolving",
+  "bytedance/doubao-seed-2.1-pro",
+  "bytedance/doubao-seed-2.1-turbo",
+  "bytedance/doubao-seed-2.1-lite",
+  "bytedance/doubao-seed-2.0-pro",
+  "bytedance/doubao-seed-2.0-code",
+  "deepseek/deepseek-v4-flash",
+  "qwen/qwen3.6-flash",
+  "bytedance/doubao-seed-2.0-lite",
+  "bytedance/doubao-seed-2.0-character",
+  "minimax/minimax-m4",
+  "minimax/minimax-m3.1-flash",
+  "minimax/minimax-m2.7",
+  "qwen/qwen3.6-max-preview"
+]
+
+// config()/provider.models() 里没写全五类模态时，宿主会回退 models.dev 投票——必须写全。
+export const TEXT_ONLY = { text: true, image: false, audio: false, video: false, pdf: false }

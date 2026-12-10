@@ -1,0 +1,53 @@
+# VibeX 模型速览（插件用户视角）
+
+> 本文档是 `vibex-re/MODELS.md` 的蒸馏版（2026-12-10 调研）。**完整逆向证据见仓库 vibex-re 会话产物**（CONTRACT.md、MODELS.md 与 `vibex-re/data/` 抓包）。
+
+## 三个"模型"概念，别混
+
+| 层 | 是什么 | 插件里对应 | 是否需登录 |
+|---|---|---|---|
+| 编码模型（coding LLM provider） | VibeX 编辑器"AI 写代码"用的 LLM，按项目可切 | `vibex_code_models` / `vibex_app_action action=llm-provider` | 需要（未登录 401 TOKEN_MISSION，实测） |
+| LLM 网关对话模型 | RunningHub OpenAI 兼容网关的聊天模型 | provider 对话模型 / `vibex_models` | 对话要企业级-共享 API Key；目录公开 |
+| AIGC 模型 | 生图/生视频/TTS/3D 等 endpoint | `vibex_generate`（OpenAPI v2 submit/query） | 企业级-共享 API Key |
+
+## 编码模型：实测 17 个 provider（`GET /vc/api/llm-providers`）
+
+档位：`lite`（免费额度）/ `lite-paid`（Lite 用尽后按量）/ `pro`（钱包/积分实扣，建议余额 ≥¥30 或 ≥3000 积分）/ `custom`。免费档也有 token 计费倍率（`quota_token_multiplier`），倍率越高免费额度消耗越快。
+
+| provider id | 显示名 | 档位 | 上游 | 倍率 |
+|---|---|---|---|---|
+| free-qwen-3.8-flash-next | Free-Qwen3.8 Flash Next | lite | qwen/qwen3.8-flash-next | 0.01 |
+| free-deepseek-v4.1-flash | Free-DSV4.1 Flash | lite | deepseek/deepseek-v4.1-flash | 0.5 |
+| free-glm-5.2 | Free-GLM5.3 Flash | lite | glm/glm-5.3-flash | 0.5 |
+| `0` | Free-Doubao2.1 Pro | lite | bytedance/doubao-seed-evolving | 1.0 |
+| free-qwen-3.8-max | Free-Qwen3.8 Max | lite | qwen/qwen3.8-max | 2.0 |
+| lite-paid | Lite 按量 | pro | xai/grok-4.6（跟随免费 Lite） | 1.0 |
+| paid-qwen-3.8-flash-next / paid-glm-5.3-flash / paid-deepseek-v4.1-flash | 同名付费版 | pro | 对应免费档上游 | 1.0 |
+| pro-0 | Doubao 2.1 Pro（7折） | pro | bytedance/doubao-seed-evolving | 1.0 |
+| paid-qwen-3.8-max | Qwen3.8 Max | pro | qwen/qwen3.8-max | 1.0 |
+| paid-kimi-k3 | Kimi K3（8.5折） | pro | moonshotai/kimi-k3 | 1.0 |
+| paid-minimax-m4 | MiniMax M4 | pro | minimax/minimax-m4 | 1.0 |
+| anthropic/claude-opus-4.7 | Claude Opus 4.7 | custom | 同 id | 1.0 |
+| anthropic/claude-sonnet-4.6 | Claude Sonnet 4.6 | custom | 同 id | 1.0 |
+| glm-5.1 | GLM 5.1 | custom | glm-5.1 | 1.0 |
+| `2` | test | custom | bytedance/doubao-seed-evolving | 1.0 |
+
+上游 LLM 目录 30 个（均 owned_by runninghub）：Qwen 3.6~4、DeepSeek v4/v4.1（flash/pro/vision-exp）、GLM 5.2~5.4、Doubao-Seed 2.0~2.1、Kimi K3/K3.1-pro、MiniMax M2.7/M3.1/M4，含 context 与 CNY/1K 双向单价——这就是 LLM 网关 CN 目录的来源（插件 `context.mjs` 里的 30 条兜底表即 2026-12-10 实测快照）。
+
+## LLM 网关对话模型
+
+- CN：`https://llm.runninghub.cn/v1`；HK：`https://llm.runninghub.ai/v1`（独立域名，不能靠 baseURL 兜）。
+- 目录 `/v1/models` 公开（实测 200）；**对话必须企业级-共享 API Key**，网页令牌调网关实测 `APIKEY_USER_NOT_FOUND`。
+
+## AIGC 模型：546 个 endpoint（model-registry.public.json，public-2026-04-29）
+
+output_type 分布：video 241 / image 138 / LLM 文本 76 / 3d 48 / audio 43。主要家族（数量）：Kling 51、Seedance 32、MiniMax 30、Vidu 26、Wan+alibaba 25+42、Seedream 25、RHArt 全能聚合 59+49+8+17+26+8、Tripo ~40、TopazLabs 19、Mureka 17、PixVerse 15、HiTem3D 14、Marble 13 等。每个 endpoint 带 `endpoint/output_type/category/params` 完整参数 schema，可直接用 `vibex_generate` 编程调用（如 `rhart-image-n-pro/text-to-image`）。
+
+官方文档口径：视频 322 / 图像 189 / 音频 47 / 3D 16 个模型（runninghub-api-doc-cn/llms.txt）。GPT/Gemini 在 AIGC registry 无独立家族；Claude 仅出现在编码侧 custom 档。
+
+## 计费与额度（实测）
+
+- Lite 日额度实测 `daily_token_limit` 1 亿（weighted 1400 万，display_scale 7.14），`token_ratio` 0.001，全平台日成本上限 ¥8000；缓存命中按 0.1 折算。
+- 三种余额：新版积分制（`billing_version: NEW`，`/uc/point/summary` 的 balancePoint + 分桶）与旧版 RH币+钱包并存；门槛 lite_paid ¥10/1000 积分、pro/ultra ¥30/3000 积分；充值页 `https://www.runninghub.cn/vip-rights/1`（AIGC 余额不足跳 `/vip-rights/4`）。
+- 创作者 markup：对访客调用 RunningHub 模型加价 0-100%，SKU 或 family（endpoint 前缀）钉住，最多 50 条；每日加价金额有平台上限。**插件未封装 markup 接口**，请在 VibeX 网页操作。
+- 能力配置（`/vc/api/capabilities/options` 实测）：必需 `rh-aigc`（生图生视频）、`rh-llm`（LLM 文本）、`rh-ai-app`（AI 应用接入）；可选 `rh-login`、`local-auth`、`rh-agent`。对应插件工具 `vibex_capabilities`。

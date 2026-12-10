@@ -1,0 +1,52 @@
+{
+  "name": "magpie-vibex",
+  "version": "1.0.0",
+  "description": "VibeX (RunningHub) for magpie: RunningHub LLM models, one-click site login, and every VibeX site function as tools",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "vibex",
+    "runninghub",
+    "llm",
+    "ai-app-builder"
+  ],
+  "license": "MIT",
+  "author": "nircikt",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nircikt/magpie-vibex.git"
+  },
+  "homepage": "https://github.com/nircikt/magpie-vibex#readme",
+  "bugs": {
+    "url": "https://github.com/nircikt/magpie-vibex/issues"
+  },
+  "magpie": {
+    "name": "VibeX",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwZjE3MjYiLz48cGF0aCBkPSJNMTQgMTlsMTAgMjZoN2wxMC0yNmgtOGwtNS41IDE2LjJMMjIgMTl6IiBmaWxsPSIjNDVlMGIwIi8+PHBhdGggZD0iTTM4IDQwaDEydi01SDQweiIgZmlsbD0iI2ZmZiIgb3BhY2l0eT0iLjg1Ii8+PC9zdmc+",
+    "providers": {
+      "vibex": {
+        "id": "vibex",
+        "name": "VibeX（RunningHub）",
+        "website": "https://vibex.runninghub.cn"
+      }
+    },
+    "maxConcurrency": 2
+  },
+  "scripts": {
+    "test": "node --test tests/auth.test.mjs tests/llm.test.mjs tests/tools.test.mjs",
+    "check": "node scripts/check.mjs"
+  }
+}

@@ -1,0 +1,12 @@
+node_modules/
+*.log
+.DS_Store
+__pycache__/
+.env
+.env.*
+!.env.example
+coverage/
+*.tsbuildinfo
+# 本地联调临时物
+*.tmp
+*.cache
