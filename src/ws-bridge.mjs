@@ -8,6 +8,8 @@ import { API, WEB_ORIGIN } from "./context.mjs"
 import { vibexHeaders } from "./auth.mjs"
 import { describeError, num, request, str } from "./http.mjs"
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
 const WS_BASE = `${WEB_ORIGIN.replace(/^http/u, "ws")}/app-ws`
 const CWD = "/workspace/app"
 const PING_INTERVAL_MS = 20_000
@@ -169,7 +171,24 @@ export function flattenMessages(messages) {
  * 失败 { ok:false, error, reason, hint? }。
  */
 export async function runCodingPrompt(options = {}) {
-  const first = await runOnce(options)
+  const deployWaitMs = num(options.deployWaitMs, 150_000)
+  const deadline = Date.now() + deployWaitMs
+  let first = await runOnce(options)
+  // 新建 app 的容器要几分钟才部署好：这段窗口里 init_root 会被拒 DEPLOY_ERROR / WS 直接 1002。
+  // 官方客户端就是不断重连等容器起来，这里退避重试直到容器就绪或超时。
+  while (
+    !first.ok &&
+    !first.deltasEmitted &&
+    Date.now() < deadline &&
+    !(options.signal?.aborted) &&
+    options.reuse !== false &&
+    typeof options.WebSocketImpl !== "function" &&
+    (first.reason === "closed" || first.reason === "network") &&
+    /DEPLOY_ERROR|code 1002/iu.test(str(first.error))
+  ) {
+    await sleep(num(options.deployBackoffMs, 8000))
+    first = await runOnce(options)
+  }
   // 连接复用被服务端掐掉（closed/network）时，整条回退到全新连接再试一次；
   // 但本轮已吐过 delta 就不能整条重跑（会把完整答案再吐一遍），如实返回失败。
   if (!first.ok && !first.deltasEmitted && (first.reason === "closed" || first.reason === "network") && options.reuse !== false && typeof options.WebSocketImpl !== "function") {

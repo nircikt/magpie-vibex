@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 1.1.5 — 2026-12-10
+
+- **修容器冷启动**：新建 app 的容器要几分钟部署，期间 init_root 被拒 `DEPLOY_ERROR` / WS 直接 `1002`。旧版当致命错误直接 ✗；官方客户端是不断重连等容器就绪，1.1.5 同样退避（8s 间隔，默认最多 150s）重试，容器起来后自动恢复。测试仍 49/49（重试循环对注入 WebSocketImpl 的测试关闭，不影响用例）。
+
 ## 1.1.4 — 2026-12-10
 
 - **修 APP_DELETING 红条**：账号下旧 app 已被删除（GET /vc/api/apps 返回 `apps:[]`），但 metaCache 仍持有旧 app_id，所有免费模型都收到 `APP_DELETING`。1.1.4 遇 APP_DELETING/APP_NOT_FOUND 自动丢 meta 缓存、重取 app 并重试一次；账号下没有 app 时自动建默认 web 项目并 start，再继续对话；fetchAppMeta 跳过 status_cached 含 deleting 的项目。
