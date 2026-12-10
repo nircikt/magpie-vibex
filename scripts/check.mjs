@@ -1,8 +1,16 @@
-import { readFileSync, readdirSync, statSync } from "node:fs"
+import { readFileSync, readdirSync, statSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const url4 = (path) => pathToFileURL(path).href
+
+// 自检必须与本机登录态隔离：loader 会读 store/session，指向空临时文件才能断言「未登录」分支
+const isolate = mkdtempSync(join(tmpdir(), "vibex-check-"))
+writeFileSync(join(isolate, "plugin-auth.json"), "{}")
+writeFileSync(join(isolate, "vibex-session.json"), "{}")
+process.env.VIBEX_AUTH_STORE = join(isolate, "plugin-auth.json")
+process.env.VIBEX_SESSION_FILE = join(isolate, "vibex-session.json")
 
 // 上线前自检：动态 import 真源码 + 断言契约，避免「能跑但静默失效」。
 // 注意：本文件与测试一律用「形状正确的合成令牌」，绝不写真实凭据。
