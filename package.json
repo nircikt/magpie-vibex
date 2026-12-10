@@ -46,7 +46,7 @@
     "maxConcurrency": 2
   },
   "scripts": {
-    "test": "node --test tests/auth.test.mjs tests/llm.test.mjs tests/tools.test.mjs tests/refresh.test.mjs",
+    "test": "node --test",
     "check": "node scripts/check.mjs"
   }
 }

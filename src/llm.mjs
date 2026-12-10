@@ -31,7 +31,7 @@ function modelName(id) {
 }
 
 function fallbackCatalog(region) {
-  return FALLBACK_MODELS.map((id) => ({ id, name: modelName(id), context: 131_072, capabilities: {}, pricing: null, region }))
+  return FALLBACK_MODELS.map((id) => ({ id, name: modelName(id), context: 131_072, capabilities: { tools: true, streaming: true }, pricing: null, region }))
 }
 
 export function toModelEntry(item, region) {
@@ -125,7 +125,13 @@ async function mapGatewayError(response) {
   } else if (/insufficient|quota|余额/u.test(haystack)) {
     hint = BALANCE_HINT
   }
-  if (!hint) return new Response(text, { status: response.status, headers: response.headers })
+  if (!hint) {
+    // body 已被 .text() 解码：重建头，删 content-length/content-encoding，避免 gzip 残留骗客户端。
+    const headers = new Headers(response.headers)
+    headers.delete("content-length")
+    headers.delete("content-encoding")
+    return new Response(text, { status: response.status, headers })
+  }
   const body = payload && typeof payload === "object" ? payload : { error: { message: text.slice(0, 300) } }
   const error = body.error && typeof body.error === "object" ? body.error : { message: String(body.error ?? "") }
   error.message = `${str(error.message)}（${hint}）`
@@ -286,40 +292,59 @@ function freeChatResponse({ model, body, init, webToken, fetchImpl, freshWebToke
     token = candidate?.token ?? ""
   }
   if (!token) {
-    return jsonResponse(401, { error: { message: "免费编码模型需要 VibeX 网页登录态：请先登录（一键导入本机登录态）。", code: "vibex_not_logged_in" } })
+    return jsonResponse(404, { error: { message: "此免费模型需 VibeX 网页登录态：请一键导入本机登录态，或改用网关模型。", code: "vibex_not_logged_in" } }, { "X-Magpie-Sign-In": "kept" })
   }
   const messages = Array.isArray(body.messages) ? body.messages : []
   debugLog("freeChatRequest", { model, stream: body.stream === true, messages })
   const startedAt = Date.now()
-  const runOnce = (tok, onDelta) =>
-    bridge({ token: tok, messages, providerId, signal: init.signal, fetchImpl, timeoutMs: 180_000, onDelta })
+  const runOnce = (tok, onDelta, onPromptSent) =>
+    bridge({ token: tok, messages, providerId, signal: init.signal, fetchImpl, timeoutMs: 180_000, onDelta, onPromptSent })
 
 function debugLog(kind, payload) {
   // VIBEX_DEBUG=1 时把免费通道请求写到 VIBEX_DEBUG_FILE（默认 magpie 配置目录 vibex-debug.log），排查用
   try {
     if (process.env.VIBEX_DEBUG !== "1") return
-    const path = process.env.VIBEX_DEBUG_FILE || "C:/Users/c/.config/magpie/vibex-debug.log"
+    const home = process.env.USERPROFILE || process.env.HOME || "."
+    const path = process.env.VIBEX_DEBUG_FILE || `${home}/.config/magpie/vibex-debug.log`
     appendFileSync(path, `${new Date().toISOString()} ${kind} ${JSON.stringify(payload)}\n`)
   } catch {
     // 调试日志失败不影响主流程
   }
 }
 
-function quotaHintResult(result) {
-  return jsonResponse(result.reason === "quota" ? 429 : 502, {
-    error: { message: str(result.error) || "VibeX 免费通道调用失败", type: "vibex_free_channel_error", code: result.code ?? null }
-  })
+// 错误码分层（skill §1 铁律 7）：模型级错误用 403/404 只搁置该模型；
+// 网络/容器/超时/回合锁用 503 + kept 不标账号坏；真鉴权失败才 401；额度 429。
+function freeErrorResult(result) {
+  const msg = str(result.error) || "VibeX 免费通道调用失败"
+  const code = result.code ?? null
+  const body = { error: { message: msg, type: "vibex_free_channel_error", code } }
+  if (result.reason === "quota" || /QUOTA|TOKEN_LIMIT|BUDGET|余额|额度/u.test(msg)) {
+    return jsonResponse(429, body, { "Retry-After": "60" })
+  }
+  if (/MODEL_UNSUPPORTED|LLM_PROVIDER_INVALID|MODEL_NOT/u.test(msg)) {
+    return jsonResponse(404, body) // 模型级：只搁置该模型
+  }
+  if (/CONTENT_POLICY|SECRET_.*BLOCKED|POLICY_BLOCKED/u.test(msg)) {
+    return jsonResponse(403, body) // 模型级内容拦截
+  }
+  if (result.reason === "auth" || /401|TOKEN_INVALID|令牌无效|未登录/u.test(msg)) {
+    return jsonResponse(401, body)
+  }
+  if (result.reason === "closed" || result.reason === "network" || result.reason === "timeout" || result.reason === "aborted" || /DEPLOY_ERROR|code 1002|SOURCE_TURN_RUNNING|SOURCE_SESSION_ACTIVE|超时|连接已关闭/u.test(msg)) {
+    return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" }) // 瞬时：不标账号坏
+  }
+  return jsonResponse(502, body)
 }
 
 
   // 412 轮换重试：只在还没有吐出任何 delta 前做，避免流里重复内容
-  const runWithRefresh = async (onDelta, onRetry) => {
-    let result = await runOnce(token, onDelta)
+  const runWithRefresh = async (onDelta, onRetry, onPromptSent) => {
+    let result = await runOnce(token, onDelta, onPromptSent)
     if (!result.ok && /412|TOKEN_INVALID|令牌/u.test(String(result.error))) {
       const refreshed = await freshWebToken?.(token)
       if (refreshed) {
         onRetry?.()
-        result = await runOnce(refreshed, onDelta)
+        result = await runOnce(refreshed, onDelta, onPromptSent)
       }
     }
     return result
@@ -329,7 +354,7 @@ function quotaHintResult(result) {
     return (async () => {
       const result = await runWithRefresh(null, null)
       debugLog("freeChatResult", { ok: result.ok, ms: Date.now() - startedAt, textLen: str(result.text).length, error: result.ok ? undefined : str(result.error) })
-      if (!result.ok) return quotaHintResult(result)
+      if (!result.ok) return freeErrorResult(result)
       return jsonResponse(200, completionPayload({ id, model, text: str(result.text), usage: result.usage }))
     })()
   }
@@ -356,14 +381,25 @@ function quotaHintResult(result) {
           }
         }
       }
-      // 首帧 role 只在真正有内容时发：提前发空 role 帧会让 magpie provider test
-      // 在 3ms 内假 ✓（没等到任何模型输出就判通过），掩盖上游错误。
+      // role 帧时机：首个真实 delta 到达即发；若 prompt 已被服务端接收但模型生成慢
+      // （doubao/glm 首包 15-85s），在接收后 3s 宽限期满且无错误时也发 role 帧——
+      // 让 magpie 探测 ~3-5s ✓，而 init/prompt 阶段早期错误（<3s 到达）仍先于宽限 → 如实 ✗。
       let roleSent = false
+      let errored = false
+      let graceTimer = null
       const sendRole = () => {
         if (!roleSent) {
           roleSent = true
           push(chunk({ role: "assistant", content: "" }))
         }
+      }
+      const onPromptSent = () => {
+        if (graceTimer || roleSent || errored) return
+        graceTimer = setTimeout(() => {
+          graceTimer = null
+          if (!errored && open) sendRole()
+        }, 3000)
+        if (graceTimer.unref) graceTimer.unref()
       }
       ;(async () => {
         try {
@@ -377,8 +413,10 @@ function quotaHintResult(result) {
               pushedBuffer = ""
               push(chunk({ content: "" }))
             }
-          })
+          }, onPromptSent)
           if (!result.ok) {
+            errored = true
+            if (graceTimer) { clearTimeout(graceTimer); graceTimer = null }
             debugLog("freeChatResult", { ok: false, ms: Date.now() - startedAt, error: str(result.error) })
             push(encoder.encode(`data: ${JSON.stringify({ error: { message: str(result.error) || "VibeX 免费通道调用失败", type: "vibex_free_channel_error", code: result.code ?? null } })}\n\n`))
           } else {

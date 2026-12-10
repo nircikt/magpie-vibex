@@ -51,8 +51,8 @@ export function freeCodingEntries() {
         input: { ...TEXT_ONLY },
         output: { ...TEXT_ONLY }
       },
-      limit: { context: model.context },
-      quotaMultiplier: model.multiplier
+      limit: { context: model.context, output: 8_192 },
+      rate: model.multiplier
     }
   }
   return entries
@@ -139,19 +139,24 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
         input: { ...TEXT_ONLY, image: vision, audio },
         output: { ...TEXT_ONLY }
       },
-      limit: { context: model.context || 131_072 },
-      ...(model.pricing ? { pricing: model.pricing } : {})
+      limit: { context: model.context || 131_072, output: 8_192 },
+      ...(model.pricing ? { cost: { input: model.pricing.input ?? 0, output: model.pricing.output ?? 0 } } : {})
     }
   }
   return entries
 }
 
+let lastCatalog = null
 export async function loadModels({ region = DEFAULT_REGION, fetchImpl, budgetMs = 4_000 } = {}) {
   const task = fetchCatalog({ region, fetchImpl }).catch(() => [])
+  // 后台刷新：预算超时后目录仍继续拉，拉到就填缓存供下次用（不阻塞 config init）。
+  task.then((m) => { if (m && m.length) lastCatalog = m })
   const budget = new Promise((resolve) => {
     const timer = setTimeout(() => resolve(null), budgetMs)
     if (timer.unref) timer.unref()
   })
   const models = await Promise.race([task, budget])
-  return models ?? task
+  if (models && models.length) { lastCatalog = models; return models }
+  // 预算赢了：返回同步缓存（绝不返回未 settle 的 Promise，否则外层 await 继续等满 fetch 超时）。
+  return lastCatalog ?? []
 }

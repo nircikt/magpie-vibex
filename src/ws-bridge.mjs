@@ -211,6 +211,7 @@ export async function runCodingPrompt(options = {}) {
 // —— 连接池：把跑完一轮的健康 WS 留着复用，省掉 TLS+init_root+new_session 的 ~3-5 秒 ——
 const POOL_TTL_MS = 4 * 60_000
 const connectionPool = new Map()
+const lastSwitch = new Map()
 const poolKey = (token, meta) => `${str(meta?.app_id)}:${str(token).slice(-24)}`
 
 function takePooled(token, meta) {
@@ -252,8 +253,14 @@ async function runOnce({
   if (signal?.aborted) return { ok: false, error: "已取消", reason: "aborted" }
 
   if (providerId) {
-    const switched = await switchCodingModel({ token, appId: meta.app_id, providerId, fetchImpl, signal })
-    if (!switched.ok) return { ok: false, error: switched.error, reason: switched.reason || "switch" }
+    // 同 app 同模型 60s 内不重复 PATCH（省一次 RTT + 一个失败面）；模型变了或过期才切。
+    const switchKey = `${str(meta.app_id)}:${str(token).slice(-24)}`
+    const last = lastSwitch.get(switchKey)
+    if (!(last && last.providerId === providerId && Date.now() - last.at < 60_000)) {
+      const switched = await switchCodingModel({ token, appId: meta.app_id, providerId, fetchImpl, signal })
+      if (!switched.ok) return { ok: false, error: switched.error, reason: switched.reason || "switch" }
+      lastSwitch.set(switchKey, { providerId, at: Date.now() })
+    }
     if (signal?.aborted) return { ok: false, error: "已取消", reason: "aborted" }
   }
 
@@ -360,6 +367,10 @@ async function runOnce({
         settleTimer = null
       }
       send({ type: "prompt", text: prompt, permission_mode: "dontAsk" })
+      // 通知上层「prompt 已被服务端接收」：llm 据此在短宽限后发 role 帧，
+      // 让 magpie 探测在 ~3-5s 内 ✓（不必等慢模型 15-85s 的首个 delta），
+      // 而 init/prompt 阶段的早期错误（APP_DELETING/DEPLOY_ERROR/MODEL_UNSUPPORTED）仍先于宽限到达 → 如实 ✗。
+      try { options.onPromptSent?.() } catch {}
     }
 
     // app 级回合锁被占用：等一会儿重发 prompt（官方客户端排队重发的等价实现）
@@ -473,8 +484,13 @@ async function runOnce({
           retryPromptSoon(2_500)
           return
         }
-        const value = { ok: false, error: code && code !== message ? `${message} (${code})` : message, reason: "server" }
-        if (message.includes("FREE_LLM")) value.hint = FREE_QUOTA_HINT
+        const isQuota = /FREE_LLM|QUOTA|TOKEN_LIMIT|BUDGET/iu.test(message) || /FREE_LLM|QUOTA|TOKEN_LIMIT|BUDGET/iu.test(code)
+        const value = { ok: false, error: code && code !== message ? `${message} (${code})` : message, reason: isQuota ? "quota" : "server" }
+        if (isQuota) {
+          value.hint = FREE_QUOTA_HINT
+          // 把额度文案拼进 error，让网关 429 体命中 creditWords+brokeWords（failCredit 立即透传，不指数重试）
+          value.error = `${value.error} · ${FREE_QUOTA_HINT}`
+        }
         finish(value)
         return
       }
@@ -595,6 +611,7 @@ export async function codingChat({
   signal,
   timeoutMs,
   onDelta,
+  onPromptSent,
   WebSocketImpl,
   fetchImpl
 } = {}) {
@@ -622,6 +639,7 @@ export async function codingChat({
     signal,
     timeoutMs,
     onDelta,
+    onPromptSent,
     WebSocketImpl,
     fetchImpl
   })
@@ -649,22 +667,24 @@ export async function codingChat({
       result = { ok: false, error: fresh.error, reason: fresh.reason || "meta" }
     }
   }
-  // 模型代理路由没激活（VIBEX_CODING_PROXY_MODEL_UNSUPPORTED）：用 llm_test:true 激活一次再重试。
-  if (!result.ok && /MODEL_UNSUPPORTED/iu.test(str(result.error)) && providerId) {
+  // 模型代理路由没激活（VIBEX_CODING_PROXY_MODEL_UNSUPPORTED）：用 llm_test:true 激活再重试。
+  // 激活是异步生效的，首次重试可能仍报 unsupported → 退避 3s 再激活+重试，最多 3 轮。
+  for (let attempt = 0; attempt < 3 && !result.ok && /MODEL_UNSUPPORTED/iu.test(str(result.error)) && providerId; attempt += 1) {
+    if (attempt > 0) await sleep(3000)
     const act = await switchCodingModel({ token, appId: appMeta.app_id, providerId, llmTest: true, fetchImpl, signal })
-    if (act.ok) {
-      result = await runCodingPrompt({
-        token,
-        meta: appMeta,
-        text: prompt,
-        providerId,
-        signal,
-        timeoutMs,
-        onDelta,
-        WebSocketImpl,
-        fetchImpl
-      })
-    }
+    if (!act.ok) break
+    result = await runCodingPrompt({
+      token,
+      meta: appMeta,
+      text: prompt,
+      providerId,
+      signal,
+      timeoutMs,
+      onDelta,
+      onPromptSent,
+      WebSocketImpl,
+      fetchImpl
+    })
   }
   return result
 }

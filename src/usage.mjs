@@ -8,15 +8,18 @@ import { API } from "./context.mjs"
 const CACHE_TTL = 60_000
 const cache = new Map()
 
-function windowOf({ id, label, used, limit, unit, display, aside, resetAt }) {
-  const window = { id, label, ...(display ? { display } : {}) }
-  if (Number.isFinite(used) && Number.isFinite(limit) && limit > 0) {
+function windowOf({ id, name, label, used, limit, unit, display, aside, resetAt, resetsAt }) {
+  // 契约权威字段是 name/resetsAt（resetAt 宿主不认）；used 与 limit 解耦：
+  // 厂商报了 used 就原样给，limit 缺失用 display/aside 兜，绝不因 limit 缺失丢 used。
+  const window = { id, name: name || label, ...(display ? { display } : {}) }
+  if (Number.isFinite(used)) {
     window.used = used
-    window.limit = limit
+    if (Number.isFinite(limit) && limit > 0) window.limit = limit
     if (unit) window.unit = unit
   }
   if (aside) window.aside = aside
-  if (resetAt) window.resetAt = resetAt
+  const reset = resetsAt || resetAt
+  if (reset) window.resetsAt = reset
   return window
 }
 
@@ -36,6 +39,7 @@ async function fetchPointSummary({ token, fetchImpl, signal }) {
 
 async function fetchLiteUsage({ token, fetchImpl, signal }) {
   const result = await request({ url: `${API}/me/lite-usage`, headers: vibexHeaders(token), timeoutMs: 12_000, fetchImpl, signal })
+  if (result.status === 401 || result.status === 403) return { authFail: true }
   if (!result.ok || !result.json) return null
   return result.json
 }
@@ -47,16 +51,18 @@ function buildWindows({ lite, points }) {
     const limit = num(lite.daily_token_limit_weighted)
     // 铁律：厂商没报 used（tokens_weighted 缺失）就绝不写 used=0（0=已用尽会误路由）
     const hasUsed = Number.isFinite(Number(lite?.tokens_weighted))
-    const pct = hasUsed && limit > 0 ? Number(((used / limit) * 100).toFixed(2)) : undefined
+    const hasLimit = limit > 0
+    const pct = hasUsed && hasLimit ? Number(((used / limit) * 100).toFixed(2)) : undefined
     windows.push(
       windowOf({
         id: "vibex-lite-daily",
         label: "VibeX 每日 Lite 额度",
-        used: pct,
-        limit: pct === undefined ? undefined : 100,
-        unit: "%",
+        // limit 缺失时仍原样报 used（raw tokens），不丢厂商数据
+        used: pct !== undefined ? pct : (hasUsed ? used : undefined),
+        limit: pct !== undefined ? 100 : undefined,
+        unit: pct !== undefined ? "%" : (hasUsed ? "tokens" : undefined),
         display: hasUsed
-          ? `${(used / 10_000).toFixed(1)} 万 / ${(limit / 10_000).toFixed(0)} 万 tokens`
+          ? `${(used / 10_000).toFixed(1)} 万${hasLimit ? ` / ${(limit / 10_000).toFixed(0)} 万` : ""} tokens`
           : undefined,
         aside: lite.cost_yuan ? `≈¥${num(lite.cost_yuan).toFixed(2)}` : undefined,
         resetAt: str(lite.reset_at) || undefined
@@ -95,6 +101,12 @@ export function usageHook({ fetchImpl } = {}) {
       fetchLiteUsage({ token, fetchImpl }),
       fetchPointSummary({ token, fetchImpl })
     ])
+    // 真 401/403 才标 expired（网络抖动/5xx 不标，让宿主下次重试）；额度卡如实告知需重登。
+    if (lite?.authFail) {
+      const value = { plan: "VibeX", windows: [], signIn: "expired", error: "VibeX 网页���录态已过期，请重新一键导入本机登录态" }
+      cache.set(token, { value, expiresAt: now + 5_000 })
+      return value
+    }
     const value = {
       plan: str(record?.metadata?.plan) || (points?.billingVersion ? `RH ${str(points.billingVersion)}` : "VibeX"),
       windows: buildWindows({ lite, points })

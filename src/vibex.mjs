@@ -29,7 +29,14 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
       fetchImpl,
       signal
     })
-    if (result.ok) return { ok: true, reason: "ok", status: result.status, data: result.json ?? result.text }
+    if (result.ok) {
+      // 200 也可能藏业务错误信封（code≠0/200）：归一为失败，避免 17 个工具假成功（坑 A9/K3）。
+      const bizCode = result.json?.code
+      if (bizCode !== undefined && bizCode !== null && Number(bizCode) !== 0 && Number(bizCode) !== 200) {
+        return { ok: false, reason: "http", status: result.status, error: describeError(result), json: result.json }
+      }
+      return { ok: true, reason: "ok", status: result.status, data: result.json ?? result.text }
+    }
     if (isVibexAuthFailure(result.json) || result.status === 401 || result.status === 403) {
       return { ok: false, reason: "auth", status: result.status, error: "VibeX 登录态无效或已过期", json: result.json }
     }
