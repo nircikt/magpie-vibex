@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 1.1.0 — 2026-12-10
+
+unreleased（代码实现中；本条按 2026-12-10 实测事实先行记录口径）。
+
+- 登录后自动 `POST /uc/apiKey/createConsumer {}` 获取个人对话 API Key（非破坏：首次创建返回完整 32 位 key，已存在则 301、不动现有 key）。根除拿网页 JWT 当 key 调网关的 401 `APIKEY_USER_NOT_FOUND`（个人 key 实测过网关鉴权；余额为 0 时上游返回 429 `insufficient_quota`，免费额度不覆盖网关对话）。
+- 新工具 `vibex_api_key`（工具总数 16 → 17）：`status`（查掩码状态，`POST /uc/apiKey/get {type:"SHARED"}` 只回 `xxxx****xxxx`）、`create`（createConsumer）、`reset`（`GET /uc/openapi/reset`，破坏性：旧 key 立即失效，需 `confirm=true`）。
+- 站点工具遇 412 `TOKEN_INVALID` 自动从本机浏览器 Local Storage 读最新 www 域（`https://www.runninghub.cn`）`Rh-Accesstoken` 并重试一次。背景：网页令牌按 epoch 轮换，实测 14:25 可用的 token 14:38 起全部 412；www 域令牌在 vibex `/vc/api` 与 www `/uc/*` 上均有效（capabilities / llm-providers / lite-usage 全 200）。
+- 插件自有会话缓存文件 `vibex-session.json`：刷新到的最新令牌等会话态存这里，**不写 magpie 的 `plugin-auth.json`**，避免宿主内存态回写风险。
+- 文档：`docs/KNOWN_ISSUES.md` 标题改「已知限制（1.1.0）」，新增 ⑨ epoch 轮换 412、⑩ 个人 API Key 方案（get 永远只回掩码、丢失只能 reset）、⑪ 429 insufficient_quota（免费额度只覆盖站内 lite 档编码模型；共享 key 接口返回 `billingRate:6.00`，含义以官方文档为准；充值 https://www.runninghub.cn/vip-rights/1 ）。README / MODELS.md 同步实测口径。
+
 ## 1.0.1 — 2026-12-10
 
 文档与实测数据更新（代码行为不变）。

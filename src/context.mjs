@@ -60,7 +60,7 @@ export const FALLBACK_MODELS = [
   "deepseek/deepseek-v4-flash",
   "qwen/qwen3.6-flash",
   "bytedance/doubao-seed-2.0-lite",
-  "bytedance/doubao-seed-2.0-character",
+  "bytedance/doubao-seed-character",
   "minimax/minimax-m4",
   "minimax/minimax-m3.1-flash",
   "minimax/minimax-m2.7",
@@ -69,3 +69,7 @@ export const FALLBACK_MODELS = [
 
 // config()/provider.models() 里没写全五类模态时，宿主会回退 models.dev 投票——必须写全。
 export const TEXT_ONLY = { text: true, image: false, audio: false, video: false, pdf: false }
+
+// 余额类错误（429 insufficient_quota 等）的统一文案：免费额度与按量计费是两条账（实测 2026-12-10）。
+export const BALANCE_HINT =
+  "LLM 网关/OpenAPI 按量计费，账户余额不足；每日免费百亿 Token 额度只覆盖 VibeX 站内编码模型（lite 档），不含 OpenAPI"

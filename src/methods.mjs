@@ -1,7 +1,9 @@
 import { API_KEY_PAGE, SSO_LOGIN, VIBEX_HOME } from "./context.mjs"
 import { accountLabel, credentialKind, isExpired, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
 import { pickFetch, request, str } from "./http.mjs"
-import { LOCAL_IMPORT_HINT, scanLocalApiKey, scanLocalTokens } from "./local-import.mjs"
+import { LOCAL_IMPORT_HINT, pickBrowserToken, scanLocalApiKey, scanLocalTokens } from "./local-import.mjs"
+import { resolveChatKey } from "./rh-key.mjs"
+import { writeSession } from "./session.mjs"
 import { API } from "./context.mjs"
 
 const POLL_INTERVAL_MS = 2_000
@@ -35,6 +37,29 @@ function chatKeyFor({ webToken, options, localApiKey }) {
   if (localApiKey?.key) return { key: localApiKey.key, source: localApiKey.source }
   if (webToken) return { key: webToken, source: "web-token" }
   return { key: "", source: "none" }
+}
+
+// 登录成功后顺手把对话 key 备好：只做非破坏的 create（已存在返回 needsReset，不动现有 key）。
+// 成功时完整 key 只写进插件自有会话缓存（vibex-session.json），不碰 magpie 的 plugin-auth.json。
+async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs } = {}) {
+  if (!webToken) return { chat: null, needsReset: false }
+  try {
+    const resolved = await resolveChatKey(webToken, { fetchImpl, signal, timeoutMs })
+    if (resolved.ok) {
+      writeSession(undefined, { apiKey: resolved.key, chatKeySource: resolved.source })
+      return { chat: { key: resolved.key, source: resolved.source }, needsReset: false }
+    }
+    return { chat: null, needsReset: resolved.needsReset === true }
+  } catch {
+    return { chat: null, needsReset: false }
+  }
+}
+
+// 没有现成 API Key（chat.source=web-token）时才去自动创建；created 后 chat 换成真 key。
+async function upgradeChat(chat, webToken, { fetchImpl, signal, timeoutMs } = {}) {
+  if (chat.source !== "web-token") return { chat, needsReset: false }
+  const auto = await autoChatKey(webToken, { fetchImpl, signal, timeoutMs })
+  return { chat: auto.chat ?? chat, needsReset: auto.needsReset }
 }
 
 function successOf({ webToken, userId, name, plan, chatKey, source, expiresAt, extra = {} }) {
@@ -105,24 +130,42 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           const candidates = scanLocalTokens().filter((item) => item.token)
           if (candidates.length === 0) return { type: "failed", error: LOCAL_IMPORT_HINT }
           let lastError = ""
-          for (const candidate of candidates) {
-            if (signal?.aborted) return { type: "failed", error: "已取消" }
-            const verified = await verifyCandidate(candidate.token, { fetchImpl: doFetch, signal })
-            if (!verified.ok) {
-              lastError = verified.error || lastError
-              continue
-            }
-            const chat = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
+          let sawAuth = false
+          const succeed = async (candidate, verified, source) => {
+            const base = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
+            const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal })
             return successOf({
               webToken: candidate.token,
               userId: verified.userId || candidate.userId,
               name: verified.name,
               plan: verified.wallet?.billing_version,
               chatKey: chat.key,
-              source: `local:${candidate.browser}/${candidate.profile}`,
+              source,
               expiresAt: verified.expiresAt,
-              extra: { chatKeySource: chat.source, capabilities: verified.capabilities }
+              extra: {
+                chatKeySource: chat.source,
+                capabilities: verified.capabilities,
+                ...(needsReset ? { apiKeyNeedsReset: true } : {})
+              }
             })
+          }
+          for (const candidate of candidates) {
+            if (signal?.aborted) return { type: "failed", error: "已取消" }
+            const verified = await verifyCandidate(candidate.token, { fetchImpl: doFetch, signal })
+            if (!verified.ok) {
+              lastError = verified.error || lastError
+              if (verified.reason === "auth") sawAuth = true
+              continue
+            }
+            return succeed(candidate, verified, `local:${candidate.browser}/${candidate.profile}`)
+          }
+          // 验真失败（auth 类）时兜底：pickBrowserToken 再取一次最新令牌（www 域优先、跳过过期）重试
+          if (sawAuth) {
+            const retry = pickBrowserToken()
+            if (retry?.token) {
+              const verified = await verifyWebToken(retry.token, { fetchImpl: doFetch, signal })
+              if (verified.ok) return succeed(retry, verified, `local-refresh:${retry.browser}/${retry.profile}`)
+            }
           }
           return {
             type: "failed",
@@ -155,7 +198,8 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                   lastError = verified.error || lastError
                   continue
                 }
-                const chat = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
+                const base = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
+                const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal })
                 return successOf({
                   webToken: candidate.token,
                   userId: verified.userId || candidate.userId,
@@ -164,7 +208,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                   chatKey: chat.key,
                   source: `sso:${candidate.browser}`,
                   expiresAt: verified.expiresAt,
-                  extra: { chatKeySource: chat.source }
+                  extra: { chatKeySource: chat.source, ...(needsReset ? { apiKeyNeedsReset: true } : {}) }
                 })
               }
               await sleep(POLL_INTERVAL_MS, signal)
@@ -199,7 +243,9 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
         }
         const verified = await verifyFast(raw, { fetchImpl: doFetch })
         if (!verified.ok) return { type: "failed", error: verified.error || "令牌验证失败" }
-        const chat = chatKeyFor({ webToken: raw, options, localApiKey: scanLocalApiKey() })
+        const base = chatKeyFor({ webToken: raw, options, localApiKey: scanLocalApiKey() })
+        // api 型 authorize 要快：自动创建 key 只给 8 秒预算，失败不阻塞登录
+        const { chat, needsReset } = await upgradeChat(base, raw, { fetchImpl: doFetch, timeoutMs: 8_000 })
         return successOf({
           webToken: raw,
           userId: verified.userId,
@@ -208,7 +254,11 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           chatKey: chat.key,
           source: "paste:web-token",
           expiresAt: verified.expiresAt,
-          extra: { chatKeySource: chat.source, verified: verified.unverified !== true }
+          extra: {
+            chatKeySource: chat.source,
+            verified: verified.unverified !== true,
+            ...(needsReset ? { apiKeyNeedsReset: true } : {})
+          }
         })
       }
     },

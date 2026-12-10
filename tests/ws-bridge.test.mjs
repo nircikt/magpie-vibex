@@ -1,0 +1,294 @@
+import { strict as assert } from "node:assert"
+import test from "node:test"
+
+import { codingChat, fetchAppMeta, flattenMessages, runCodingPrompt, switchCodingModel } from "../src/ws-bridge.mjs"
+
+const TOKEN = "fake.jwt.token"
+const META = {
+  app_id: "app-1",
+  name: "demo",
+  app_type: "web",
+  image: "img:1",
+  host_ip: "10.1.2.3",
+  host_ports: [{ host: 8080, container: 80 }],
+  created_at: "2026-12-01T00:00:00Z",
+  pocketbase_url: "https://pb.example"
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const deltaEvent = (text) => ({
+  type: "claude_event",
+  event: { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } }
+})
+const resultEvent = {
+  type: "claude_event",
+  event: {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    duration_ms: 1234,
+    num_turns: 1,
+    session_id: "sess-abc",
+    total_cost_usd: 0,
+    usage: { input_tokens: 10, output_tokens: 168, cache_read_input_tokens: 0 }
+  }
+}
+
+// 假 WebSocket：构造即异步 onopen；send 记录帧并按脚本回 ready / session_info / 输出。
+class FakeWS {
+  static script = "ok"
+  static instances = []
+  static reset(script) {
+    FakeWS.script = script
+    FakeWS.instances = []
+  }
+
+  constructor(url, options) {
+    this.url = url
+    this.options = options
+    this.sent = []
+    this.readyState = 1
+    this.closed = false
+    FakeWS.instances.push(this)
+    setTimeout(() => this.onopen && this.onopen(), 0)
+  }
+
+  emit(frame) {
+    setTimeout(() => this.onmessage && this.onmessage({ data: JSON.stringify(frame) }), 0)
+  }
+
+  send(raw) {
+    const frame = JSON.parse(raw)
+    this.sent.push(frame)
+    if (frame.type === "init_root") {
+      // 历史回放阶段混进来的 claude_event：prompt 之前必须被忽略
+      this.emit(deltaEvent("历史污染"))
+      this.emit({ type: "ready", cwd: "/workspace/app" })
+    } else if (frame.type === "new_session") {
+      if (FakeWS.script !== "no-session") this.emit({ type: "session_info", session_id: "sess-abc" })
+    } else if (frame.type === "prompt") {
+      if (FakeWS.script === "ok") {
+        this.emit({ type: "history_start" })
+        this.emit({ type: "history_user", text: "旧问题" })
+        this.emit({ type: "history_end" })
+        this.emit({ type: "done" }) // done 不是本轮结束标志
+        this.emit(deltaEvent("可"))
+        this.emit(deltaEvent("用"))
+        this.emit(resultEvent)
+      } else if (FakeWS.script === "assistant") {
+        this.emit({
+          type: "claude_event",
+          event: { type: "assistant", message: { content: [{ type: "text", text: "兜底" }] } }
+        })
+        this.emit(resultEvent)
+      } else if (FakeWS.script === "quota") {
+        this.emit({ type: "error", message: "FREE_LLM_QUOTA_EXCEEDED: daily free quota used up" })
+      } else if (FakeWS.script === "error") {
+        this.emit({ type: "error", message: "boom from server" })
+      }
+      // hang / no-session：prompt 后不回任何帧，供 abort / 超时场景
+    }
+  }
+
+  close() {
+    this.readyState = 3
+    this.closed = true
+    setTimeout(() => this.onclose && this.onclose({ code: 1000 }), 0)
+  }
+}
+
+async function waitFor(check, tries = 200) {
+  for (let index = 0; index < tries; index += 1) {
+    if (check()) return
+    await sleep(5)
+  }
+  throw new Error("waitFor 超时")
+}
+
+test("正常流：init_root 带 meta，new_session 先于 prompt，delta 拼接与 usage 透传", async () => {
+  FakeWS.reset("ok")
+  const deltas = []
+  const result = await runCodingPrompt({
+    token: TOKEN,
+    meta: META,
+    text: "只回复两个字：可用",
+    timeoutMs: 5000,
+    onDelta: (chunk) => deltas.push(chunk),
+    WebSocketImpl: FakeWS
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.text, "可用")
+  assert.deepEqual(deltas, ["可", "用"])
+  assert.equal(result.usage.output_tokens, 168)
+  assert.equal(result.sessionId, "sess-abc")
+  assert.equal(result.costUsd, 0)
+  assert.equal(result.durationMs, 1234)
+
+  const ws = FakeWS.instances[0]
+  assert.equal(ws.url, "wss://vibex.runninghub.cn/app-ws/app-1/ws")
+  assert.match(ws.options.headers.Cookie, /Rh-Accesstoken=fake\.jwt\.token/u)
+  assert.equal(ws.options.headers.Origin, "https://vibex.runninghub.cn")
+
+  const types = ws.sent.map((frame) => frame.type)
+  const initRoot = ws.sent.find((frame) => frame.type === "init_root")
+  assert.equal(initRoot.cwd, "/workspace/app")
+  assert.equal(initRoot.meta.app_id, "app-1")
+  assert.equal(initRoot.meta.host_ip, "10.1.2.3")
+  assert.deepEqual(initRoot.meta.host_ports, META.host_ports)
+  assert.ok(types.indexOf("new_session") < types.indexOf("prompt"), "new_session 必须在 prompt 之前")
+  const prompt = ws.sent.find((frame) => frame.type === "prompt")
+  assert.equal(prompt.text, "只回复两个字：可用")
+  assert.equal(prompt.permission_mode, "dontAsk")
+  assert.equal(ws.closed, true)
+})
+
+test("assistant 兜底：没有任何 delta 时用 assistant.message.content 文本", async () => {
+  FakeWS.reset("assistant")
+  const result = await runCodingPrompt({ token: TOKEN, meta: META, text: "hi", timeoutMs: 5000, WebSocketImpl: FakeWS })
+  assert.equal(result.ok, true)
+  assert.equal(result.text, "兜底")
+})
+
+test("error 帧：FREE_LLM_QUOTA_EXCEEDED 原样透传并带额度 hint", async () => {
+  FakeWS.reset("quota")
+  const result = await runCodingPrompt({ token: TOKEN, meta: META, text: "hi", timeoutMs: 5000, WebSocketImpl: FakeWS })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /FREE_LLM_QUOTA_EXCEEDED/u)
+  assert.match(result.hint, /今日免费额度已用完/u)
+  assert.equal(FakeWS.instances[0].closed, true)
+})
+
+test("error 帧：普通服务端错误不带额度 hint", async () => {
+  FakeWS.reset("error")
+  const result = await runCodingPrompt({ token: TOKEN, meta: META, text: "hi", timeoutMs: 5000, WebSocketImpl: FakeWS })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /boom from server/u)
+  assert.equal(result.hint, undefined)
+})
+
+test("abort：发过 cancel 帧，ok:false，连接关闭", async () => {
+  FakeWS.reset("hang")
+  const controller = new AbortController()
+  const pending = runCodingPrompt({
+    token: TOKEN,
+    meta: META,
+    text: "hi",
+    timeoutMs: 30_000,
+    signal: controller.signal,
+    WebSocketImpl: FakeWS
+  })
+  const ws = FakeWS.instances[0]
+  await waitFor(() => ws.sent.some((frame) => frame.type === "prompt"))
+  controller.abort()
+  const result = await pending
+  assert.equal(result.ok, false)
+  assert.equal(result.error, "已取消")
+  assert.ok(ws.sent.some((frame) => frame.type === "cancel"), "必须发过 cancel")
+  assert.equal(ws.closed, true)
+})
+
+test("signal 已 aborted：直接失败，不建连接", async () => {
+  FakeWS.reset("ok")
+  const controller = new AbortController()
+  controller.abort()
+  const result = await runCodingPrompt({ token: TOKEN, meta: META, text: "hi", signal: controller.signal, WebSocketImpl: FakeWS })
+  assert.equal(result.ok, false)
+  assert.equal(result.error, "已取消")
+  assert.equal(FakeWS.instances.length, 0)
+})
+
+test("超时：发 cancel 并返回 超时", async () => {
+  FakeWS.reset("hang")
+  const result = await runCodingPrompt({ token: TOKEN, meta: META, text: "hi", timeoutMs: 80, WebSocketImpl: FakeWS })
+  assert.equal(result.ok, false)
+  assert.equal(result.error, "超时")
+  const ws = FakeWS.instances[0]
+  assert.ok(ws.sent.some((frame) => frame.type === "cancel"))
+  assert.equal(ws.closed, true)
+})
+
+test("meta 校验：缺 app_id / host_ip 按服务端同款文案报错", async () => {
+  FakeWS.reset("ok")
+  const noApp = await runCodingPrompt({ token: TOKEN, meta: { ...META, app_id: "" }, text: "hi", WebSocketImpl: FakeWS })
+  assert.equal(noApp.ok, false)
+  assert.match(noApp.error, /meta\.app_id is required/u)
+  const noIp = await runCodingPrompt({ token: TOKEN, meta: { ...META, host_ip: "" }, text: "hi", WebSocketImpl: FakeWS })
+  assert.equal(noIp.ok, false)
+  assert.match(noIp.error, /meta\.host_ip required/u)
+  assert.equal(FakeWS.instances.length, 0)
+})
+
+test("flattenMessages：system 最前 + 多轮交替 + 数组 content 拍平", () => {
+  const messages = [
+    { role: "system", content: "你是编码助手" },
+    { role: "user", content: "你好" },
+    { role: "assistant", content: [{ type: "text", text: "你好！" }] },
+    { role: "user", content: [{ type: "text", text: "写个" }, { type: "image_url", image_url: { url: "x" } }, { type: "text", text: "贪吃蛇" }] }
+  ]
+  assert.equal(
+    flattenMessages(messages),
+    "系统要求：\n你是编码助手\n\n对话历史：\n用户：你好\n助手：你好！\n\n用户：写个贪吃蛇"
+  )
+  assert.equal(flattenMessages([{ role: "user", content: "hi" }]), "用户：hi")
+  assert.equal(flattenMessages([]), "")
+  assert.equal(flattenMessages([{ role: "assistant", content: "x" }]), "对话历史：\n助手：x")
+})
+
+test("fetchAppMeta：取第一个 app 组装 meta；空 apps 给建站指引", async () => {
+  let seen = null
+  const fetchImpl = async (url, init) => {
+    seen = { url, init }
+    return new Response(JSON.stringify({ apps: [META] }), { status: 200 })
+  }
+  const result = await fetchAppMeta({ token: TOKEN, fetchImpl })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.meta, META)
+  assert.equal(seen.url, "https://vibex.runninghub.cn/vc/api/apps")
+  assert.equal(seen.init.headers.Authorization, `Bearer ${TOKEN}`)
+
+  const empty = await fetchAppMeta({ token: TOKEN, fetchImpl: async () => new Response(JSON.stringify({ apps: [] }), { status: 200 }) })
+  assert.equal(empty.ok, false)
+  assert.match(empty.error, /vibex_app_create/u)
+})
+
+test("switchCodingModel：PATCH llm-provider，body 带 llm_test:false；200 信封业务码归一", async () => {
+  let seen = null
+  const ok = await switchCodingModel({
+    token: TOKEN,
+    appId: "app-1",
+    providerId: "free-qwen-3.8-flash-next",
+    fetchImpl: async (url, init) => {
+      seen = { url, init }
+      return new Response("{}", { status: 200 })
+    }
+  })
+  assert.equal(ok.ok, true)
+  assert.equal(seen.url, "https://vibex.runninghub.cn/vc/api/apps/app-1/llm-provider")
+  assert.equal(seen.init.method, "PATCH")
+  assert.deepEqual(JSON.parse(seen.init.body), { provider_id: "free-qwen-3.8-flash-next", llm_test: false })
+
+  const biz = await switchCodingModel({
+    token: TOKEN,
+    appId: "app-1",
+    providerId: "0",
+    fetchImpl: async () => new Response(JSON.stringify({ code: 403, msg: "TOKEN_MISSION" }), { status: 200 })
+  })
+  assert.equal(biz.ok, false)
+  assert.match(biz.error, /TOKEN_MISSION/u)
+})
+
+test("codingChat：meta 缺省自动 fetchAppMeta，messages 拍平后进 prompt", async () => {
+  FakeWS.reset("ok")
+  const result = await codingChat({
+    token: TOKEN,
+    messages: [{ role: "user", content: "只回复两个字：可用" }],
+    timeoutMs: 5000,
+    WebSocketImpl: FakeWS,
+    fetchImpl: async () => new Response(JSON.stringify({ apps: [META] }), { status: 200 })
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.text, "可用")
+  const prompt = FakeWS.instances[0].sent.find((frame) => frame.type === "prompt")
+  assert.equal(prompt.text, "用户：只回复两个字：可用")
+})

@@ -1,7 +1,7 @@
 import { DEFAULT_REGION, MAX_CONCURRENCY, PROVIDER, PROVIDER_ICON, PROVIDER_NAME, PROVIDER_WEBSITE } from "./context.mjs"
 import { createLoader, fetchCatalog } from "./llm.mjs"
 import { methodsHook, optionApiKey } from "./methods.mjs"
-import { configureProvider, loadModels, modelEntries } from "./models.mjs"
+import { configureProvider, freeCodingEntries, loadModels, modelEntries } from "./models.mjs"
 import { buildTools } from "./tools.mjs"
 import { usageHook } from "./usage.mjs"
 
@@ -46,7 +46,10 @@ export function createVibexPlugin(options = {}, fetchImpl) {
 
     provider: {
       id: PROVIDER,
-      models: async () => modelEntries({ models: await fetchCatalog({ region, fetchImpl: doFetch }), region })
+      models: async () => ({
+        ...freeCodingEntries(),
+        ...modelEntries({ models: await fetchCatalog({ region, fetchImpl: doFetch }), region })
+      })
     },
 
     tool: buildTools({ fetchImpl: doFetch })

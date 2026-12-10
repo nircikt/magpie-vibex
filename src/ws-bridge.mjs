@@ -1,0 +1,382 @@
+// VibeX 站内「AI 写代码」WebSocket 桥：吃每日免费加权额度（lite 档），不花钱。
+// 协议全部来自 2026-12-10 本机实测（wss://vibex.runninghub.cn/app-ws/<app_id>/ws）：
+//   init_root -> ready -> new_session -> (约1.2s 或 session_info) -> prompt
+//   输出 claude_event(stream_event/content_block_delta/text_delta)，结束认 result（done 不是结束）。
+// 铁律：token 绝不进日志/返回值；WebSocketImpl 可注入供测试。
+
+import { API, WEB_ORIGIN } from "./context.mjs"
+import { vibexHeaders } from "./auth.mjs"
+import { describeError, num, request, str } from "./http.mjs"
+
+const WS_BASE = `${WEB_ORIGIN.replace(/^http/u, "ws")}/app-ws`
+const CWD = "/workspace/app"
+const PING_INTERVAL_MS = 20_000
+const SESSION_SETTLE_MS = 1_200
+const FREE_QUOTA_HINT = "今日免费额度已用完，明天 0 点重置或切 pro 档"
+
+/**
+ * GET /vc/api/apps 取第一个 app，组装 init_root 需要的 meta。
+ * 返回 { ok:true, meta } 或 { ok:false, error, reason? }。
+ */
+export async function fetchAppMeta({ token, fetchImpl, signal } = {}) {
+  const result = await request({
+    url: `${API}/apps`,
+    headers: vibexHeaders(token),
+    fetchImpl,
+    signal
+  })
+  if (!result.ok) {
+    return { ok: false, error: describeError(result), reason: result.reason, status: result.status }
+  }
+  const json = result.json
+  const apps = Array.isArray(json?.apps)
+    ? json.apps
+    : Array.isArray(json?.data?.apps)
+      ? json.data.apps
+      : Array.isArray(json)
+        ? json
+        : []
+  const app = apps[0]
+  if (!app || typeof app !== "object") {
+    return { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个" }
+  }
+  return {
+    ok: true,
+    meta: {
+      app_id: str(app.app_id),
+      name: str(app.name),
+      app_type: str(app.app_type),
+      image: str(app.image),
+      host_ip: str(app.host_ip),
+      host_ports: Array.isArray(app.host_ports) ? app.host_ports : [],
+      created_at: str(app.created_at),
+      pocketbase_url: str(app.pocketbase_url)
+    }
+  }
+}
+
+/**
+ * PATCH /vc/api/apps/<app_id>/llm-provider 切编码模型。
+ * 免费档实测 provider_id：free-qwen-3.8-flash-next / free-deepseek-v4.1-flash /
+ * free-glm-5.2 / free-qwen-3.8-max / "0"（Free-Doubao2.1 Pro）。
+ */
+export async function switchCodingModel({ token, appId, providerId, fetchImpl, signal } = {}) {
+  const id = str(appId)
+  if (!id) return { ok: false, error: "appId is required", reason: "input" }
+  const result = await request({
+    url: `${API}/apps/${encodeURIComponent(id)}/llm-provider`,
+    method: "PATCH",
+    headers: vibexHeaders(token, { "content-type": "application/json" }),
+    body: { provider_id: str(providerId), llm_test: false },
+    fetchImpl,
+    signal
+  })
+  if (!result.ok) {
+    return { ok: false, error: describeError(result), reason: result.reason, status: result.status }
+  }
+  // 上游 200 也可能藏业务错误信封（code/msg），必须解 body 归一。
+  const code = result.json?.code
+  if (code !== undefined && code !== null && Number(code) !== 0 && Number(code) !== 200) {
+    return { ok: false, error: describeError(result), reason: "http", status: result.status }
+  }
+  return { ok: true }
+}
+
+// OpenAI 风格 content：字符串或 [{type:"text",text}] 数组，其他块（图片等）忽略。
+function contentText(content) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part
+        if (part && typeof part === "object" && part.type === "text") return str(part.text)
+        return ""
+      })
+      .join("")
+  }
+  return ""
+}
+
+/**
+ * 把 OpenAI 风格 messages 拍平成一段 prompt：
+ *   system 最前（「系统要求：」前缀）→ 历史按「用户：/助手：」交替 → 最后一条 user 是本轮问题。
+ */
+export function flattenMessages(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  const systems = []
+  const turns = []
+  for (const message of list) {
+    const role = str(message?.role)
+    const text = contentText(message?.content).trim()
+    if (!text) continue
+    if (role === "system" || role === "developer") systems.push(text)
+    else if (role === "assistant") turns.push({ role: "assistant", text })
+    else if (role === "user") turns.push({ role: "user", text })
+    // tool / function 等角色没有可拍平的文本语义，跳过。
+  }
+  let lastUser = -1
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    if (turns[index].role === "user") {
+      lastUser = index
+      break
+    }
+  }
+  const parts = []
+  if (systems.length > 0) parts.push(`系统要求：\n${systems.join("\n")}`)
+  const history = lastUser >= 0 ? turns.slice(0, lastUser) : turns
+  if (history.length > 0) {
+    parts.push(`对话历史：\n${history.map((turn) => `${turn.role === "user" ? "用户" : "助手"}：${turn.text}`).join("\n")}`)
+  }
+  if (lastUser >= 0) parts.push(`用户：${turns[lastUser].text}`)
+  return parts.join("\n\n")
+}
+
+/**
+ * 完整编码对话：可选切模型 → 连接 → init_root → ready → new_session → prompt → 收集 → result。
+ * 成功 { ok:true, text, usage, sessionId, costUsd, durationMs }；
+ * 失败 { ok:false, error, reason, hint? }。
+ */
+export async function runCodingPrompt({
+  token,
+  meta,
+  text,
+  providerId,
+  signal,
+  timeoutMs = 120_000,
+  onDelta,
+  WebSocketImpl,
+  fetchImpl
+} = {}) {
+  if (!str(meta?.app_id)) return { ok: false, error: "meta.app_id is required", reason: "meta" }
+  if (!str(meta?.host_ip)) return { ok: false, error: "meta.host_ip required (non-empty string)", reason: "meta" }
+  const prompt = str(text)
+  if (!prompt) return { ok: false, error: "prompt text is required", reason: "input" }
+  if (signal?.aborted) return { ok: false, error: "已取消", reason: "aborted" }
+
+  if (providerId) {
+    const switched = await switchCodingModel({ token, appId: meta.app_id, providerId, fetchImpl, signal })
+    if (!switched.ok) return { ok: false, error: switched.error, reason: switched.reason || "switch" }
+    if (signal?.aborted) return { ok: false, error: "已取消", reason: "aborted" }
+  }
+
+  const WS = typeof WebSocketImpl === "function" ? WebSocketImpl : globalThis.WebSocket
+  if (typeof WS !== "function") {
+    return { ok: false, error: "当前运行时没有 WebSocket 实现", reason: "runtime" }
+  }
+  const url = `${WS_BASE}/${encodeURIComponent(str(meta.app_id))}/ws`
+
+  return await new Promise((resolve) => {
+    let ws = null
+    let settled = false
+    let sawDelta = false
+    let deltaText = ""
+    let assistantText = ""
+    let sessionRequested = false
+    let promptSent = false
+    let settleTimer = null
+    let pingTimer = null
+    let timeoutTimer = null
+
+    const onAbort = () => cancelOut("已取消", "aborted")
+
+    function cleanup() {
+      if (settleTimer) clearTimeout(settleTimer)
+      if (pingTimer) clearInterval(pingTimer)
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      settleTimer = pingTimer = timeoutTimer = null
+      if (signal && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", onAbort)
+      try {
+        if (ws && ws.readyState !== 3) ws.close()
+      } catch {
+        // close 失败不影响结果
+      }
+    }
+
+    function finish(value) {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(value)
+    }
+
+    function send(frame) {
+      try {
+        if (ws && ws.readyState === 1) ws.send(JSON.stringify(frame))
+      } catch {
+        // 发送失败由 onerror/onclose/超时兜底
+      }
+    }
+
+    function cancelOut(error, reason) {
+      if (settled) return
+      send({ type: "cancel" })
+      finish({ ok: false, error, reason })
+    }
+
+    function sendPrompt() {
+      if (promptSent || settled) return
+      promptSent = true
+      if (settleTimer) {
+        clearTimeout(settleTimer)
+        settleTimer = null
+      }
+      send({ type: "prompt", text: prompt, permission_mode: "dontAsk" })
+    }
+
+    function handleEvent(event) {
+      // 历史回放阶段也可能带 claude_event，prompt 发出前一律不收，防历史混进输出。
+      if (!promptSent) return
+      const type = str(event?.type)
+      if (type === "stream_event") {
+        const inner = event.event
+        if (inner?.type === "content_block_delta" && inner.delta?.type === "text_delta") {
+          const chunk = str(inner.delta.text)
+          if (chunk) {
+            sawDelta = true
+            deltaText += chunk
+            if (typeof onDelta === "function") {
+              try {
+                onDelta(chunk)
+              } catch {
+                // 回调异常不影响收集
+              }
+            }
+          }
+        }
+        return
+      }
+      if (type === "assistant") {
+        const parts = event.message?.content
+        if (Array.isArray(parts)) {
+          for (const part of parts) {
+            if (part?.type === "text" && typeof part.text === "string") assistantText += part.text
+          }
+        }
+        return
+      }
+      if (type === "result") {
+        if (event.is_error) {
+          finish({ ok: false, error: str(event.result) || "编码会话返回错误", reason: "result" })
+          return
+        }
+        finish({
+          ok: true,
+          text: sawDelta ? deltaText : assistantText,
+          usage: event.usage ?? null,
+          sessionId: str(event.session_id),
+          costUsd: num(event.total_cost_usd),
+          durationMs: num(event.duration_ms)
+        })
+      }
+    }
+
+    function handleFrame(frame) {
+      if (settled) return
+      const type = str(frame?.type)
+      if (type === "ready") {
+        sessionRequested = true
+        send({ type: "new_session" })
+        settleTimer = setTimeout(sendPrompt, SESSION_SETTLE_MS)
+        if (settleTimer.unref) settleTimer.unref()
+        return
+      }
+      if (type === "session_info") {
+        // 只在 new_session 之后才认 session_info，历史回放的会话信息不提前触发 prompt。
+        if (sessionRequested && !promptSent) sendPrompt()
+        return
+      }
+      if (type === "error") {
+        const message = str(frame?.message, "服务端错误")
+        const value = { ok: false, error: message, reason: "server" }
+        if (message.includes("FREE_LLM")) value.hint = FREE_QUOTA_HINT
+        finish(value)
+        return
+      }
+      if (type === "claude_event") {
+        handleEvent(frame.event)
+        return
+      }
+      // pong / history_start / history_user / history_end / done：忽略。done 不是本轮结束标志。
+    }
+
+    try {
+      ws = new WS(url, {
+        headers: {
+          Cookie: `Rh-Accesstoken=${str(token)}`,
+          Origin: WEB_ORIGIN
+        }
+      })
+    } catch (error) {
+      resolve({ ok: false, error: `WebSocket 连接失败：${str(error?.message, String(error))}`, reason: "network" })
+      return
+    }
+
+    timeoutTimer = setTimeout(() => cancelOut("超时", "timeout"), num(timeoutMs, 120_000))
+    if (timeoutTimer.unref) timeoutTimer.unref()
+    pingTimer = setInterval(() => send({ type: "ping" }), PING_INTERVAL_MS)
+    if (pingTimer.unref) pingTimer.unref()
+    if (signal) {
+      if (signal.aborted) {
+        cancelOut("已取消", "aborted")
+        return
+      }
+      signal.addEventListener("abort", onAbort, { once: true })
+    }
+
+    ws.onopen = () => {
+      send({ type: "init_root", cwd: CWD, meta })
+    }
+    ws.onmessage = (event) => {
+      let frame = null
+      try {
+        const raw = typeof event?.data === "string" ? event.data : String(event?.data ?? "")
+        frame = JSON.parse(raw)
+      } catch {
+        return
+      }
+      handleFrame(frame)
+    }
+    ws.onerror = (event) => {
+      finish({ ok: false, error: `WebSocket 错误：${str(event?.message, "连接失败")}`, reason: "network" })
+    }
+    ws.onclose = (event) => {
+      finish({ ok: false, error: `连接已关闭（code ${num(event?.code, 0)}）`, reason: "closed" })
+    }
+  })
+}
+
+/**
+ * loader 入口：meta 缺省时先 fetchAppMeta；messages 拍平后走 runCodingPrompt。
+ * 返回形状与 runCodingPrompt 一致。
+ */
+export async function codingChat({
+  token,
+  messages,
+  providerId,
+  meta,
+  signal,
+  timeoutMs,
+  onDelta,
+  WebSocketImpl,
+  fetchImpl
+} = {}) {
+  let appMeta = meta
+  if (!appMeta || !str(appMeta.app_id)) {
+    const fetched = await fetchAppMeta({ token, fetchImpl, signal })
+    if (!fetched.ok) return { ok: false, error: fetched.error, reason: fetched.reason || "meta" }
+    appMeta = fetched.meta
+  }
+  const prompt = flattenMessages(messages)
+  if (!prompt) return { ok: false, error: "messages 里没有可用的文本内容", reason: "input" }
+  return await runCodingPrompt({
+    token,
+    meta: appMeta,
+    text: prompt,
+    providerId,
+    signal,
+    timeoutMs,
+    onDelta,
+    WebSocketImpl,
+    fetchImpl
+  })
+}

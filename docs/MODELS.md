@@ -7,7 +7,7 @@
 | 层 | 是什么 | 插件里对应 | 是否需登录 |
 |---|---|---|---|
 | 编码模型（coding LLM provider） | VibeX 编辑器"AI 写代码"用的 LLM，按项目可切 | `vibex_code_models` / `vibex_app_action action=llm-provider` | 需要（未登录 401 TOKEN_MISSION，实测） |
-| LLM 网关对话模型 | RunningHub OpenAI 兼容网关的聊天模型 | provider 对话模型 / `vibex_models` | 对话要企业级-共享 API Key；目录公开 |
+| LLM 网关对话模型 | RunningHub OpenAI 兼容网关的聊天模型 | provider 对话模型 / `vibex_models` | 对话要 API Key（个人 key 实测可过鉴权）；目录公开 |
 | AIGC 模型 | 生图/生视频/TTS/3D 等 endpoint | `vibex_generate`（OpenAPI v2 submit/query） | 企业级-共享 API Key |
 
 ## 编码模型：实测 17 个 provider（`GET /vc/api/llm-providers`）
@@ -37,7 +37,7 @@
 ## LLM 网关对话模型
 
 - CN：`https://llm.runninghub.cn/v1`；HK：`https://llm.runninghub.ai/v1`（独立域名，不能靠 baseURL 兜）。
-- 目录 `/v1/models` 公开（实测 200）；**对话必须企业级-共享 API Key**，网页令牌调网关实测 `APIKEY_USER_NOT_FOUND`。
+- 目录 `/v1/models` 公开（实测 200）；**对话需 API Key**——个人 API Key 实测能过鉴权（见下「API Key 的获取与免费边界」），企业级-共享是另一种计费模式；网页令牌调网关实测 `APIKEY_USER_NOT_FOUND`。
 
 ## LLM 网关对话模型：30 个全表（2026-12-10 14:25 实测 `GET https://llm.runninghub.cn/v1/models`）
 
@@ -84,6 +84,16 @@ magpie provider models vibex "+bytedance/doubao-seed-2.0-lite" "+bytedance/douba
   "+minimax/minimax-m4" "+minimax/minimax-m3.1-flash" "+minimax/minimax-m2.7" "+qwen/qwen3.6-max-preview"
 # 验证：magpie provider vibex → models 30 exposed of 30
 ```
+
+### API Key 的获取与免费边界（2026-12-10 实测）
+
+UC API Key 接口（主站 bundle 实测）：
+
+- `POST /uc/apiKey/get {type:"SHARED"}` 只回掩码 `xxxx****xxxx`，**永远拿不到明文**——key 丢了没法"再查一次"。
+- `POST /uc/apiKey/createConsumer {}` 首次创建个人 key 返回完整 32 位 key；已存在则 301（非破坏）。插件 1.1.0 起登录后自动调用此接口拿对话 key。
+- `GET /uc/openapi/reset` 重置个人 key，返回新完整 key，**旧 key 立即失效**（破坏性；插件工具 `vibex_api_key action=reset` 需 `confirm=true`）。
+
+免费边界：用个人 key 调 `https://llm.runninghub.cn/v1/chat/completions`（model `qwen/qwen3.8-flash-next`）鉴权通过，但返回 429 `insufficient_quota`（账户积分 0、钱包余额空）。**401 `APIKEY_USER_NOT_FOUND` 的根因是拿网页 JWT 当 key，个人 key 已根除；免费额度只覆盖 VibeX 站内编码模型（lite 档，每日加权额度 1400 万，今日已用 111721 / 0.8%，倍率 0.01 / 0.5 / 0.5 / 1 / 2）；网关对话与 OpenAPI 是按量计费，要充值**（https://www.runninghub.cn/vip-rights/1 ）。共享 API Key 计费接口返回 `billingRate:6.00`（CNY），含义以官方文档为准。
 
 ## AIGC 模型：546 个 endpoint（model-registry.public.json，public-2026-04-29）
 

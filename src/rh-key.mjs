@@ -1,0 +1,105 @@
+import { UC, UC_HOST, API_KEY_PAGE } from "./context.mjs"
+import { request, str } from "./http.mjs"
+
+// RunningHub 用户中心的 API Key 接口（2026-12-10 从主站 bundle C-9yHf_B.js 逐字取出并实测）：
+//   POST /uc/apiKey/get        {type:"SHARED"|"EXCLUSIVE"} → 掩码 key（xxxx****xxxx），只能看不能用
+//   POST /uc/apiKey/createConsumer {}                      → 首次创建个人 key，data 就是完整 32 位 key
+//                                                            已存在时返回 code 301 PARAMS_INVALID（不会重复创建）
+//   GET  /uc/openapi/reset                                 → 重置个人 key 并返回完整新 key（旧 key 立即失效）
+// 注意：这些接口只认 **www.runninghub.cn 域** 的 Rh-Accesstoken；
+// 同一账号的 vibex 域令牌在 UC 上返回 412 TOKEN_INVALID，但 www 令牌在 /vc/api 上完全可用（实测）。
+
+export const KEY_HINT = `模型对话需要 RunningHub API Key。插件可自动创建（vibex_api_key action=create），或到 ${API_KEY_PAGE} 手动复制。`
+
+function ucHeaders(token) {
+  const value = str(token)
+  return {
+    Authorization: `Bearer ${value}`,
+    "RH-TOKEN": value,
+    Cookie: `Rh-Accesstoken=${value}`,
+    "content-type": "application/json",
+    Accept: "application/json",
+    Origin: UC_HOST,
+    Referer: `${API_KEY_PAGE}`
+  }
+}
+
+export function isFullKey(value) {
+  const key = str(value)
+  return Boolean(key) && !key.includes("*") && !/^eyJ/u.test(key) && key.length >= 16
+}
+
+/** 只读：看账号上有哪些 key（返回的都是掩码，用于展示与判断是否已存在） */
+export async function apiKeyStatus(token, { fetchImpl, signal, timeoutMs = 15_000 } = {}) {
+  if (!token) return { ok: false, error: "未登录" }
+  const result = await request({
+    url: `${UC}/apiKey/get`,
+    method: "POST",
+    headers: ucHeaders(token),
+    body: { type: "SHARED" },
+    timeoutMs,
+    fetchImpl,
+    signal
+  })
+  const json = result.json ?? {}
+  if (!result.ok || Number(json.code) !== 0) {
+    return { ok: false, status: result.status, error: str(json.msg) || "读取 API Key 失败", reason: Number(json.code) === 412 ? "auth" : "network" }
+  }
+  const data = json.data ?? {}
+  return {
+    ok: true,
+    personalMasked: str(data.normalApiKey) || null,
+    hasPersonal: Boolean(data.normalApiKey),
+    sharedMasked: str(data.sharedApi?.apiKey) || null,
+    sharedBillingRate: data.sharedApi?.billingRate ?? null,
+    exclusiveEnabled: data.exclusiveApi?.enabled === true,
+    concurrentLimit: data.sharedApi?.concurrentLimit ?? null,
+    note: "接口只返回掩码（xxxx****xxxx），完整 key 只在创建/重置那一刻返回一次。"
+  }
+}
+
+/** 非破坏：首次创建个人 API Key；已存在返回 {ok:false, exists:true}，不会动现有 key */
+export async function createConsumerKey(token, { fetchImpl, signal, timeoutMs = 20_000 } = {}) {
+  if (!token) return { ok: false, error: "未登录" }
+  const result = await request({
+    url: `${UC}/apiKey/createConsumer`,
+    method: "POST",
+    headers: ucHeaders(token),
+    body: {},
+    timeoutMs,
+    fetchImpl,
+    signal
+  })
+  const json = result.json ?? {}
+  const key = str(json.data)
+  if (Number(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "create" }
+  if (Number(json.code) === 301) return { ok: false, exists: true, error: "个人 API Key 已存在（接口只返回掩码）；要拿完整 key 需重置（action=reset，旧 key 会失效）" }
+  return { ok: false, error: str(json.msg) || "创建 API Key 失败", status: result.status }
+}
+
+/** 破坏性：重置个人 API Key，旧 key 立即失效。必须由用户显式确认。 */
+export async function resetOpenapiKey(token, { fetchImpl, signal, timeoutMs = 20_000 } = {}) {
+  if (!token) return { ok: false, error: "未登录" }
+  const result = await request({
+    url: `${UC}/openapi/reset`,
+    headers: ucHeaders(token),
+    timeoutMs,
+    fetchImpl,
+    signal
+  })
+  const json = result.json ?? {}
+  const key = str(json.data) || str(json.data?.apiKey)
+  if (Number(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "reset" }
+  return { ok: false, error: str(json.msg) || "重置 API Key 失败", status: result.status }
+}
+
+/**
+ * 登录/工具里用的自动解析：只做非破坏的 create。
+ * 已有 key 但插件没存过完整值时，返回 needsReset，让用户决定要不要重置。
+ */
+export async function resolveChatKey(token, { fetchImpl, signal, timeoutMs } = {}) {
+  const created = await createConsumerKey(token, { fetchImpl, signal, timeoutMs })
+  if (created.ok) return { ok: true, key: created.key, source: "auto:create" }
+  if (created.exists) return { ok: false, needsReset: true, error: created.error }
+  return { ok: false, error: created.error }
+}

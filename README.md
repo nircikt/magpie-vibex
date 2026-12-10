@@ -17,9 +17,11 @@
 | 一键导入本机登录态 | oauth | 直接扫本机 Chrome/Edge/Brave/360/QQ 等 Chromium 系浏览器的 Local Storage LevelDB，读出 Rh-Accesstoken（JWT）并用 `/vc/api/capabilities` 验真，零操作 | 本机浏览器登录过 VibeX 的人（最快） | 网页令牌 + 本机环境变量里若有 RH_API_KEY 会一并作为对话 key |
 | 打开 RunningHub 登录页 | oauth | 打开 `runninghub.cn/sso-login?returnUrl=…`，你登录后插件每 2 秒轮询本机 LevelDB 的新令牌，最多等 3 分钟 | 本机没登录过的人 | 网页令牌（同样自动找对话 key） |
 | 粘贴 VibeX 网页令牌 | api | 从浏览器 cookie 复制 Rh-Accesstoken 的值（粘整条 Cookie 头也行，会自动抽 `Rh-Accesstoken=`）；粘成 API Key 也会被自动识别并按 API Key 收 | 浏览器数据目录自定义 / 远程环境 | 网页令牌（验真通过才收） |
-| 粘贴 RunningHub API Key | api | 从 https://www.runninghub.cn/user-center/api-key 复制（要**企业级-共享**） | 只想用模型对话/生图生视频，不需要站点功能 | API Key；若本机另有有效网页令牌会顺手带上，站点工具也能用 |
+| 粘贴 RunningHub API Key | api | 从 https://www.runninghub.cn/user-center/api-key 复制（个人 API Key 实测能过网关鉴权；企业级-共享是另一种计费模式，接口返回 `billingRate:6.00`，含义以官方文档为准） | 只想用模型对话/生图生视频，不需要站点功能 | API Key；若本机另有有效网页令牌会顺手带上，站点工具也能用 |
 
-网页令牌为什么不能聊天：VibeX 网页令牌（JWT，`Rh-Accesstoken`）只被站点接口 `/vc/api` 接受；拿它调 LLM 网关实测返回 `APIKEY_USER_NOT_FOUND`（见 docs/KNOWN_ISSUES.md ①）。插件会明确报错并保留登录态（HTTP 401 + `vibex_web_token_is_not_api_key`），换 API Key 即可聊天。
+网页令牌为什么不能聊天：VibeX 网页令牌（JWT，`Rh-Accesstoken`）只被站点接口 `/vc/api` 接受；拿它调 LLM 网关实测返回 `APIKEY_USER_NOT_FOUND`（见 docs/KNOWN_ISSUES.md ①⑩）。插件会明确报错并保留登录态（HTTP 401 + `vibex_web_token_is_not_api_key`）。**1.1.0 起登录后自动 `createConsumer` 获取个人对话 API Key（非破坏），此 401 已根除**；也可用 `vibex_api_key` 工具手动 create/status/reset。
+
+令牌自动刷新（1.1.0）：网页令牌按 epoch 轮换，浏览器刷新会话后旧令牌一律 412 `TOKEN_INVALID`（实测 14:25 可用 → 14:38 全 412）。站点工具遇 412 会自动从本机浏览器 Local Storage 读最新 www 域（`https://www.runninghub.cn`）`Rh-Accesstoken` 并重试一次——www 域令牌在 vibex `/vc/api` 与 www `/uc/*` 上都有效（实测）。刷新到的会话态存插件自有缓存 `vibex-session.json`，不写 magpie 的 `plugin-auth.json`。
 
 ### provider 对话模型（RunningHub LLM 网关，OpenAI 兼容）
 
@@ -28,8 +30,8 @@
 | CN 网关 | `https://llm.runninghub.cn/v1`（默认），目录接口 `/v1/models` 公开可读，实测 30 个模型（见 docs/MODELS.md） |
 | HK 网关 | `https://llm.runninghub.ai/v1`，插件 options 里 `region: "hk"` 切换 |
 | 目录来源 | 运行时拉 `/v1/models`（成功缓存 10 分钟，失败短缓存 30 秒并回落到 30 条静态兜底表），能力位（vision/tools/reasoning/context/价格）全部来自目录 |
-| 对话要求 | **企业级-共享 API Key**。loader 只透传流式/非流式请求，不读 body；错误由上游状态码表达 |
-| 凭据判定 | JWT 形状（`eyJ…`）当网页令牌、其余当 API Key；三种 chat key 来源优先级：插件 options `rhApiKey` > 本机环境变量 `RH_API_KEY` 等 > 登录时粘的 key |
+| 对话要求 | **API Key**：个人 API Key 实测能过网关鉴权（`createConsumer` 首次免费拿完整 32 位 key）；企业级-共享是另一种计费模式（接口返回 `billingRate:6.00`，含义以官方文档为准）。免费额度不覆盖网关对话——余额为 0 时 429 `insufficient_quota`，需充值。loader 只透传流式/非流式请求，不读 body；错误由上游状态码表达 |
+| 凭据判定 | JWT 形状（三段点分 base64url）当网页令牌、其余当 API Key；三种 chat key 来源优先级：插件 options `rhApiKey` > 本机环境变量 `RH_API_KEY` 等 > 登录时粘的 key |
 
 ### 额度卡片（usage）
 
@@ -40,7 +42,7 @@
 
 两个窗口都要求登录里有网页令牌（API Key 查不到配额）；厂商没报额度的字段一律省略，不填 0。缓存 60 秒。站点钱包明细另见 `vibex_account` 工具。
 
-### 16 个工具
+### 17 个工具
 
 | 名称 | 作用 | 关键参数 |
 |---|---|---|
@@ -60,6 +62,7 @@
 | `vibex_comments` | 某作品下的评论 | `appId`、`limit`(默认20) |
 | `vibex_stats` | 创作者数据：收益（浏览量/激励/分成）+ 创作者资料 | 无 |
 | `vibex_generate` | RunningHub OpenAPI v2 图像/视频任务：submit→query | `action`(submit/query)、`endpoint`、`input`、`taskId`；需 API Key |
+| `vibex_api_key` | 个人对话 API Key 管理（1.1.0 新增）：status 查状态（get 只回掩码 `xxxx****xxxx`）、create 首次创建返回完整 key（已存在则 301）、reset 重置返回新 key 且**旧 key 立即失效** | `action`(status/create/reset)、`confirm`(reset 必须 true) |
 
 注意：**项目内 AI 编码对话未封装**（VibeX 网页通过 WebSocket `/app-ws/{app_id}/ws` 发起 prompt 与源码编辑，插件未实现这条通道）——请在 VibeX 网页里用自然语言让 AI 写代码，插件负责建项目、看源码、切模型、发布、回收数据。
 
@@ -75,7 +78,7 @@ magpie provider on vibex
 1. 本机浏览器登录过 VibeX → 点「一键导入本机登录态」（最快，零操作）。
 2. 没登录过 → 点「打开 RunningHub 登录页」，网页里登录完自动完成。
 3. 远程/自定义浏览器目录 → 「粘贴 VibeX 网页令牌」。
-4. 只想聊天/生图生视频 → 「粘贴 RunningHub API Key」（企业级-共享）。
+4. 只想聊天/生图生视频 → 「粘贴 RunningHub API Key」（个人 key 即可过鉴权；1.1.0 起走路径 1/2 登录也会自动 createConsumer 拿个人对话 key）。
 
 想边聊边管站点：先走 1（拿网页令牌），再粘一把 API Key 并登录一次补齐 `chatReady`；或在插件 options 里常驻 `rhApiKey`。
 
@@ -83,13 +86,15 @@ magpie provider on vibex
 
 **FREE_PROJECT_LIMIT_REACHED**：免费档项目数到顶（站点默认上限 10 个，CONTRACT.md §5.2）。先删/发布一个旧项目，或升级会员。`vibex_app_create` 命中时会给提示。
 
-**APIKEY_USER_NOT_FOUND**：拿网页令牌（JWT）调 LLM 网关对话接口时网关的报错——这两套账号体系不通。解决：换 RunningHub 企业级-共享 API Key。
+**APIKEY_USER_NOT_FOUND**：拿网页令牌（JWT）调 LLM 网关对话接口时网关的报错——根因是把 JWT 当 API Key。解决：用个人 API Key（1.1.0 登录后自动获取，或 `vibex_api_key action=create`），企业级-共享 key 也可（另一种计费模式）。key 丢了只能 `vibex_api_key action=reset confirm=true` 重置（旧 key 立即失效；get 接口永远只回掩码）。
 
-**TOKEN_MISSION / TOKEN_INVALID**（CONTRACT.md §5.1）：`{"code":403,"msg":"TOKEN_MISSION"}` = 未登录（站点跳 SSO、不清 token）；`{"code":412,"msg":"TOKEN_INVALID"}` = token 失效（前端清 token 后跳 SSO）。插件收到任一枚举即判定登录态失效，提示重新登录；网页令牌本身还带 JWT `exp`，过期（含 60 秒余量）会在导入时就拒绝。
+**429 insufficient_quota**：个人 key 鉴权通过但账户积分 0、钱包余额空（2026-12-10 实测）。免费额度（每日加权 1400 万）只覆盖 VibeX 站内 lite 档编码模型；网关对话/OpenAPI 按量计费，充值 https://www.runninghub.cn/vip-rights/1 。
+
+**TOKEN_MISSION / TOKEN_INVALID**（CONTRACT.md §5.1）：`{"code":403,"msg":"TOKEN_MISSION"}` = 未登录（站点跳 SSO、不清 token）；`{"code":412,"msg":"TOKEN_INVALID"}` = token 失效（前端清 token 后跳 SSO）。网页令牌按 epoch 轮换，浏览器刷新会话即让旧令牌 412（KNOWN_ISSUES ⑨）。**1.1.0 起站点工具遇 412 自动从本机浏览器取最新 www 域令牌并重试一次**；重试仍失败才提示重新登录。网页令牌本身还带 JWT `exp`，过期（含 60 秒余量）会在导入时就拒绝。
 
 **灵感广场为什么本地过滤**：`GET /vc/api/gallery` 一次匿名返回全量 3765 条 / 4.7MB，实测服务端忽略 `q/search/page/limit` 等过滤参数。插件因此拉一次、缓存 5 分钟、本地按关键词/分类/行业过滤并排序，输出裁剪到 ≤50 条，避免把 4.7MB 塞进模型上下文。
 
-**vibex_generate 401**：API Key 无效或没有模型 API 权限（必须是企业级-共享）。
+**vibex_generate 401**：API Key 无效或没有模型 API 权限。个人 API Key 实测能过网关鉴权（对话路径）；企业级-共享是另一种计费模式（`billingRate:6.00`）。OpenAPI 任务按量计费，余额不足报 429。
 
 **项目里让 AI 写代码**：插件未封装编码对话（走 WS），请在 VibeX 网页操作；插件可配合用 `vibex_app_source` 读结果。
 
@@ -114,7 +119,7 @@ magpie provider on vibex
 
 ## 隐私与安全
 
-- 两把凭据只写进 magpie 自己的 `plugin-auth.json`（`~/.config/magpie/plugin-auth.json`，Windows 为 `%USERPROFILE%\.config\magpie\plugin-auth.json`）：`metadata.vibexToken` 存网页令牌、顶层 key 存 API Key（`store.mjs` 与 magpie 账号库对齐）。
+- 两把凭据只写进 magpie 自己的 `plugin-auth.json`（`~/.config/magpie/plugin-auth.json`，Windows 为 `%USERPROFILE%\.config\magpie\plugin-auth.json`）：`metadata.vibexToken` 存网页令牌、顶层 key 存 API Key（`store.mjs` 与 magpie 账号库对齐）。1.1.0 起自动刷新到的会话态另存插件自有缓存 `vibex-session.json`，**不写 magpie 的 `plugin-auth.json`**（避免宿主内存态回写风险）。
 - 任何工具输出都**不回传凭据明文**（`account` 明确不返回凭据）；本机导入只读 Local Storage LevelDB，不碰 cookie 库（SQLite 被 Chrome 运行时独占锁定，且无需解密）。
 - 过期判定：JWT 载荷 `exp`（载荷形状 `{sub, epoch, exp, created, username, userRegion}`，实测），`exp - 60s <= now` 即视为过期；站点接口返回 TOKEN_MISSION/TOKEN_INVALID/401/403/412 时同样判定失效并提示重登。
 - 租户头 `X-Tenant-Id` 按令牌确定性派生（不污染服务端统计，也不额外存状态）；埋点/租户 id 均不出本机。

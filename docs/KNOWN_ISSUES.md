@@ -1,4 +1,4 @@
-# KNOWN_ISSUES — magpie-vibex 已知限制
+# KNOWN_ISSUES — magpie-vibex 已知限制（1.1.0）
 
 如实记录，按影响排序。每条注明验证方式与绕行办法。
 
@@ -46,3 +46,27 @@
 
 - **现象**：`GET /vc/api/llm-providers` 返回 17 条，其中两条 `id` 是 `"0"`（Free-Doubao2.1 Pro，lite）与 `"2"`（test，custom），不是可读 slug。
 - **插件实现**：原样透传（不猜测、不重命名），`vibex_code_models` 输出里可直接看到；切模型时把这两个 id 原样传给 `vibex_app_action action=llm-provider`。
+
+## ⑨ 网页令牌按 epoch 轮换，旧令牌一律 412
+
+- **现象**：一次登录后，浏览器里刷新会话就会让先前复制/导入的旧令牌失效——站点接口对旧令牌统一返回 `{"code":412,"msg":"TOKEN_INVALID"}`。
+- **实测证据**：2026-12-10 实测，14:25 还能正常调用的 token，14:38 起全部 412。Chrome Local Storage 的 `https://www.runninghub.cn` 域里永远存着最新的 `Rh-Accesstoken`；且 **www 域令牌在 vibex `/vc/api` 与 www `/uc/*` 上都有效**（同日实测 `/vc/api/capabilities`、`/api/llm-providers`、`/api/me/lite-usage` 全 200）。
+- **根因**：JWT 载荷带 `epoch` 字段，服务端按账号最新 epoch 校验；浏览器会话刷新触发轮换，旧 epoch 的令牌副本即被拒。
+- **修复**：插件 1.1.0 起，站点工具遇 412 自动从本机浏览器 Local Storage 读最新 www 域 `Rh-Accesstoken` 并重试一次（非破坏，不改 magpie 账号库）。
+- **绕行**：重新粘贴最新令牌；或让本机浏览器保持 RunningHub 登录态（插件可自动取到最新令牌）。
+
+## ⑩ LLM 网关对话 401 → 个人 API Key 方案（get 永远只回掩码）
+
+- **现象**：拿网页令牌（JWT）当 API Key 调 `llm.runninghub.cn/v1/chat/completions` 返回 401 `APIKEY_USER_NOT_FOUND`（即 ① 的根因）。
+- **实测证据**：2026-12-10 主站 bundle 实测 UC API Key 接口：`POST /uc/apiKey/get {type:"SHARED"}` 只回掩码 `xxxx****xxxx`（永不回明文）；`POST /uc/apiKey/createConsumer {}` 首次创建个人 key 返回完整 32 位 key（已存在则 301）；`GET /uc/openapi/reset` 重置个人 key 返回新完整 key，旧 key 立即失效。用个人 key 调网关（model `qwen/qwen3.8-flash-next`）鉴权通过（余额问题见 ⑪）。
+- **根因**：网关只认 API Key、不认 JWT；SHARED 的 get 接口设计上也从不回明文，所以"丢了再查一次"这条路不存在。
+- **修复**：插件 1.1.0 起登录后自动 `createConsumer` 获取个人对话 key（非破坏：已存在则不动）；新增工具 `vibex_api_key`（status/create/reset，reset 需 `confirm=true`）。
+- **绕行**：个人 key 一旦丢失只能 `GET /uc/openapi/reset` 重置——**破坏性操作**，旧 key 即刻失效，所有在用旧 key 的调用方都要换新 key。
+
+## ⑪ 网关对话 429 insufficient_quota：免费额度不覆盖网关
+
+- **现象**：个人 API Key 鉴权通过后，对话返回 429 `insufficient_quota`。
+- **实测证据**：2026-12-10 用个人 key 调 `https://llm.runninghub.cn/v1/chat/completions`（model `qwen/qwen3.8-flash-next`）返回 429 `insufficient_quota`；账户积分 0、钱包余额空。免费额度明细：每日加权额度 1400 万（今日已用 111721，0.8%），只覆盖 VibeX 站内 `lite` 档编码模型（倍率 0.01 / 0.5 / 0.5 / 1 / 2）。共享 API Key 计费接口返回 `billingRate:6.00`（CNY），含义以官方文档为准。
+- **根因**：免费额度只覆盖站内 lite 档编码模型；LLM 网关对话与 OpenAPI 是按量计费，账户无余额即 429。
+- **修复**：非插件缺陷，插件侧无修复；错误原样透传并提示充值。
+- **绕行**：充值 https://www.runninghub.cn/vip-rights/1 ；或继续用站内 lite 档编码模型（免费额度内）。

@@ -1,6 +1,62 @@
 import { DEFAULT_REGION, PROVIDER_SDK, TEXT_ONLY, LLM_REGIONS } from "./context.mjs"
 import { fetchCatalog, regionBase } from "./llm.mjs"
 
+// 站内编码模型（lite 档）：走 VibeX 的 app-ws 通道，吃每日免费加权额度，不扣钱。
+// 实测 2026-12-10：GET /vc/api/llm-providers 的 billing_tier=lite 五条；倍率 quota_token_multiplier。
+// 这条通道是「AI 写代码」智能体，不支持 OpenAI 工具调用/图片输入，能力位如实写 false。
+export const FREE_CODING_MODELS = [
+  { id: "free-qwen-3.8-flash-next", name: "Free·Qwen3.8 Flash Next（0.01×）", context: 262_144, multiplier: 0.01 },
+  { id: "free-deepseek-v4.1-flash", name: "Free·DeepSeek V4.1 Flash（0.5×）", context: 1_048_576, multiplier: 0.5 },
+  { id: "free-glm-5.2", name: "Free·GLM 5.3 Flash（0.5×）", context: 1_048_576, multiplier: 0.5 },
+  { id: "free-qwen-3.8-max", name: "Free·Qwen3.8 Max（2×）", context: 1_000_000, multiplier: 2 },
+  { id: "free-doubao-2.1-pro", name: "Free·Doubao 2.1 Pro（1×）", context: 262_144, multiplier: 1, upstreamProviderId: "0" }
+]
+
+export function isFreeCodingModel(id) {
+  return FREE_CODING_MODELS.some((model) => model.id === String(id ?? ""))
+}
+
+/** config() 静态表里的免费编码模型：目录拉不到时卡片里也能选到它们 */
+export function freeCodingStaticTable() {
+  const table = {}
+  for (const model of FREE_CODING_MODELS) {
+    table[model.id] = {
+      name: model.name,
+      free: true,
+      limit: { context: model.context },
+      modalities: { input: ["text"], output: ["text"] },
+      attachment: false,
+      reasoning: false,
+      tool_call: false
+    }
+  }
+  return table
+}
+
+/** 免费编码模型的目录条目（provider.models 用）：free=true 表示只消耗每日免费额度 */
+export function freeCodingEntries() {
+  const entries = {}
+  for (const model of FREE_CODING_MODELS) {
+    entries[model.id] = {
+      id: model.id,
+      name: model.name,
+      api: { id: model.id, url: LLM_REGIONS[DEFAULT_REGION], npm: PROVIDER_SDK },
+      status: "active",
+      free: true,
+      capabilities: {
+        reasoning: false,
+        attachment: false,
+        toolcall: false,
+        input: { ...TEXT_ONLY },
+        output: { ...TEXT_ONLY }
+      },
+      limit: { context: model.context },
+      quotaMultiplier: model.multiplier
+    }
+  }
+  return entries
+}
+
 // config() 里的静态表：宁可保守，也不要写错模态/工具能力（写错就是静默失效）。
 // 目录能拉到就用真实能力；拉不到用这份「文本 + 工具 + 流式」的保守档。
 function staticTable(models) {
@@ -47,7 +103,7 @@ export function configureProvider(providerConfig, { models, region = DEFAULT_REG
   const existing = providerConfig.provider.vibex && typeof providerConfig.provider.vibex === "object"
     ? providerConfig.provider.vibex
     : {}
-  const table = staticTable(models ?? [])
+  const table = { ...staticTable(models ?? []), ...freeCodingStaticTable() }
   providerConfig.provider.vibex = {
     ...existing,
     name: existing.name || name,

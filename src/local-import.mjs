@@ -37,6 +37,8 @@ const BROWSER_ROOTS = {
 const PROFILE_DIR = /^(?:Default|Profile \d+|Guest Profile)$/u
 const JWT = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu
 const TOKEN_AFTER_KEY = /Rh-Accesstoken[^A-Za-z0-9]{0,24}(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/giu
+const HOST_TOKEN =
+  /(https?:\/\/[a-z0-9.]*runninghub\.[a-z.]+)[^A-Za-z0-9]{0,40}Rh-Accesstoken[^A-Za-z0-9]{0,24}(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/giu
 
 export const LOCAL_IMPORT_HINT =
   "没在本机找到 VibeX 登录态：请先用浏览器打开 https://vibex.runninghub.cn/ 登录一次（RunningHub 账号），再点「一键导入本机登录态」；如果浏览器是自定义数据目录，改成粘贴 Rh-Accesstoken。"
@@ -107,18 +109,17 @@ function tokensInFile(path) {
   }
   const text = buffer.toString("latin1")
   const hits = []
-  for (const match of text.matchAll(TOKEN_AFTER_KEY)) {
-    const token = match[1]
-    if (hits.includes(token)) continue
-    if (isRunningHubToken(token)) hits.push(token)
+  const push = (token, host) => {
+    if (hits.some((item) => item.token === token)) return
+    if (!isRunningHubToken(token)) return
+    hits.push({ token, host: host || "" })
   }
+  // 先按「域名 + 键名」精确取：www 域的令牌能同时用于 UC 与 /vc/api，vibex 域的只能用于 /vc/api（实测）
+  for (const match of text.matchAll(HOST_TOKEN)) push(match[2], match[1])
+  for (const match of text.matchAll(TOKEN_AFTER_KEY)) push(match[1], "")
   if (hits.length === 0) {
     // 键名被拆到别的块里时的兜底：只看载荷形状
-    for (const match of text.matchAll(JWT)) {
-      const token = match[0]
-      if (hits.includes(token)) continue
-      if (isRunningHubToken(token)) hits.push(token)
-    }
+    for (const match of text.matchAll(JWT)) push(match[0], "")
   }
   return hits
 }
@@ -134,12 +135,14 @@ export function scanLocalTokens({ env = process.env, platform = process.platform
   for (const [browser, root] of table) {
     for (const profileDir of profileDirs(root)) {
       for (const file of levelDbFiles(profileDir)) {
-        for (const token of tokensInFile(file.path)) {
+        for (const hit of tokensInFile(file.path)) {
+          const token = hit.token
           if (seen.has(token)) continue
           seen.add(token)
           const claims = claimsOf(token)
           found.push({
             token,
+            host: hit.host,
             browser,
             profile: profileDir.split(/[\\/]/u).pop(),
             file: file.path,
@@ -151,7 +154,23 @@ export function scanLocalTokens({ env = process.env, platform = process.platform
       }
     }
   }
-  return found.sort((left, right) => right.mtime - left.mtime)
+  // www 域的令牌优先（UC + /vc/api 都能用），其次按 exp 新、文件新排
+  return found.sort((left, right) => {
+    const leftWww = /www\.runninghub/iu.test(left.host) ? 1 : 0
+    const rightWww = /www\.runninghub/iu.test(right.host) ? 1 : 0
+    if (leftWww !== rightWww) return rightWww - leftWww
+    const byExp = (right.expiresAt ?? 0) - (left.expiresAt ?? 0)
+    return byExp !== 0 ? byExp : right.mtime - left.mtime
+  })
+}
+
+/** 取本机最新可用的 RH 网页令牌（优先 www 域；跳过已过期） */
+export function pickBrowserToken(options = {}) {
+  const candidates = scanLocalTokens(options).filter((item) => {
+    const exp = item.expiresAt
+    return !exp || exp - 60_000 > Date.now()
+  })
+  return candidates[0] ?? null
 }
 
 /** 本机是否存过 RunningHub API Key（部分用户会把它写进环境变量或 .env） */

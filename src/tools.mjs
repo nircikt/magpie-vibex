@@ -1,6 +1,10 @@
-import { API_KEY_PAGE, DEFAULT_REGION, LLM_REGIONS, OPENAPI, VIBEX_HOME } from "./context.mjs"
+import { API_KEY_PAGE, BALANCE_HINT, DEFAULT_REGION, LLM_REGIONS, OPENAPI, VIBEX_HOME } from "./context.mjs"
+import { verifyWebToken } from "./auth.mjs"
 import { pickFetch, request, str, num } from "./http.mjs"
+import { pickBrowserToken } from "./local-import.mjs"
 import { fetchCatalog } from "./llm.mjs"
+import { apiKeyStatus, resetOpenapiKey, resolveChatKey } from "./rh-key.mjs"
+import { readSession, writeSession } from "./session.mjs"
 import { currentCredential } from "./store.mjs"
 import { createVibexClient } from "./vibex.mjs"
 
@@ -59,6 +63,28 @@ export function clearGalleryCache() {
   galleryCache.at = 0
   galleryCache.items = null
   galleryCache.inflight = null
+}
+
+// RH 网页令牌按 epoch 轮换：旧 token 立刻 412 TOKEN_INVALID，而浏览器 leveldb 里总存着最新的。
+// 这里就地取最新令牌 → 验真 → 写进插件自有会话缓存（不碰 magpie 的 plugin-auth.json）。
+export async function refreshWebToken(ctx = {}) {
+  const picked = pickBrowserToken(ctx.roots ? { roots: ctx.roots } : {})
+  if (!picked?.token) return { ok: false, error: "本机浏览器里没有可用的 RunningHub 登录态" }
+  const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal })
+  if (!verified.ok) return { ok: false, reason: verified.reason, error: verified.error }
+  writeSession(ctx.directory, {
+    webToken: picked.token,
+    userId: verified.userId,
+    name: verified.name,
+    chatKeySource: "local-refresh"
+  })
+  return { ok: true, token: picked.token, verified }
+}
+
+function isAuthFailure(result) {
+  if (!result || result.ok !== false) return false
+  if (result.reason === "auth") return true
+  return /TOKEN_INVALID|已过期/u.test(str(result.error))
 }
 
 function needToken(ctx = {}) {
@@ -162,6 +188,54 @@ async function toolAccount(ctx) {
     codingUsage7d: codingData?.summary ?? null
   }
   return out
+}
+
+// ---------------------------------------------------------------- API Key（对话/OpenAPI 用）
+
+// 全程只输出掩码：完整 key 只进插件会话缓存，绝不进模型上下文。
+function keyPreview(key) {
+  const value = str(key)
+  return value.length > 10 ? `${value.slice(0, 6)}…${value.slice(-4)}` : "已保存"
+}
+
+async function toolApiKey(ctx, args = {}) {
+  const credential = currentCredential(ctx?.directory)
+  if (!credential?.webToken) return { ...NOT_LOGGED_IN }
+  const action = str(args.action || "status").toLowerCase()
+  const opts = { fetchImpl: ctx.fetchImpl, signal: ctx.signal }
+  if (action === "status") {
+    const status = await apiKeyStatus(credential.webToken, opts)
+    const session = readSession(ctx?.directory)
+    const saved = str(session.apiKey)
+    if (!status.ok) return { ok: false, reason: status.reason, error: status.error, status: status.status }
+    return {
+      ...status,
+      sessionKeySaved: Boolean(saved),
+      sessionKeyPreview: saved ? keyPreview(saved) : null
+    }
+  }
+  if (action === "create") {
+    const resolved = await resolveChatKey(credential.webToken, opts)
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        error: resolved.error,
+        ...(resolved.needsReset
+          ? { needsReset: true, hint: "个人 API Key 已存在但插件没存过完整值：确认要换新 key 时用 action=reset + confirm:true（旧 key 立即失效）。" }
+          : {})
+      }
+    }
+    writeSession(ctx?.directory, { apiKey: resolved.key, chatKeySource: resolved.source })
+    return { ok: true, created: true, keyPreview: keyPreview(resolved.key), hint: "对话已可用" }
+  }
+  if (action === "reset") {
+    if (args.confirm !== true) return { ok: false, error: "重置会让旧 API Key 立即失效", needConfirm: true }
+    const reset = await resetOpenapiKey(credential.webToken, opts)
+    if (!reset.ok) return { ok: false, error: reset.error, status: reset.status }
+    writeSession(ctx?.directory, { apiKey: reset.key, chatKeySource: "auto:reset" })
+    return { ok: true, reset: true, keyPreview: keyPreview(reset.key), hint: "对话已可用（旧 key 已失效）" }
+  }
+  return { ok: false, error: `不支持的 action: ${action}（status | create | reset）` }
 }
 
 // ---------------------------------------------------------------- 模型
@@ -559,6 +633,11 @@ async function toolStats(ctx) {
 
 // RunningHub OpenAPI v2 的业务错误都装在 HTTP 200 信封里（实测：errorCode=1007/806、code=1602），
 // 必须在 result.ok 之后再判业务层，否则会假成功。
+// 余额类错误（HTTP 429 insufficient_quota / 业务信封里的余额不足）：免费额度不覆盖按量计费。
+function quotaHint(text) {
+  return /insufficient_quota|insufficient|余额不足|余额|balance/u.test(str(text)) ? BALANCE_HINT : undefined
+}
+
 function openApiBizError(json) {
   const code = json?.errorCode ?? json?.code
   const message = str(json?.errorMessage ?? json?.msg)
@@ -569,9 +648,11 @@ function openApiBizError(json) {
     ok: false,
     code: String(code),
     error: text,
-    hint: /APIKEY|API_KEY|806|1602/u.test(text)
-      ? "API Key 无效或无模型 API 权限（要企业级-共享：https://www.runninghub.cn/user-center/api-key）"
-      : undefined
+    hint:
+      quotaHint(text) ??
+      (/APIKEY|API_KEY|806|1602/u.test(text)
+        ? "API Key 无效或无模型 API 权限：先跑 vibex_api_key action=create（已存在则 action=reset + confirm:true），或到 https://www.runninghub.cn/user-center/api-key 手动复制企业级-共享 key。"
+        : undefined)
   }
 }
 
@@ -581,7 +662,7 @@ async function toolGenerate(ctx, args = {}) {
     return {
       ok: false,
       error: "缺少 RunningHub API Key",
-      hint: "企业级-共享 API Key 才能调模型 API：https://www.runninghub.cn/user-center/api-key 复制后重新登录 VibeX。"
+      hint: "先跑 vibex_api_key action=create 自动创建个人 key；或到 https://www.runninghub.cn/user-center/api-key 复制企业级-共享 key 后重新登录 VibeX。"
     }
   }
   const action = str(args.action || "submit").toLowerCase()
@@ -599,7 +680,7 @@ async function toolGenerate(ctx, args = {}) {
       fetchImpl: ctx.fetchImpl,
       signal: ctx.signal
     })
-    if (!result.ok) return { ok: false, status: result.status, error: result.text.slice(0, 400) }
+    if (!result.ok) return { ok: false, status: result.status, error: result.text.slice(0, 400), hint: quotaHint(result.text) }
     const biz = openApiBizError(result.json)
     if (biz) return biz
     const status = str(result.json?.status)
@@ -634,7 +715,11 @@ async function toolGenerate(ctx, args = {}) {
       ok: false,
       status: result.status,
       error: result.text.slice(0, 400),
-      hint: result.status === 401 ? "API Key 无效或无模型 API 权限（要企业级-共享）" : undefined
+      hint:
+        quotaHint(result.text) ??
+        (result.status === 401
+          ? "API Key 无效或无模型 API 权限：先跑 vibex_api_key action=create（已存在则 action=reset + confirm:true），或用企业级-共享 key。"
+          : undefined)
     }
   }
   const taskId = str(result.json?.taskId || result.json?.task_id || result.data?.taskId)
@@ -656,6 +741,19 @@ export const TOOL_DEFINITIONS = {
       "查看 VibeX / RunningHub 账号状态：登录方式、余额（积分/RH币/现金）、今日 Lite 免费额度与消耗、7 天编码用量、站点能力开关。不返回任何凭据。",
     args: { type: "object", properties: {}, additionalProperties: false },
     execute: toolAccount
+  },
+  vibex_api_key: {
+    description:
+      "管理 RunningHub API Key（模型对话/OpenAPI 用）：status 查看账号上的 key（掩码）与插件是否已存完整 key；create 非破坏地创建个人 key（已存在则提示）；reset 重置个人 key（旧 key 立即失效，必须 confirm:true）。全程只输出掩码。",
+    args: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["status", "create", "reset"], description: "默认 status" },
+        confirm: { type: "boolean", description: "action=reset 时必须为 true（旧 key 立即失效）" }
+      },
+      additionalProperties: false
+    },
+    execute: toolApiKey
   },
   vibex_models: {
     description:
@@ -866,7 +964,22 @@ export function buildTools(ctx = {}) {
       async execute(args = {}, hostCtx = {}) {
         const merged = { ...ctx, ...hostCtx }
         if (merged.abort && !merged.signal) merged.signal = merged.abort
-        return definition.execute(merged, args)
+        const result = await definition.execute(merged, args)
+        if (!isAuthFailure(result)) return result
+        // RH 令牌按 epoch 轮换：先从本机浏览器就地刷新一次，成功才重跑（只重试一次）
+        const doRefresh = typeof merged.refreshWebToken === "function" ? merged.refreshWebToken : refreshWebToken
+        const refreshed = await doRefresh(merged)
+        if (!refreshed?.ok) return result
+        const second = await definition.execute(merged, args)
+        if (second?.ok === false) {
+          return {
+            ...second,
+            hint: [str(second.hint), "已尝试从本机浏览器刷新登录态后重试，仍失败；请在浏览器里重新登录 RunningHub 后再试。"]
+              .filter(Boolean)
+              .join(" ")
+          }
+        }
+        return second
       }
     }
   }
