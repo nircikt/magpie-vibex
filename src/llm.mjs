@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs"
 import { BALANCE_HINT, DEFAULT_REGION, FALLBACK_MODELS, LLM_REGIONS, TEXT_ONLY } from "./context.mjs"
 import { credentialKind, verifyWebToken } from "./auth.mjs"
 import { pickFetch, request, str } from "./http.mjs"
@@ -288,13 +289,28 @@ function freeChatResponse({ model, body, init, webToken, fetchImpl, freshWebToke
     return jsonResponse(401, { error: { message: "免费编码模型需要 VibeX 网页登录态：请先登录（一键导入本机登录态）。", code: "vibex_not_logged_in" } })
   }
   const messages = Array.isArray(body.messages) ? body.messages : []
+  debugLog("freeChatRequest", { model, stream: body.stream === true, messages })
+  const startedAt = Date.now()
   const runOnce = (tok, onDelta) =>
     bridge({ token: tok, messages, providerId, signal: init.signal, fetchImpl, timeoutMs: 180_000, onDelta })
 
-  const quotaHintResult = (result) =>
-    jsonResponse(result.reason === "quota" ? 429 : 502, {
-      error: { message: str(result.error) || "VibeX 免费通道调用失败", type: "vibex_free_channel_error", code: result.code ?? null }
-    })
+function debugLog(kind, payload) {
+  // VIBEX_DEBUG=1 时把免费通道请求写到 VIBEX_DEBUG_FILE（默认 magpie 配置目录 vibex-debug.log），排查用
+  try {
+    if (process.env.VIBEX_DEBUG !== "1") return
+    const path = process.env.VIBEX_DEBUG_FILE || "C:/Users/c/.config/magpie/vibex-debug.log"
+    appendFileSync(path, `${new Date().toISOString()} ${kind} ${JSON.stringify(payload)}\n`)
+  } catch {
+    // 调试日志失败不影响主流程
+  }
+}
+
+function quotaHintResult(result) {
+  return jsonResponse(result.reason === "quota" ? 429 : 502, {
+    error: { message: str(result.error) || "VibeX 免费通道调用失败", type: "vibex_free_channel_error", code: result.code ?? null }
+  })
+}
+
 
   // 412 轮换重试：只在还没有吐出任何 delta 前做，避免流里重复内容
   const runWithRefresh = async (onDelta, onRetry) => {
@@ -312,6 +328,7 @@ function freeChatResponse({ model, body, init, webToken, fetchImpl, freshWebToke
   if (body.stream !== true) {
     return (async () => {
       const result = await runWithRefresh(null, null)
+      debugLog("freeChatResult", { ok: result.ok, ms: Date.now() - startedAt, textLen: str(result.text).length, error: result.ok ? undefined : str(result.error) })
       if (!result.ok) return quotaHintResult(result)
       return jsonResponse(200, completionPayload({ id, model, text: str(result.text), usage: result.usage }))
     })()
@@ -353,8 +370,10 @@ function freeChatResponse({ model, body, init, webToken, fetchImpl, freshWebToke
             }
           })
           if (!result.ok) {
+            debugLog("freeChatResult", { ok: false, ms: Date.now() - startedAt, error: str(result.error) })
             push(encoder.encode(`data: ${JSON.stringify({ error: { message: str(result.error) || "VibeX 免费通道调用失败", type: "vibex_free_channel_error", code: result.code ?? null } })}\n\n`))
           } else {
+            debugLog("freeChatResult", { ok: true, ms: Date.now() - startedAt, textLen: str(result.text).length, deltaLen: pushedBuffer.length })
             const finalText = str(result.text)
             // 兜底路径（没有任何 delta）或补齐漏掉的尾巴
             if (finalText && !finalText.startsWith(pushedBuffer)) push(chunk({ content: finalText }))
