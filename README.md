@@ -5,7 +5,8 @@
 ![截图占位](docs/images/screenshot.png)
 <!-- TODO: 截图：magpie 卡片（登录/额度）+ 一条 vibex_gallery 工具调用结果 -->
 
-- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.1.0）
+- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.1.11）
+- 开发反哺：本插件实战补出的 6 条 dsh-plugin-dev 技能原没有的模式（应用池并发/异步激活/role 宽限帧/多账号指纹隔离等）见 [docs/SKILL-LESSONS.md](docs/SKILL-LESSONS.md)，已合入技能 `battle-tested.md` N 章。
 - 前置条件：Node ≥ 20；同一账号在 VibeX 网页登录过一次最方便
 
 ## 功能矩阵
