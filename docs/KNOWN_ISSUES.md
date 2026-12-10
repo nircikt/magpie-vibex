@@ -126,4 +126,29 @@
 
 **已修（深层，1.1.10 落地，2026-12-10）**：上述十项全部完成——`store.credentialFingerprint/accountSession` + `vibex-session-<fp>.json`（旧全局会话按 userId/指纹收养）；`llm.freeChatResponse` 两阶段提交（首字节前失败走 `freeErrorResult` 真实状态码，非流空文本 502 `empty_content`）；`ws-bridge` 首字节（stream 120s/非流 20s）/空闲 45s 看门狗 + `num(options.timeoutMs)` 硬上限，并修好 `onPromptSent` 未绑定 `options` 被 try/catch 吞掉（宽限帧此前实际未触发）；`finish()` 带 `promptSent`，已发出后断线只如实 503；池 `putPooled` 定时驱逐 + `POOL_MAX=4` + `globalThis.__magpieVibex{Pool,MetaCache,LastSwitch,FreeGates}`；`writeSession` tmp+rename+0600；`flattenMessages` 跳过注入消息 + 60k 截断；`buildTools` 写工具仅 `authRejected` 重试、鉴权正则收窄 `TOKEN_INVALID|TOKEN_MISSION|412`；免费通道/回合锁 30s 上限 → 429；`json-cache.mjs` 30s/5s + mtime+size 失效。测试 50 → 69。
 
+## ⑰ GUI 并发探测 5 模型必红 4 个（免费通道单 app 回合锁）
+
+### 现象
+GUI「模型」卡里勾选的 5 个免费模型，4 个红 ✕，toast：`free-qwen-3.8-flash-next 通过 OpenAI 协议没有响应: 429 - 免费通道同账号串行排队超时（30秒）`。网关串行探 5/5 全部 200 真文本（1.1.10 实测 deepseek 13.6s / doubao 17.5s / glm 24.5s / qwen-flash 10.2s / qwen-max 18.2s）。
+
+### 实测证据
+- `fetchAppMetas` 查账号：`count: 2`（`app-16b...` running；`app-5c...` not_created 死），即 1.1.10 所有 5 个并发请求抢同一个 app → 4 个排队 30s → 429。
+- 1.1.11 建满 5 个 app 后并发探 5/5 全 OK：deepseek 19.1s / doubao 36.4s / glm 53.6s / qwen-flash 64.2s / qwen-max 82.1s（首次冷容器并发部署，后续复用会快）。
+
+### 根因
+magpie GUI 对每个模型并行发一次最小 chat 探测；VibeX 编码通道的 `SOURCE_TURN_RUNNING` 是**每个 app** 一个回合锁，不是每账号。1.1.10 的 M8 修复只把并发按 app 串行化，池永远只有 1 个 app → GUI 并发语义下必然 4 红。
+
+### 修复
+`ws-bridge.mjs` 1.1.11：`fetchAppMetas()` 取全部可用 app；并发请求按「空闲 app」抢占（`MAX_PARALLEL_APPS=5`），池未满且全忙时按需建 app；仍全忙才排队（120s，到点 503+kept 而非 429）。账号已建满 5 个项目并常驻复用。
+
+### 复发检测
+```powershell
+# 应看到 ≥5 个 app，其中至少 5 个非 not_created
+& node _appcheck.mjs   # 调 fetchAppMetas({ token: readSession()?.webToken })
+# GUI 刷新插件页，5 个模型应全绿（首次冷容器部署可能慢，等 2-3 分钟后重看）
+```
+
+### 注意
+首次建 app 后容器要 2-10 分钟部署（`DEPLOY_ERROR` 窗口已由 1.1.5 的 8s/150s 退避覆盖）；GUI 探测 ~23s 超时可能仍短暂红，等容器 `running` 后恢复。之后 app 常驻，不再重建。
+
 **效率结论**：prompt_tokens ~40k 是上游编码智能体服务端巨型 system prompt 固定税（插件侧无解，⑫ 实测 2 字回答 output 168 tokens 证实内部开销）；连接池复用已省 TLS+init_root+new_session ~3-5s（1.1.1 实测 24s→12-16s）；冷握手 12-20s 是服务端 init_root/容器就绪延迟，宽限帧已把探测从「等满生成」降到「握手+3s」。协议层面 WS ping 20s 合理，无多余 keepalive SSE 帧。
