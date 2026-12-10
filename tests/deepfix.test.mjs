@@ -624,15 +624,18 @@ test("M8：同账号同 app 免费通道串行，排队超时返回 busy（429 �
   }
   const token = "gate.jwt.token"
   const gateKey = `${META.app_id}:${token.slice(-24)}`
+  // app 池走注入 fetch，避免真实网络；池里只有 META 一个 app（MAX 未满时建站会 404，回落到 META 排队）
+  const fetchImpl = async () => new Response(JSON.stringify({ apps: [META] }), { status: 200 })
   const first = codingChat({
     token,
     meta: META,
     messages: [{ role: "user", content: "hi" }],
     timeoutMs: 300,
     firstByteMs: 10_000,
+    fetchImpl,
     WebSocketImpl: HangWS
   })
-  await sleep(30) // 让第一个调用拿到闸门
+  await sleep(150) // 让第一个调用拿到闸门
   const second = await codingChat({
     token,
     meta: META,
@@ -640,6 +643,7 @@ test("M8：同账号同 app 免费通道串行，排队超时返回 busy（429 �
     timeoutMs: 300,
     firstByteMs: 10_000,
     gateWaitMs: 80,
+    fetchImpl,
     WebSocketImpl: HangWS
   })
   assert.equal(second.ok, false)

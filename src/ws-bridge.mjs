@@ -27,6 +27,21 @@ const FREE_QUOTA_HINT = "今日免费额度已用完，明天 0 点重置或切 
  * 返回 { ok:true, meta } 或 { ok:false, error, reason? }。
  */
 export async function fetchAppMeta({ token, fetchImpl, signal } = {}) {
+  const all = await fetchAppMetas({ token, fetchImpl, signal })
+  if (!all.ok) return all
+  const meta = all.metas[0]
+  if (!meta) return { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个" }
+  return { ok: true, meta }
+}
+
+// GUI/网关会并发探测多个模型，而「app 回合锁」是 1 app = 1 轮。
+// 因此把账号下的所有 running app 作为并行池：每个并发请求占一个 app，池空才排队。
+const APP_POOL_TTL_MS = 60_000
+// 并行 app 上限：GUI 一次并发探测 5 个模型，每个并发请求占一个 app（回合锁 1 app = 1 轮）。
+const MAX_PARALLEL_APPS = 5
+const appPoolCache = (globalThis.__magpieVibexAppPool ??= new Map())
+
+export async function fetchAppMetas({ token, fetchImpl, signal } = {}) {
   const result = await request({
     url: `${API}/apps`,
     headers: vibexHeaders(token),
@@ -45,21 +60,15 @@ export async function fetchAppMeta({ token, fetchImpl, signal } = {}) {
         ? json
         : []
   // status_cached 实测会翻转：running=容器在跑，created=刚建待部署，not_created=容器没起来（坏）。
-  // 优先 running，其次 created；deleting / not_created 一律跳过——选中 not_created 会连吃 DEPLOY_ERROR。
+  // deleting / not_created 一律跳过——选中 not_created 会连吃 DEPLOY_ERROR。
   const usable = apps.filter(
     (entry) => entry && typeof entry === "object" && !/delet|not_created/iu.test(str(entry.status_cached || entry.status))
   )
-  const app = usable.find((entry) => str(entry.status_cached || entry.status) === "running") || usable[0]
   if (apps.length > 0 && usable.length === 0) {
-    // 有 app 但全没起来（not_created/deleting）：不要自动再建新的（会越建越多），交给 DEPLOY_ERROR 退避重试
     return { ok: false, error: "VibeX 项目容器都在部署中（not_created），稍后重试" }
   }
-  if (!app || typeof app !== "object") {
-    return { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个" }
-  }
-  return {
-    ok: true,
-    meta: {
+  const metas = usable
+    .map((app) => ({
       app_id: str(app.app_id),
       name: str(app.name),
       app_type: str(app.app_type),
@@ -68,9 +77,13 @@ export async function fetchAppMeta({ token, fetchImpl, signal } = {}) {
       // 服务端要的是「容器端口 -> 宿主端口」的对象映射（实测缺了/给数组都报 meta.host_ports required）
       host_ports: app.host_ports && typeof app.host_ports === "object" ? app.host_ports : {},
       created_at: str(app.created_at),
-      pocketbase_url: str(app.pocketbase_url)
-    }
-  }
+      pocketbase_url: str(app.pocketbase_url),
+      running: str(app.status_cached || app.status) === "running"
+    }))
+    .filter((m) => m.app_id)
+  // running 优先（容器已就绪，握手最快）
+  metas.sort((a, b) => Number(b.running) - Number(a.running))
+  return { ok: true, metas }
 }
 
 /**
@@ -806,8 +819,8 @@ export async function codingChat({
   fetchImpl
 } = {}) {
   let appMeta = meta
+  const key = str(token).slice(-24)
   if (!appMeta || !str(appMeta.app_id)) {
-    const key = str(token).slice(-24)
     const hit = metaCache.get(key)
     if (hit && Date.now() - hit.at < META_TTL_MS) {
       appMeta = hit.meta
@@ -820,12 +833,33 @@ export async function codingChat({
   }
   const prompt = flattenMessages(messages)
   if (!prompt) return { ok: false, error: "messages 里没有可用的文本内容", reason: "input" }
-  const key = str(token).slice(-24)
-  // M8：同一账号同一个 app 的免费通道串行（排队上限默认 30s，到点 429）
+  // 并行池：GUI/网关会同时探测多个模型，而 app 回合锁是 1 app = 1 轮。
+  // 取「当前没有在跑的 app」；全忙且池未满就按需建一个（首次慢，之后常驻复用）。
+  const poolHit = appPoolCache.get(key)
+  let metas = poolHit && Date.now() - poolHit.at < APP_POOL_TTL_MS ? poolHit.metas.slice() : null
+  if (!metas) {
+    const listed = await fetchAppMetas({ token, fetchImpl, signal })
+    metas = listed.ok ? listed.metas.slice() : []
+    appPoolCache.set(key, { metas, at: Date.now() })
+  }
+  if (!metas.some((m) => str(m.app_id) === str(appMeta.app_id))) metas.unshift(appMeta)
+  const idle = (m) => !freeGates.get(`${str(m.app_id)}:${key}`)?.active
+  let picked = metas.find(idle)
+  if (!picked && metas.length < MAX_PARALLEL_APPS) {
+    const created = await createDefaultApp({ token, fetchImpl, signal })
+    if (created.ok) {
+      picked = { ...appMeta, app_id: created.appId, name: "auto-parallel", running: false }
+      metas.push(picked)
+      appPoolCache.set(key, { metas, at: Date.now() })
+    }
+  }
+  if (!picked) picked = metas[0] || appMeta
+  appMeta = picked
+  // 同 app 串行（排队上限默认 120s，覆盖 5 个并发探测排队）；到点如实 503+kept（瞬时，不标账号坏）
   const gateKey = `${str(appMeta.app_id)}:${key}`
-  const acquired = await acquireFreeGate(gateKey, num(gateWaitMs, 30_000))
+  const acquired = await acquireFreeGate(gateKey, num(gateWaitMs, 120_000))
   if (!acquired) {
-    return { ok: false, error: "免费通道同账号串行排队超时（30 秒），请稍后重试", reason: "busy" }
+    return { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
   }
   try {
     let result = await runCodingPrompt({

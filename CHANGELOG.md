@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 1.1.11 — 2026-12-10
+
+- **修 GUI 并发探测全红**：magpie 会同时探测 5 个免费模型，而「app 回合锁」是 1 app = 1 轮对话。1.1.10 的同 app 串行闸门让后 4 个探测排队，30s 上限直接返 429 → GUI 显示 `✕ 429 免费通道同账号串行排队超时`。
+- 现改为 **app 并行池**：`fetchAppMetas()` 取账号下全部可用 running app，并发请求各占一个 app（`MAX_PARALLEL_APPS = 5`）；池未满且全忙时按需 `createDefaultApp()` 补一个（首次要容器部署，之后常驻复用）；仍全忙才排队，上限放宽到 120s 且到点如实 503+`kept`（瞬时，不判账号坏）。实测账号已建满 5 个项目，5 模型并发探测互不阻塞。
+- 附带：app 池按账号缓存 60s（`globalThis.__magpieVibexAppPool`），失败回落单选 app，不改变单次请求语义。测试 69/69。
+
 ## 1.1.10 — 2026-12-10
 
 - 本版含 1.1.9 的路由级修复（错误码分层 `freeErrorResult`、usage `name/resetsAt`、业务信封归一、role 宽限帧、池化/缓存等，详见 `docs/KNOWN_ISSUES.md` ⑯）与下列深层修复。

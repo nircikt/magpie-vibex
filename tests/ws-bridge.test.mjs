@@ -262,7 +262,7 @@ test("fetchAppMeta：取第一个 app 组装 meta；空 apps 给建站指引", a
   }
   const result = await fetchAppMeta({ token: TOKEN, fetchImpl })
   assert.equal(result.ok, true)
-  assert.deepEqual(result.meta, META)
+  assert.deepEqual(result.meta, { ...META, running: false })
   assert.equal(seen.url, "https://vibex.runninghub.cn/vc/api/apps")
   assert.equal(seen.init.headers.Authorization, `Bearer ${TOKEN}`)
 
