@@ -183,7 +183,7 @@ export async function runCodingPrompt(options = {}) {
     !(options.signal?.aborted) &&
     options.reuse !== false &&
     typeof options.WebSocketImpl !== "function" &&
-    (first.reason === "closed" || first.reason === "network") &&
+    (first.reason === "closed" || first.reason === "network" || first.reason === "server") &&
     /DEPLOY_ERROR|code 1002/iu.test(str(first.error))
   ) {
     await sleep(num(options.deployBackoffMs, 8000))
