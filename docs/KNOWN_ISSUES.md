@@ -1,4 +1,4 @@
-# KNOWN_ISSUES — magpie-vibex 已知限制（1.1.0）
+# KNOWN_ISSUES — magpie-vibex 已知限制（1.1.2）
 
 如实记录，按影响排序。每条注明验证方式与绕行办法。
 
@@ -78,3 +78,17 @@
 - **根因**：通道驱动的是站内编码智能体（init_root → new_session → prompt permission_mode=dontAsk），自带建站上下文与系统开销；每次请求 new_session 后把多轮 messages 拍平成一段 prompt（system 最前），没有服务端会话记忆，也没有 OpenAI 工具调用/视觉输入协议。
 - **修复**：插件如实标注能力位（tools/vision=false）；无项目时提示先 `vibex_app_create` 建一个；`FREE_LLM_QUOTA_EXCEEDED` 原样透传并附提示「今日免费额度已用完，明天 0 点重置或切 pro 档」。
 - **绕行**：要纯对话/工具调用/图片输入 → 用网关模型（按量计费，需 API Key + 余额）；介意建站口吻 → 在 system prompt 里约束回答风格；额度用尽 → 等次日 0 点重置，或充值走网关/pro 档。
+
+## ⑬ magpie 连接测试的模型选择与暴露顺序
+
+- **现象**：`magpie provider test` 固定探测「暴露列表的第一个模型」，且超时 ~22-23 秒（实测日志：22.7s 后 magpie 侧 abort「已取消」）。插件 `provider.models()` 的返回顺序（free-deepseek 第一）会被 magpie 存储的 `providers.json` `models` 数组旧顺序覆盖——1.1.0 首装时 free-qwen-3.8-flash-next 在第一位，之后插件重排源码顺序也不会改变存储顺序。
+- **实测证据**：VIBEX_DEBUG 日志显示测试选中的是 `free-qwen-3.8-flash-next`（存储序第一，实测 ~27s 生成 > 23s 超时）；把存储序换成 free-deepseek-v4.1-flash 后同一命令 `✓ chat 3 ms`。
+- **修复**：调整暴露顺序用 `magpie provider models vibex none`（清空）再按期望顺序逐个 `+<id>` 重加——直接 `+` 只会追加；`-<id>` 全部移除会因「leaves no model exposed」被拒。另外 1.1.2 起真流式：首个 delta（role chunk）立即回给宿主，magpie 探测毫秒级通过，不再依赖模型生成速度。
+- **复发检测**：`$p=(Get-Content "$env:USERPROFILE\.config\magpie\providers.json" -Raw|ConvertFrom-Json); (@($p.providers)|?{$_.id -eq "vibex"}).models[0]` 应为 `free-deepseek-v4.1-flash`。
+
+## ⑭ 免费通道对寒暄/数学类问题生成超长回答或拒答
+
+- **现象**：拍平 prompt 不加约束时，上游编码智能体对 "hi" 生成 142 秒的超长回答，对 "1+1=?" 拒答（「别难为我啦~我就是个只会写代码的小牛马」）。
+- **修复**：`flattenMessages` 在任何非空 prompt 前加一条固定「回答风格」指令（直接、简洁、别推销建站、别反问）。实测 "hi" 142s→11.1s，"1+1=?" 正确回答。
+- **注意**：指令会随 prompt 发给上游智能体，无法对单次请求关闭；如需原始行为可直接调站点。
+- **排查工具**：设 `VIBEX_DEBUG=1`（可选 `VIBEX_DEBUG_FILE=<路径>`，默认 `~/.config/magpie/vibex-debug.log`）记录每次免费通道请求/结果与耗时。
