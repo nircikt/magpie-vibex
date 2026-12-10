@@ -72,14 +72,16 @@ export async function fetchAppMeta({ token, fetchImpl, signal } = {}) {
  * 免费档实测 provider_id：free-qwen-3.8-flash-next / free-deepseek-v4.1-flash /
  * free-glm-5.2 / free-qwen-3.8-max / "0"（Free-Doubao2.1 Pro）。
  */
-export async function switchCodingModel({ token, appId, providerId, fetchImpl, signal } = {}) {
+export async function switchCodingModel({ token, appId, providerId, llmTest = false, fetchImpl, signal } = {}) {
   const id = str(appId)
   if (!id) return { ok: false, error: "appId is required", reason: "input" }
   const result = await request({
     url: `${API}/apps/${encodeURIComponent(id)}/llm-provider`,
     method: "PATCH",
     headers: vibexHeaders(token, { "content-type": "application/json" }),
-    body: { provider_id: str(providerId), llm_test: false },
+    // llm_test:true 会让服务端校验并激活该模型的代理路由（实测 free-qwen-3.8-max
+    // 未激活时 prompt 报 VIBEX_CODING_PROXY_MODEL_UNSUPPORTED，激活一次后 false 也通）。
+    body: { provider_id: str(providerId), llm_test: Boolean(llmTest) },
     fetchImpl,
     signal
   })
@@ -645,6 +647,23 @@ export async function codingChat({
       })
     } else if (!fresh.ok) {
       result = { ok: false, error: fresh.error, reason: fresh.reason || "meta" }
+    }
+  }
+  // 模型代理路由没激活（VIBEX_CODING_PROXY_MODEL_UNSUPPORTED）：用 llm_test:true 激活一次再重试。
+  if (!result.ok && /MODEL_UNSUPPORTED/iu.test(str(result.error)) && providerId) {
+    const act = await switchCodingModel({ token, appId: appMeta.app_id, providerId, llmTest: true, fetchImpl, signal })
+    if (act.ok) {
+      result = await runCodingPrompt({
+        token,
+        meta: appMeta,
+        text: prompt,
+        providerId,
+        signal,
+        timeoutMs,
+        onDelta,
+        WebSocketImpl,
+        fetchImpl
+      })
     }
   }
   return result

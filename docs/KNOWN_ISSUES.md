@@ -83,7 +83,7 @@
 
 - **现象**：`magpie provider test` 固定探测「暴露列表的第一个模型」，且超时 ~22-23 秒（实测日志：22.7s 后 magpie 侧 abort「已取消」）。插件 `provider.models()` 的返回顺序（free-deepseek 第一）会被 magpie 存储的 `providers.json` `models` 数组旧顺序覆盖——1.1.0 首装时 free-qwen-3.8-flash-next 在第一位，之后插件重排源码顺序也不会改变存储顺序。
 - **实测证据**：VIBEX_DEBUG 日志显示测试选中的是 `free-qwen-3.8-flash-next`（存储序第一，实测 ~27s 生成 > 23s 超时）；把存储序换成 free-deepseek-v4.1-flash 后同一命令 `✓ chat 3 ms`。
-- **修复**：调整暴露顺序用 `magpie provider models vibex none`（清空）再按期望顺序逐个 `+<id>` 重加——直接 `+` 只会追加；`-<id>` 全部移除会因「leaves no model exposed」被拒。另外 1.1.2 起真流式：首个 delta（role chunk）立即回给宿主，magpie 探测毫秒级通过，不再依赖模型生成速度。
+- **修复**：调整暴露顺序用 `magpie provider models vibex none`（清空）再按期望顺序逐个 `+<id>` 重加——直接 `+` 只会追加；`-<id>` 全部移除会因「leaves no model exposed」被拒。另外 1.1.2-1.1.3 曾靠「先推空 role 帧」让探测毫秒级通过，但那是假 ✓（没等到任何模型输出就判通过）；1.1.4 起改为**首个真实 delta 到达才推 role 帧**，探测耗时=真实首包耗时（实测 8-13s），上游失败会如实 ✗。
 - **复发检测**：`$p=(Get-Content "$env:USERPROFILE\.config\magpie\providers.json" -Raw|ConvertFrom-Json); (@($p.providers)|?{$_.id -eq "vibex"}).models[0]` 应为 `free-deepseek-v4.1-flash`。
 
 ## ⑭ 免费通道对寒暄/数学类问题生成超长回答或拒答
@@ -92,3 +92,14 @@
 - **修复**：`flattenMessages` 在任何非空 prompt 前加一条固定「回答风格」指令（直接、简洁、别推销建站、别反问）。实测 "hi" 142s→11.1s，"1+1=?" 正确回答。
 - **注意**：指令会随 prompt 发给上游智能体，无法对单次请求关闭；如需原始行为可直接调站点。
 - **排查工具**：设 `VIBEX_DEBUG=1`（可选 `VIBEX_DEBUG_FILE=<路径>`，默认 `~/.config/magpie/vibex-debug.log`）记录每次免费通道请求/结果与耗时。
+
+## ⑮ 服务端删 app 后的自愈（APP_DELETING / DEPLOY_ERROR / 模型路由未激活）
+
+- **现象（2026-12-10 实测）**：① 账号 app 被服务端删除（`GET /vc/api/apps` 返回 `{"apps":[]}`）后 metaCache 仍指向旧 app_id，免费模型全红 `APP_DELETING`。② 自动重建的 app 容器要几分钟部署，期间 init_root 被拒 `DEPLOY_ERROR: [object Object]` / WS 直接 `1002`。③ `free-qwen-3.8-max` 上游代理路由未激活，prompt 报 `400 VIBEX_CODING_PROXY_MODEL_UNSUPPORTED`。④ app `status_cached` 会翻转（created/running/not_created），选到 `not_created` 的坏 app 会连吃 DEPLOY_ERROR。
+- **修复（1.1.4-1.1.8）**：
+  - ① `codingChat` 命中 `APP_DELETING|APP_NOT_FOUND` → 丢 metaCache、重取、无 app 则自动建（POST /apps + /start）、清旧连接池条目、重试一次。
+  - ② `DEPLOY_ERROR`/`code 1002` 且未吐 delta → 8s 退避重试，默认最多 150s（等容器起来，官方客户端同款做法）；`fetchAppMeta` 跳过 `deleting`/`not_created`，优先 `running`，全在部署中时报「容器都在部署中」而不是再建新 app（防止越建越多）。
+  - ③ 命中 `MODEL_UNSUPPORTED` → 用 PATCH llm-provider `llm_test:true` 激活模型路由一次再重试（激活一次后 `llm_test:false` 也通）。
+  - ④ 错误帧 code 单独成字段时拼成 `消息 (CODE)` 保证正则可命中；role 帧只在首个真实 delta 到达才推（1.1.4），探测不再假 ✓。
+- **复发检测**：`magpie provider test vibex` 应 `✓ chat 8-15s`（毫秒级 ✓ 是假阳性）；5 个免费模型逐个 `POST http://127.0.0.1:3425/v1/chat/completions`（Bearer=lanKey，model=`vibex/<id>`）应回真实文本。app 列表：`GET /vc/api/apps`（cookie Rh-Accesstoken）看 `status_cached`。
+- **注意**：平台会把长期 `not_created` 的容器回收（`APP_DELETING` 之外的第二种自愈触发点）；新 app 首次冷启动 2-10 分钟属正常，DEPLOY_ERROR 期间探测会等到容器就绪（magpie 23s 探测超时可能不够，冷启动窗口内看到 ✗ 直接重跑即可）。

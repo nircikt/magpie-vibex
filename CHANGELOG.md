@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 1.1.8 — 2026-12-10
+
+- **修模型路由未激活**：`free-qwen-3.8-max` 上游代理未激活时报 `400 VIBEX_CODING_PROXY_MODEL_UNSUPPORTED`；现命中即用 PATCH llm-provider `llm_test:true` 激活一次再重试（实测激活一次后恢复可用）。新增回归测试（50/50）。
+- 附：`fetchAppMeta` 优先选 `running` 状态的 app、跳过 `not_created`；全部在部署中时不再自动多建 app。
+
 ## 1.1.5 — 2026-12-10
 
 - **修容器冷启动**：新建 app 的容器要几分钟部署，期间 init_root 被拒 `DEPLOY_ERROR` / WS 直接 `1002`。旧版当致命错误直接 ✗；官方客户端是不断重连等容器就绪，1.1.5 同样退避（8s 间隔，默认最多 150s）重试，容器起来后自动恢复。测试仍 49/49（重试循环对注入 WebSocketImpl 的测试关闭，不影响用例）。

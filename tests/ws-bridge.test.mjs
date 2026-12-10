@@ -86,6 +86,9 @@ class FakeWS {
       } else if (FakeWS.script === "appdeleting") {
         if (FakeWS.instances.length === 1) this.emit({ type: "error", message: "APP_DELETING" })
         else this.runOkScript()
+      } else if (FakeWS.script === "modelunsupported") {
+        if (FakeWS.instances.length === 1) this.emit({ type: "error", message: "API Error: 400 VIBEX_CODING_PROXY_MODEL_UNSUPPORTED" })
+        else this.runOkScript()
       }
       // hang / no-session：prompt 后不回任何帧，供 abort / 超时场景
     }
@@ -372,4 +375,31 @@ test("账号下没有 app：自动创建默认项目后再对话", async () => {
   })
   assert.equal(result.ok, true, JSON.stringify(result))
   assert.equal(created, 1, "必须自动创建一次项目")
+})
+
+test("MODEL_UNSUPPORTED：llm_test:true 激活模型路由后重试成功", async () => {
+  FakeWS.reset("modelunsupported")
+  const patches = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method || "GET"
+    if (String(url).endsWith("/apps") && method === "GET") {
+      return new Response(JSON.stringify({ apps: [META] }), { status: 200 })
+    }
+    if (String(url).includes("/llm-provider") && method === "PATCH") {
+      patches.push(JSON.parse(init.body))
+      return new Response(JSON.stringify({ code: 0 }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ code: 0 }), { status: 200 })
+  }
+  const result = await codingChat({
+    token: `${TOKEN}.unsupported`,
+    providerId: "free-qwen-3.8-max",
+    messages: [{ role: "user", content: "只回复两个字：可用" }],
+    timeoutMs: 8000,
+    WebSocketImpl: FakeWS,
+    fetchImpl
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.text, "可用")
+  assert.ok(patches.some((body) => body.llm_test === true), "必须用 llm_test:true 激活一次")
 })
