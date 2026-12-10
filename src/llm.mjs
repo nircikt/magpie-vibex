@@ -1,7 +1,7 @@
 import { appendFileSync } from "node:fs"
-import { BALANCE_HINT, DEFAULT_REGION, FALLBACK_MODELS, LLM_REGIONS, TEXT_ONLY } from "./context.mjs"
+import { BALANCE_HINT, DEFAULT_REGION, FALLBACK_MODELS, FREE_QUOTA_HINT, LLM_REGIONS, TEXT_ONLY } from "./context.mjs"
 import { credentialKind, decodeJwt, verifyWebToken } from "./auth.mjs"
-import { pickFetch, num, request, str } from "./http.mjs"
+import { num, numMs, pickFetch, request, str } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { FREE_CODING_MODELS, isFreeCodingModel } from "./models.mjs"
 import { resolveChatKey } from "./rh-key.mjs"
@@ -10,10 +10,13 @@ import { accountSession, currentCredential } from "./store.mjs"
 import { codingChat } from "./ws-bridge.mjs"
 
 // 目录缓存的三种状态（照生产插件惯例）：成功 10 分钟、失败 30 秒、同区域并发去重。
+// 挂 globalThis：网关与 GUI 双份加载共享同一份（D4/D5，不再各拉各的）。
 const SUCCESS_TTL = 10 * 60_000
 const FAILURE_TTL = 30_000
-const cache = new Map()
-const inflight = new Map()
+const cache = (globalThis.__magpieVibexCatalog ??= new Map())
+const inflight = (globalThis.__magpieVibexCatalogInflight ??= new Map())
+// 动态目录失败回退的标记（契约 §P4.1）：宿主据此知道这是兜底不是权威目录。
+const FELL_BACK = Symbol.for("magpie.fellBack")
 
 export function regionBase(region) {
   const wanted = str(region).toLowerCase()
@@ -41,6 +44,8 @@ export function toModelEntry(item, region) {
   const tools = capabilities.tools === true
   const reasoning = capabilities.reasoning === true
   const context = Number(item?.context_length) || 131_072
+  // 上游目录带 discountRate（实测 vibex-re/data/llm-models.json）：透传倍率供 GUI 画「Nx」。
+  const rate = Number(item?.discountRate)
   return {
     id: str(item?.id),
     name: modelName(item?.id),
@@ -54,6 +59,7 @@ export function toModelEntry(item, region) {
     contextCache: capabilities.contextCache === true,
     structuredOutputs: capabilities.structuredOutputs === true,
     audioInput,
+    ...(Number.isFinite(rate) ? { rate } : {}),
     // 注意：不按价格推断 free（技能铁律：free=是否消耗订阅额度，不是 rate=0）
     pricing: item?.pricing ?? null
   }
@@ -63,7 +69,7 @@ export function toModelEntry(item, region) {
  * 拉 RunningHub LLM 模型目录（公开接口，无需鉴权，实测 200）。
  * 失败只短缓存 30 秒，并回落到静态兜底，保证卡片永远有模型可选。
  */
-export async function fetchCatalog({ region = DEFAULT_REGION, fetchImpl, force = false } = {}) {
+export async function fetchCatalog({ region = DEFAULT_REGION, fetchImpl, force = false, signal } = {}) {
   const base = regionBase(region)
   const now = Date.now()
   const cached = cache.get(base)
@@ -71,7 +77,7 @@ export async function fetchCatalog({ region = DEFAULT_REGION, fetchImpl, force =
   if (!force && inflight.has(base)) return inflight.get(base)
 
   const task = (async () => {
-    const result = await request({ url: `${base}/models`, timeoutMs: 20_000, fetchImpl })
+    const result = await request({ url: `${base}/models`, timeoutMs: 20_000, fetchImpl, signal })
     if (result.ok && Array.isArray(result.json?.data)) {
       const models = result.json.data
         .filter((item) => item && typeof item.id === "string")
@@ -81,7 +87,9 @@ export async function fetchCatalog({ region = DEFAULT_REGION, fetchImpl, force =
         return models
       }
     }
-    const models = cached?.models?.length ? cached.models : fallbackCatalog(region)
+    // 失败回退：打 fellBack 标记（宿主不把兜底当权威目录），短 TTL 30s 后再试。
+    const models = cached?.models?.length ? cached.models.slice() : fallbackCatalog(region)
+    models[FELL_BACK] = true
     cache.set(base, { models, expiresAt: Date.now() + FAILURE_TTL })
     return models
   })()
@@ -136,7 +144,228 @@ async function mapGatewayError(response) {
   const error = body.error && typeof body.error === "object" ? body.error : { message: String(body.error ?? "") }
   error.message = `${str(error.message)}（${hint}）`
   body.error = error
-  return jsonResponse(response.status, body)
+  // 重建信封时保留上游 Retry-After（P3：加 hint 不得丢退避提示）。
+  const extra = {}
+  const retryAfter = response.headers?.get?.("retry-after")
+  if (retryAfter) extra["Retry-After"] = retryAfter
+  return jsonResponse(response.status, body, extra)
+}
+
+// 网关通道 TTFB 护栏（C3）：宿主 fetchImpl 会吞 AbortSignal，上游挂死时用 Promise.race 收口；
+// R3：超时同时真正 abort 底层 fetch（合并调用方 signal），停止上游继续生成计费/连接悬挂。
+async function gatewayFetch(doFetch, input, init, { timeoutMs } = {}) {
+  const limit = numMs(timeoutMs, 180_000)
+  const ctrl = new AbortController()
+  const upstream = init?.signal
+  const onAbort = () => ctrl.abort()
+  if (upstream) {
+    if (upstream.aborted) ctrl.abort()
+    else upstream.addEventListener?.("abort", onAbort, { once: true })
+  }
+  let timer = null
+  let timedOut = false
+  const timeoutResponse = () =>
+    jsonResponse(
+      504,
+      { error: { message: `VibeX 网关超时（${Math.round(limit / 1000)}s 未收到响应头）`, type: "vibex_gateway_timeout" } },
+      { "X-Magpie-Sign-In": "kept" }
+    )
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      ctrl.abort()
+      resolve(timeoutResponse())
+    }, limit)
+    if (timer.unref) timer.unref()
+  })
+  try {
+    return await Promise.race([doFetch(input, { ...init, signal: ctrl.signal }), timeout])
+  } catch (error) {
+    if (timedOut) return timeoutResponse()
+    throw error
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (upstream) upstream.removeEventListener?.("abort", onAbort)
+  }
+}
+
+// 网关 200 响应归一（A1/C1）：SSE 套空闲看门狗；200+JSON 业务错误信封解 body 归一真实状态码；
+// stream:true 收到合法 JSON 完成体折成 SSE（否则 AI SDK 等不到 data: 帧空回复）。
+async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs) {
+  const mapped = await mapGatewayError(response)
+  if (mapped.status !== 200) return mapped
+  const contentType = str(mapped.headers?.get?.("content-type")).toLowerCase()
+  if (contentType.includes("text/event-stream")) return wrapGatewaySseIdle(mapped, numMs(idleTimeoutMs, 60_000))
+  const text = await mapped.text().catch(() => "")
+  let json = null
+  try {
+    json = JSON.parse(text)
+  } catch {
+    json = null
+  }
+  const headers = new Headers(mapped.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  if (json && typeof json === "object" && !Array.isArray(json)) {
+    const err = json.error && typeof json.error === "object" ? json.error : null
+    const bizCode = Number(json.code)
+    const bizFail =
+      Boolean(err) ||
+      (json.code !== undefined && json.code !== null && bizCode !== 0 && bizCode !== 200 && !Array.isArray(json.choices))
+    if (bizFail) {
+      const message = str(err?.message || json.msg || json.message || text.slice(0, 300))
+      let status = Number(err?.status ?? err?.code ?? json.code)
+      if (!Number.isFinite(status) || status < 400 || status > 599) status = 502
+      if (status === 502 && /insufficient|quota|余额|额度/u.test(message)) status = 429
+      const extra = {}
+      if (status >= 500) extra["X-Magpie-Sign-In"] = "kept"
+      if (status === 429) extra["Retry-After"] = "60"
+      const finalMessage = status === 429 ? `${message}（${BALANCE_HINT}）` : message
+      return jsonResponse(status, { error: { message: finalMessage, type: "vibex_gateway_error" } }, extra)
+    }
+    if (wantsStream && Array.isArray(json.choices)) {
+      return sseFromGatewayCompletion(json)
+    }
+    // R5/N6：非流式网关完成体空正文（无 content 且无 tool_calls）不造假成功 → 502 empty_content。
+    if (Array.isArray(json.choices)) {
+      const m = json.choices[0]?.message ?? {}
+      const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
+      if (!str(m.content) && !hasTools) {
+        return jsonResponse(502, { error: { message: "VibeX 网关返回空正文（empty_content）", type: "vibex_gateway_empty" } }, { "X-Magpie-Sign-In": "kept" })
+      }
+    }
+  }
+  return new Response(text, { status: 200, headers })
+}
+
+// 合法 JSON 完成体 → SSE chunk 序列（保留 tool_calls/usage，空正文不造假成功）。
+function sseFromGatewayCompletion(json) {
+  const encoder = new TextEncoder()
+  const choice = json.choices?.[0] ?? {}
+  const message = choice.message ?? {}
+  // R5/N6：空正文（无 content 且无 tool_calls）不折成 role+stop 空 SSE 假成功 → 502 empty_content。
+  const hasTools = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
+  if (!str(message.content) && !hasTools) {
+    return jsonResponse(502, { error: { message: "VibeX 网关返回空正文（empty_content）", type: "vibex_gateway_empty" } }, { "X-Magpie-Sign-In": "kept" })
+  }
+  const id = str(json.id) || `chatcmpl-vibex-${Date.now().toString(36)}`
+  const created = Number(json.created) || Math.floor(Date.now() / 1000)
+  const model = str(json.model)
+  const frames = []
+  const chunk = (delta, finish = null, extra = {}) =>
+    encoder.encode(
+      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`
+    )
+  frames.push(chunk({ role: "assistant", content: "" }))
+  if (str(message.content)) frames.push(chunk({ content: str(message.content) }))
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+    frames.push(chunk({ tool_calls: message.tool_calls.map((call, index) => ({ index, ...call })) }))
+  }
+  const finish = str(choice.finish_reason) || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0 ? "tool_calls" : "stop")
+  frames.push(chunk({}, finish, json.usage ? { usage: json.usage } : {}))
+  frames.push(encoder.encode("data: [DONE]\n\n"))
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const frame of frames) controller.enqueue(frame)
+      controller.close()
+    }
+  })
+  return new Response(stream, {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" }
+  })
+}
+
+// 网关 SSE 空闲看门狗（C4）：只认真实 data: 行续期（keepalive 不续），到点注入 error 帧并掐上游；
+// 提前收到 [DONE] 主动 cancel 释放连接（BUG #46 同款）。
+function wrapGatewaySseIdle(response, idleMs) {
+  const reader = response.body?.getReader?.()
+  if (!reader) return response
+  const encoder = new TextEncoder()
+  const decoder = new TextDecoder()
+  let timer = null
+  let closed = false
+  const stream = new ReadableStream({
+    start(controller) {
+      const arm = () => {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          closed = true
+          try {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({ error: { message: `VibeX 网关流空闲超时（${Math.round(idleMs / 1000)}s 无数据帧）`, type: "vibex_gateway_idle_timeout" } })}\n\n`
+              )
+            )
+          } catch {
+            // 流已关闭
+          }
+          try {
+            controller.close()
+          } catch {
+            // 已关闭
+          }
+          reader.cancel().catch(() => {})
+        }, idleMs)
+        if (timer.unref) timer.unref()
+      }
+      arm()
+      ;(async () => {
+        let tail = ""
+        let sawDone = false
+        try {
+          while (!closed) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (closed) break
+            controller.enqueue(value)
+            const text = tail + decoder.decode(value, { stream: true })
+            if (/(?:^|\n)data:/u.test(text)) arm()
+            tail = text.slice(-6)
+            if (/data: \[DONE\]/u.test(text)) {
+              sawDone = true
+              reader.cancel().catch(() => {})
+              break
+            }
+          }
+        } catch {
+          // 上游断开：下面按是否收到 [DONE] 决定收尾
+        } finally {
+          if (timer) clearTimeout(timer)
+          if (!closed) {
+            // R4：上游中途断开/提前结束且未收到 [DONE] → 注入 error 帧再收尾，
+            // 不让半截正文静默记 200（duckai BUG #165 同款截断假成功）。
+            if (!sawDone) {
+              try {
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ error: { message: "VibeX 网关流提前结束（未收到 [DONE]，正文可能不完整）", type: "vibex_gateway_truncated" } })}\n\n`
+                  )
+                )
+              } catch {
+                // 流已关闭
+              }
+            }
+            try {
+              controller.close()
+            } catch {
+              // 已关闭
+            }
+          }
+        }
+      })()
+    },
+    cancel() {
+      closed = true
+      if (timer) clearTimeout(timer)
+      reader.cancel().catch(() => {})
+    }
+  })
+  // ③：fetch 已解码 body，重建 Response 必须删 content-encoding/content-length（gzip 标记骗客户端）
+  const headers = new Headers(response.headers)
+  headers.delete("content-encoding")
+  headers.delete("content-length")
+  return new Response(stream, { status: 200, headers })
 }
 
 /**
@@ -147,48 +376,59 @@ async function mapGatewayError(response) {
  * C3：getAuth() 账号记录是请求方账号的权威来源；会话/缓存一律按账号指纹隔离，
  *     绝不把 A 账号的会话令牌/key 喂给 B 账号。
  */
-export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, bridge = codingChat, timeoutMs } = {}) {
+export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, bridge = codingChat, timeoutMs, idleTimeoutMs, firstByteMs } = {}) {
   const base = regionBase(region)
   // 按账号指纹分缓存（进程内），不再用单值全局 cachedKey/cachedWeb
   const keyCache = new Map()
   const webCache = new Map()
 
+  // R1：apiKey 槽只认真 API Key——历史备份/缓存里若混进网页 JWT（eyJ…），一律视为无 key，
+  // 否则网关拿 JWT 当 Bearer 出网必 401，且 truthy 假 key 会堵死 ensureApiKey 自愈。
+  const cleanApi = (v) => (credentialKind(v) === "apiKey" ? str(v).trim() : "")
+
   async function credentials(getAuth) {
     const auth = (await getAuth?.()) ?? {}
     const metadata = auth?.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
-    const top = str(auth?.key ?? auth?.apiKey).trim()
+    // 契约 B3：key 优先，老记录 access-only 也要认（否则静默串到第一个账号）。
+    const top = str(auth?.key ?? auth?.access ?? auth?.apiKey).trim()
     const kind = credentialKind(top)
     const recordWeb = str(metadata.vibexToken ?? "").trim() || (kind === "web" ? top : "")
     const recordApi = kind === "apiKey" ? top : ""
     if (!recordWeb && !recordApi) {
-      // 无账号记录：保留无账号作用域兜底（刚装完插件 / 工具路径）
+      // N4：宿主给了 getAuth（请求方账号是权威）却拿不到凭据 → 如实未登录，绝不回落第一个账号。
+      // 只有工具路径（无 getAuth）才允许无账号作用域的会话兜底。
+      if (typeof getAuth === "function") return { webToken: "", apiKey: "", fp: "", userId: "" }
       const stored = currentCredential(directory)
       const fp = str(stored?.fingerprint ?? "")
       const webToken = str(stored?.webToken ?? "") || webCache.get(fp) || ""
-      const apiKey = str(stored?.apiKey ?? "") || keyCache.get(fp) || ""
+      const apiKey = cleanApi(stored?.apiKey) || cleanApi(keyCache.get(fp)) || ""
       if (webToken) webCache.set(fp, webToken)
       if (apiKey) keyCache.set(fp, apiKey)
-      return { webToken, apiKey, fp }
+      return { webToken, apiKey, fp, userId: str(stored?.userId ?? "") }
     }
     const userId = str(metadata.userId ?? "").trim() || str(decodeJwt(recordWeb)?.sub ?? "")
     // 只读请求方账号自己的分会话（旧全局文件仅在 userId/指纹一致时收养）
     const { fingerprint: fp, session } = accountSession(directory, { webToken: recordWeb, apiKey: recordApi, userId })
     // 同账号分会话里的轮换令牌优先（RH 按 epoch 轮换，记录可能滞后），其次账号记录本体
     const webToken = str(session.webToken ?? "").trim() || recordWeb || webCache.get(fp) || ""
-    const apiKey = str(session.apiKey ?? "").trim() || recordApi || keyCache.get(fp) || ""
+    const apiKey = cleanApi(session.apiKey) || recordApi || cleanApi(keyCache.get(fp)) || ""
     if (webToken) webCache.set(fp, webToken)
     if (apiKey) keyCache.set(fp, apiKey)
-    return { webToken, apiKey, fp }
+    return { webToken, apiKey, fp, userId: userId || str(session.userId ?? "") }
   }
 
-  async function freshWebToken(token, fp) {
-    // 412/TOKEN_INVALID：先看本账号分会话里有没有更新的令牌，再从本机浏览器取（www 域优先）
+  async function freshWebToken(token, fp, userId) {
+    // 412/TOKEN_INVALID：先看本账号分会话里有没有更新的令牌，再从本机浏览器取（www 域优先）。
+    // N4：收养前必须验归属——浏览器里可能是别的账号的登录态，绝不能把 B 的 token 写进 A 的分会话。
     const scoped = fp ? readSession(directory, fp) : {}
     const candidate =
       scoped.webToken && scoped.webToken !== token ? { token: scoped.webToken } : pickBrowserToken()
     if (!candidate?.token || candidate.token === token) return null
     const verified = await verifyWebToken(candidate.token, { fetchImpl, timeoutMs: 12_000 })
     if (!verified.ok) return null
+    const expected = str(userId || scoped.userId || "")
+    const got = str(verified.userId ?? "")
+    if (!expected || !got || expected !== got) return null
     writeSession(directory, { webToken: candidate.token, userId: verified.userId, name: verified.name }, fp)
     webCache.set(fp ?? "", candidate.token)
     return candidate.token
@@ -197,17 +437,27 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
   async function ensureApiKey(webToken, fp) {
     const cached = keyCache.get(fp ?? "")
     if (cached) return cached
-    const resolved = await resolveChatKey(webToken, { fetchImpl })
-    if (resolved.ok) {
-      keyCache.set(fp ?? "", resolved.key)
-      writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp)
-      return resolved.key
+    // 同账号首建单飞（跨模块实例共享）：createConsumer 的完整 key 只回一次，并发各建会互踩 301。
+    const keyTasks = (globalThis.__magpieVibexKeyTasks ??= new Map())
+    const taskKey = fp ?? ""
+    let task = keyTasks.get(taskKey)
+    if (!task) {
+      task = (async () => {
+        const resolved = await resolveChatKey(webToken, { fetchImpl })
+        if (resolved.ok) {
+          keyCache.set(taskKey, resolved.key)
+          writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp)
+          return resolved.key
+        }
+        return ""
+      })().finally(() => keyTasks.delete(taskKey))
+      keyTasks.set(taskKey, task)
     }
-    return ""
+    return await task
   }
 
   return async (getAuth) => {
-    const { webToken, apiKey, fp } = await credentials(getAuth)
+    const { webToken, apiKey, fp, userId } = await credentials(getAuth)
 
     if (!webToken && !apiKey) {
       return {
@@ -237,10 +487,13 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
             body,
             init,
             webToken,
+            userId,
             fetchImpl,
-            freshWebToken: (tok) => freshWebToken(tok, fp),
+            freshWebToken: (tok) => freshWebToken(tok, fp, userId),
             bridge,
-            timeoutMs
+            timeoutMs,
+            idleTimeoutMs,
+            firstByteMs
           })
         }
         let key = apiKey
@@ -264,8 +517,8 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
         const headers = new Headers(init.headers ?? {})
         if (!headers.has("authorization")) headers.set("authorization", `Bearer ${key}`)
         if (!headers.has("content-type")) headers.set("content-type", "application/json")
-        const response = await doFetch(input, { ...init, headers })
-        return mapGatewayError(response)
+        const response = await gatewayFetch(doFetch, input, { ...init, headers }, { timeoutMs })
+        return normalizeGatewayResponse(response, body?.stream === true, idleTimeoutMs)
       }
     }
   }
@@ -282,19 +535,30 @@ function parseBody(raw) {
 }
 
 function openAiUsage(usage) {
-  const input = Number(usage?.input_tokens ?? 0) + Number(usage?.cache_read_input_tokens ?? 0)
-  const output = Number(usage?.output_tokens ?? 0)
+  // C7：上游没报 usage 就省略（绝不写死 0 假装有计量）；报了才原样换算。
+  if (!usage || typeof usage !== "object") return null
+  // ③：显式 null/空串视为「未报」（Number(null)=0 会误判厂商报了 0）。
+  const finNum = (v) => (v === null || v === undefined || v === "" ? NaN : Number(v))
+  const inputRaw = finNum(usage.input_tokens)
+  const outputRaw = finNum(usage.output_tokens)
+  const cacheRaw = finNum(usage.cache_read_input_tokens)
+  const hasInput = Number.isFinite(inputRaw) || Number.isFinite(cacheRaw)
+  const hasOutput = Number.isFinite(outputRaw)
+  if (!hasInput && !hasOutput) return null
+  const input = (Number.isFinite(inputRaw) ? inputRaw : 0) + (Number.isFinite(cacheRaw) ? cacheRaw : 0)
+  const output = Number.isFinite(outputRaw) ? outputRaw : 0
   return { prompt_tokens: input, completion_tokens: output, total_tokens: input + output }
 }
 
 function completionPayload({ id, model, text, usage, finishReason = "stop" }) {
+  const converted = openAiUsage(usage)
   return {
     id,
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: finishReason }],
-    usage: openAiUsage(usage)
+    ...(converted ? { usage: converted } : {})
   }
 }
 
@@ -314,25 +578,22 @@ function sseResponse(chunks) {
 }
 
 /** 免费编码通道：app-ws → OpenAI 响应（流式/非流式都支持） */
-function freeChatResponse({ model, body, init, webToken, fetchImpl, freshWebToken, bridge = codingChat, timeoutMs }) {
+function freeChatResponse({ model, body, init, webToken, userId, fetchImpl, freshWebToken, bridge = codingChat, timeoutMs, idleTimeoutMs, firstByteMs }) {
   const entry = FREE_CODING_MODELS.find((item) => item.id === model)
   const providerId = entry?.upstreamProviderId ?? model
   const id = `chatcmpl-vibex-${Date.now().toString(36)}`
-  let token = webToken
-  if (!token) {
-    const candidate = pickBrowserToken()
-    token = candidate?.token ?? ""
-  }
+  const token = webToken
+  // N4：绝不跨账号兜底——API-key-only 账号没有网页令牌就如实报错，不去浏览器拿别人的登录态烧其免费额度。
   if (!token) {
     return jsonResponse(404, { error: { message: "此免费模型需 VibeX 网页登录态：请一键导入本机登录态，或改用网关模型。", code: "vibex_not_logged_in" } }, { "X-Magpie-Sign-In": "kept" })
   }
   const messages = Array.isArray(body.messages) ? body.messages : []
   debugLog("freeChatRequest", { model, stream: body.stream === true, messages })
   const startedAt = Date.now()
-  // H4：宿主 options.timeoutMs 经 num() 读入；180s 只是缺省硬总上限（桥内另有首字节/空闲看门狗）
-  const totalTimeoutMs = num(timeoutMs, 180_000)
-  const runOnce = (tok, onDelta, onPromptSent, signal) =>
-    bridge({ token: tok, messages, providerId, signal: signal ?? init.signal, fetchImpl, timeoutMs: totalTimeoutMs, onDelta, onPromptSent })
+  // H4：宿主 options.timeoutMs 经 numMs() 读入（0/空串回落默认）；180s 只是缺省硬总上限（桥内另有首字节/空闲看门狗）
+  const totalTimeoutMs = numMs(timeoutMs, 180_000)
+  const runOnce = (tok, onDelta, onPromptSent, signal, onUpstreamError) =>
+    bridge({ token: tok, messages, providerId, signal: signal ?? init.signal, fetchImpl, timeoutMs: totalTimeoutMs, idleTimeoutMs, firstByteMs, onDelta, onPromptSent, onUpstreamError })
 
 function debugLog(kind, payload) {
   // VIBEX_DEBUG=1 时把免费通道请求写到 VIBEX_DEBUG_FILE（默认 magpie 配置目录 vibex-debug.log），排查用
@@ -353,11 +614,13 @@ function freeErrorResult(result) {
   const code = result.code ?? null
   const body = { error: { message: msg, type: "vibex_free_channel_error", code } }
   if (result.reason === "quota" || /QUOTA|TOKEN_LIMIT|BUDGET|余额|额度/u.test(msg)) {
+    // N5/A3：文案必须同时命中网关 creditWords+brokeWords（余额不足/充值），否则 429 被按 failRate 指数重试。
+    if (!/余额不足/u.test(msg)) body.error.message = `${msg} · ${FREE_QUOTA_HINT}`
     return jsonResponse(429, body, { "Retry-After": "60" })
   }
   if (result.reason === "busy") {
-    // app 回合锁等待超上限 / 免费通道串行排队超时：429 让网关稍后重试，不标账号坏
-    return jsonResponse(429, body, { "Retry-After": "30", "X-Magpie-Sign-In": "kept" })
+    // N1：app 回合锁等待超上限 / 免费通道串行排队超时 → 503+kept（瞬时，不标账号坏，也不误判额度/配额）。
+    return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" })
   }
   if (/MODEL_UNSUPPORTED|LLM_PROVIDER_INVALID|MODEL_NOT/u.test(msg)) {
     return jsonResponse(404, body) // 模型级：只搁置该模型
@@ -368,7 +631,11 @@ function freeErrorResult(result) {
   if (result.reason === "auth" || /401|TOKEN_INVALID|令牌无效|未登录/u.test(msg)) {
     return jsonResponse(401, body)
   }
-  if (result.reason === "closed" || result.reason === "network" || result.reason === "timeout" || result.reason === "aborted" || /DEPLOY_ERROR|code 1002|SOURCE_TURN_RUNNING|SOURCE_SESSION_ACTIVE|超时|连接已关闭/u.test(msg)) {
+  if (result.reason === "aborted") {
+    // 用户取消是 499，不是失败（契约 §4：别当 502/503 触发 failover）。
+    return jsonResponse(499, body, { "X-Magpie-Sign-In": "kept" })
+  }
+  if (result.reason === "closed" || result.reason === "network" || result.reason === "timeout" || /DEPLOY_ERROR|code 1002|SOURCE_TURN_RUNNING|SOURCE_SESSION_ACTIVE|超时|连接已关闭/u.test(msg)) {
     return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" }) // 瞬时：不标账号坏
   }
   return jsonResponse(502, body)
@@ -379,13 +646,13 @@ function freeErrorResult(result) {
 const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（empty_content）", code: "empty_content", reason: "empty" }
 
   // 412 轮换重试：只在还没有吐出任何 delta 前做，避免流里重复内容
-  const runWithRefresh = async (onDelta, onRetry, onPromptSent, signal) => {
-    let result = await runOnce(token, onDelta, onPromptSent, signal)
+  const runWithRefresh = async (onDelta, onRetry, onPromptSent, signal, onUpstreamError) => {
+    let result = await runOnce(token, onDelta, onPromptSent, signal, onUpstreamError)
     if (!result.ok && !result.deltasEmitted && /412|TOKEN_INVALID|令牌/u.test(String(result.error))) {
       const refreshed = await freshWebToken?.(token)
       if (refreshed) {
         onRetry?.()
-        result = await runOnce(refreshed, onDelta, onPromptSent, signal)
+        result = await runOnce(refreshed, onDelta, onPromptSent, signal, onUpstreamError)
       }
     }
     return result
@@ -473,7 +740,17 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
     // 让 magpie 探测 ~3-5s ✓，而 init/prompt 阶段早期错误（<3s 到达）仍先于宽限 → 如实 ✗。
     let roleSent = false
     let errored = false
+    // N3/P0：上游错误一到达（哪怕桥内还在 busy/激活重试）立即取消宽限——
+    // 绝不让 ≥3s 的重试窗口把失败吞成 HTTP 200 假 ✓。错误后不再重新起宽限。
+    let upstreamErrored = false
     let graceTimer = null
+    const onUpstreamError = () => {
+      upstreamErrored = true
+      if (graceTimer) {
+        clearTimeout(graceTimer)
+        graceTimer = null
+      }
+    }
     const sendRole = () => {
       if (!roleSent) {
         roleSent = true
@@ -481,10 +758,10 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
       }
     }
     const onPromptSent = () => {
-      if (graceTimer || roleSent || errored || finished) return
+      if (graceTimer || roleSent || errored || upstreamErrored || finished) return
       graceTimer = setTimeout(() => {
         graceTimer = null
-        if (!errored && !finished) {
+        if (!errored && !upstreamErrored && !finished) {
           sendRole()
           commit() // 宽限帧也是「已开始吐字节」：此后失败只能走 SSE error 帧
         }
@@ -505,7 +782,7 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
             pushedBuffer = ""
             push(chunk({ content: "" }))
           }
-        }, onPromptSent, cancelController.signal)
+        }, onPromptSent, cancelController.signal, onUpstreamError)
         if (graceTimer) {
           clearTimeout(graceTimer)
           graceTimer = null
@@ -530,11 +807,16 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
             push(encoder.encode(`data: ${JSON.stringify({ error: { message: EMPTY_RESULT.error, type: "vibex_free_channel_error", code: "empty_content" } })}\n\n`))
           } else {
             debugLog("freeChatResult", { ok: true, ms: Date.now() - startedAt, textLen: finalText.length, deltaLen: pushedBuffer.length })
-            // 兜底路径（没有任何 delta）或补齐漏掉的尾巴
+            // 兜底路径（没有任何 delta）或补齐漏掉的尾巴。
+            // turnText 是全回合累计：finalText 已流过的部分绝不整段重发（多文本消息回合重复吐字的根因）。
             if (finalText) sendRole()
-            if (finalText && !finalText.startsWith(pushedBuffer)) push(chunk({ content: finalText }))
-            else if (finalText.length > pushedBuffer.length) push(chunk({ content: finalText.slice(pushedBuffer.length) }))
-            push(chunk({}, "stop", { usage: openAiUsage(result.usage) }))
+            if (finalText && finalText.startsWith(pushedBuffer)) {
+              if (finalText.length > pushedBuffer.length) push(chunk({ content: finalText.slice(pushedBuffer.length) }))
+            } else if (finalText && !pushedBuffer.endsWith(finalText)) {
+              push(chunk({ content: finalText }))
+            }
+            const streamUsage = openAiUsage(result.usage)
+            push(chunk({}, "stop", streamUsage ? { usage: streamUsage } : {}))
             push(encoder.encode("data: [DONE]\n\n"))
             commit() // 最终结果兜底提交（assistant 兜底文本 / 宽限期内完成）
           }

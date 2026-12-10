@@ -121,7 +121,16 @@ test("loader 免费编码通道：free-* 走 app-ws 桥，合成 OpenAI 响应�
       return { ok: true, text: "可用", usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 5 }, sessionId: "s-1" }
     }
     const loader = createLoader({ bridge, fetchImpl: async () => new Response("{}", { status: 500 }) })
-    const auth = await loader(async () => ({}))
+    // N4：宿主给了 getAuth（请求方账号权威）却无凭据 → 如实未登录，绝不回落第一个账号的会话。
+    const isolated = await loader(async () => ({}))
+    const isolatedRes = await isolated.fetch("https://llm.runninghub.cn/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "free-deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }] })
+    })
+    assert.equal(isolatedRes.status, 401)
+    assert.equal((await isolatedRes.json()).error.code, "vibex_not_logged_in")
+    // 工具路径（无 getAuth）才允许无账号作用域的会话兜底。
+    const auth = await loader()
     const res = await auth.fetch("https://llm.runninghub.cn/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({ model: "free-deepseek-v4.1-flash", messages: [{ role: "user", content: "只回复两个字：可用" }] })
@@ -145,7 +154,7 @@ test("loader 免费编码通道：free-* 走 app-ws 桥，合成 OpenAI 响应�
 
     // 桥失败：502 + 原始错误文案
     const badLoader = createLoader({ bridge: async () => ({ ok: false, error: "meta.host_ip required" }) })
-    const badAuth = await badLoader(async () => ({}))
+    const badAuth = await badLoader()
     const badRes = await badAuth.fetch("https://llm.runninghub.cn/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({ model: "free-glm-5.2", messages: [] })

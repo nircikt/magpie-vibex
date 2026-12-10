@@ -4,6 +4,7 @@ import { pickFetch, request, str } from "./http.mjs"
 import { LOCAL_IMPORT_HINT, pickBrowserToken, scanLocalApiKey, scanLocalTokens } from "./local-import.mjs"
 import { resolveChatKey } from "./rh-key.mjs"
 import { writeSession } from "./session.mjs"
+import { credentialFingerprint } from "./store.mjs"
 import { API } from "./context.mjs"
 
 const POLL_INTERVAL_MS = 2_000
@@ -79,6 +80,17 @@ function successOf({ webToken, userId, name, plan, chatKey, source, expiresAt, e
     // key 放顶层；type 必须最后写（防 recordOf 用 type:"oauth" 覆盖）
     key: chatKey || webToken
   }
+  // B1：登录成功即写完整自持备份（webToken+userId+apiKey，按账号指纹分文件）——
+  // 宿主重启抹号后可据此恢复；只写 apiKey 的旧备份恢复不了站点登录态。
+  // R1：apiKey 槽只写真 API Key——chatKey 是网页 JWT（web-token 源）时绝不写进 apiKey，
+  // 否则 llm 把 JWT 当 API Key 出网必 401，且 ensureApiKey 自愈被 truthy 的假 key 堵死。
+  try {
+    const fp = credentialFingerprint({ webToken, apiKey: chatKey, userId })
+    const backupApiKey = credentialKind(chatKey) === "apiKey" ? str(chatKey) : ""
+    writeSession(undefined, { webToken: str(webToken), apiKey: backupApiKey, userId: str(userId), name: str(name) }, fp || undefined)
+  } catch {
+    // 备份失败不阻塞登录
+  }
   return { ...record, type: "success" }
 }
 
@@ -102,15 +114,21 @@ async function probeApiKey(apiKey, { fetchImpl, signal } = {}) {
 }
 
 // api 型 authorize 必须秒回（技能铁律 4）：验证只给 8 秒预算，超时视为「先收下，稍后懒验证」，
-// 深度验真（钱包/资料/能力）挪到 usage 与工具调用时做。
+// 深度验真（钱包/资料/能力）挪到 usage 与工具调用时做。预算赢后 abort 输家，不让它继续打上游。
 async function verifyFast(token, { fetchImpl, signal } = {}) {
   if (!token) return { ok: false, error: "空令牌" }
   if (isExpired(token)) return { ok: false, error: "这份令牌已过期（JWT exp 已过），请重新获取" }
+  const controller = new AbortController()
+  if (signal?.aborted) controller.abort()
+  else signal?.addEventListener?.("abort", () => controller.abort(), { once: true })
   const budget = new Promise((resolve) => {
-    const timer = setTimeout(() => resolve({ ok: true, unverified: true }), 8_000)
+    const timer = setTimeout(() => {
+      controller.abort()
+      resolve({ ok: true, unverified: true })
+    }, 8_000)
     if (timer.unref) timer.unref()
   })
-  return Promise.race([verifyCandidate(token, { fetchImpl, signal }), budget])
+  return Promise.race([verifyCandidate(token, { fetchImpl, signal: controller.signal }), budget])
 }
 
 export function methodsHook({ options = {}, fetchImpl } = {}) {
@@ -179,7 +197,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
       type: "oauth",
       label: "打开 RunningHub 登录页（登录后自动完成）",
       authorize: async () => {
-        const baseline = new Set(scanLocalTokens().map((item) => item.token))
+        // 秒回：浏览器 leveldb 扫描（重 IO）挪进 callback，authorize 只给 URL 与说明。
         const url = `${SSO_LOGIN}?returnUrl=${encodeURIComponent(`${VIBEX_HOME}/`)}`
         return {
           url,
@@ -187,6 +205,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           instructions:
             "已打开 RunningHub 登录页：用手机号/微信登录后会自动跳回 VibeX。登录成功后本窗口会自动完成，无需复制任何东西。",
           async callback(_value, { signal } = {}) {
+            const baseline = new Set(scanLocalTokens().map((item) => item.token))
             const deadline = Date.now() + POLL_BUDGET_MS
             let lastError = ""
             while (Date.now() < deadline) {
@@ -243,21 +262,26 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
         }
         const verified = await verifyFast(raw, { fetchImpl: doFetch })
         if (!verified.ok) return { type: "failed", error: verified.error || "令牌验证失败" }
-        const base = chatKeyFor({ webToken: raw, options, localApiKey: scanLocalApiKey() })
-        // api 型 authorize 要快：自动创建 key 只给 8 秒预算，失败不阻塞登录
-        const { chat, needsReset } = await upgradeChat(base, raw, { fetchImpl: doFetch, timeoutMs: 8_000 })
+        // 秒回：本机 API Key 扫描与自动创建 key 都放后台（结果写会话缓存，loader/usage 随后拾取）。
+        const base = chatKeyFor({ webToken: raw, options, localApiKey: null })
+        Promise.resolve()
+          .then(async () => {
+            const localApiKey = scanLocalApiKey()
+            const withLocal = localApiKey?.key ? { key: localApiKey.key, source: localApiKey.source } : base
+            await upgradeChat(withLocal, raw, { fetchImpl: doFetch, timeoutMs: 8_000 })
+          })
+          .catch(() => {})
         return successOf({
           webToken: raw,
           userId: verified.userId,
           name: verified.name,
           plan: verified.wallet?.billing_version,
-          chatKey: chat.key,
+          chatKey: base.key,
           source: "paste:web-token",
           expiresAt: verified.expiresAt,
           extra: {
-            chatKeySource: chat.source,
-            verified: verified.unverified !== true,
-            ...(needsReset ? { apiKeyNeedsReset: true } : {})
+            chatKeySource: base.source,
+            verified: verified.unverified !== true
           }
         })
       }
@@ -272,24 +296,14 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
         if (credentialKind(raw) === "web") {
           return { type: "failed", error: "这看起来是网页令牌（JWT）。模型对话要 RunningHub API Key；站点功能请用「一键导入本机登录态」。" }
         }
-        // 探测放后台（authorize 秒回铁律），结果只在失败时由 usage/工具暴露
+        // 探测放后台（authorize 秒回铁律），结果只在失败时由 usage/工具暴露。
         probeApiKey(raw, { fetchImpl: doFetch }).catch(() => {})
-        const local = scanLocalTokens()[0]
-        let vibexToken = ""
-        let userId = ""
-        let name = "RunningHub API Key"
-        if (local) {
-          const verified = await verifyCandidate(local.token, { fetchImpl: doFetch })
-          if (verified.ok) {
-            vibexToken = local.token
-            userId = verified.userId
-            name = verified.name
-          }
-        }
+        // N4：绝不把本机第一份浏览器登录态的身份缝进这把 key——浏览器登录的可能是别的账号，
+        // 缝进去会让 usage 显示 A 的额度、站点工具操作 A、对话烧 B。站点身份请另走「一键导入」。
         return successOf({
-          webToken: vibexToken,
-          userId,
-          name,
+          webToken: "",
+          userId: "",
+          name: "RunningHub API Key",
           plan: "RunningHub API Key",
           chatKey: raw,
           source: "paste:api-key",

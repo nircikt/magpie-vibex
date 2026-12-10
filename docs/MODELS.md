@@ -6,9 +6,9 @@
 
 | 层 | 是什么 | 插件里对应 | 是否需登录 |
 |---|---|---|---|
-| 编码模型（coding LLM provider） | VibeX 编辑器"AI 写代码"用的 LLM，按项目可切 | `vibex_code_models` / `vibex_app_action action=llm-provider`；1.1.0 起其中 5 个免费档也是 provider 对话模型（`free-*`，app-ws 通道） | 需要（未登录 401 TOKEN_MISSION，实测） |
-| LLM 网关对话模型 | RunningHub OpenAI 兼容网关的聊天模型 | provider 对话模型 / `vibex_models` | 对话要 API Key（个人 key 实测可过鉴权）；目录公开 |
-| AIGC 模型 | 生图/生视频/TTS/3D 等 endpoint | `vibex_generate`（OpenAPI v2 submit/query） | 企业级-共享 API Key |
+| 编码模型（coding LLM provider） | VibeX 编辑器"AI 写代码"用的 LLM，按项目可切 | `code_models` / `app_action action=llm-provider`；1.1.0 起其中 5 个免费档也是 provider 对话模型（`free-*`，app-ws 通道） | 需要（未登录 401 TOKEN_MISSION，实测） |
+| LLM 网关对话模型 | RunningHub OpenAI 兼容网关的聊天模型 | provider 对话模型 / `models` | 对话要 API Key（个人 key 实测可过鉴权）；目录公开 |
+| AIGC 模型 | 生图/生视频/TTS/3D 等 endpoint | `generate`（OpenAPI v2 submit/query） | 企业级-共享 API Key |
 
 ## 编码模型：实测 17 个 provider（`GET /vc/api/llm-providers`）
 
@@ -42,7 +42,7 @@
 |---|---|---|---|---|
 | free-qwen-3.8-flash-next | Free·Qwen3.8 Flash Next | 0.01× | 262144 | free-qwen-3.8-flash-next |
 | free-deepseek-v4.1-flash | Free·DeepSeek V4.1 Flash | 0.5× | 1048576 | free-deepseek-v4.1-flash |
-| free-glm-5.2 | Free·GLM 5.3 Flash | 0.5× | 1048576 | free-glm-5.2 |
+| free-glm-5.2 | Free·GLM 5.2 | 0.5× | 1048576 | free-glm-5.2 |
 | free-qwen-3.8-max | Free·Qwen3.8 Max | 2× | 1000000 | free-qwen-3.8-max |
 | free-doubao-2.1-pro | Free·Doubao 2.1 Pro | 1× | 262144 | `"0"`（脏 id，插件已映射） |
 
@@ -50,7 +50,7 @@
 
 - **计费**：free-* 吃每日免费加权额度（1400 万/日，倍率越高消耗越快），不扣钱、不需要 API Key；网关模型按量计费（余额 0 → 429 `insufficient_quota`）。额度用尽报 `FREE_LLM_QUOTA_EXCEEDED`，次日 0 点重置。
 - **通道**：free-* 不走 `llm.runninghub.cn`，由 `src/ws-bridge.mjs` 连 `wss://vibex.runninghub.cn/app-ws/<app_id>/ws`（Cookie 带 Rh-Accesstoken）驱动站内「AI 写代码」智能体：init_root（cwd=/workspace/app，meta 含 app_id/host_ip/host_ports）→ ready → new_session → prompt（permission_mode=dontAsk）→ 累加 `claude_event.stream_event.content_block_delta.text_delta` → result 收尾；ping 20s 保活、cancel 取消。loader 合成 OpenAI 兼容响应（流式/非流式）。
-- **能力位**：编码智能体而非纯对话模型——不支持 OpenAI 工具调用、不支持图片输入（能力位如实 false），回答可能带建站口吻；每次请求 new_session 后多轮 messages 拍平成一段 prompt（system 最前）；需账号下至少一个 VibeX 项目（没有先 `vibex_app_create`）。详见 KNOWN_ISSUES ⑫。
+- **能力位**：编码智能体而非纯对话模型——不支持 OpenAI 工具调用、不支持图片输入（能力位如实 false），回答可能带建站口吻；每次请求 new_session 后多轮 messages 拍平成一段 prompt（system 最前）；需账号下至少一个 VibeX 项目（没有先 `app_create`）。详见 KNOWN_ISSUES ⑫。
 
 ## LLM 网关对话模型
 
@@ -109,13 +109,13 @@ UC API Key 接口（主站 bundle 实测）：
 
 - `POST /uc/apiKey/get {type:"SHARED"}` 只回掩码 `xxxx****xxxx`，**永远拿不到明文**——key 丢了没法"再查一次"。
 - `POST /uc/apiKey/createConsumer {}` 首次创建个人 key 返回完整 32 位 key；已存在则 301（非破坏）。插件 1.1.0 起登录后自动调用此接口拿对话 key。
-- `GET /uc/openapi/reset` 重置个人 key，返回新完整 key，**旧 key 立即失效**（破坏性；插件工具 `vibex_api_key action=reset` 需 `confirm=true`）。
+- `GET /uc/openapi/reset` 重置个人 key，返回新完整 key，**旧 key 立即失效**（破坏性；插件工具 `api_key action=reset` 需 `confirm=true`）。
 
 免费边界：用个人 key 调 `https://llm.runninghub.cn/v1/chat/completions`（model `qwen/qwen3.8-flash-next`）鉴权通过，但返回 429 `insufficient_quota`（账户积分 0、钱包余额空）。**401 `APIKEY_USER_NOT_FOUND` 的根因是拿网页 JWT 当 key，个人 key 已根除；免费额度只覆盖 VibeX 站内编码模型（lite 档，每日加权额度 1400 万，今日已用 111721 / 0.8%，倍率 0.01 / 0.5 / 0.5 / 1 / 2）——1.1.0 起 magpie 里的 `free-*` 5 个模型走站内 app-ws 通道吃的正是这份额度；网关对话与 OpenAPI 是按量计费，要充值**（https://www.runninghub.cn/vip-rights/1 ）。共享 API Key 计费接口返回 `billingRate:6.00`（CNY），含义以官方文档为准。
 
 ## AIGC 模型：546 个 endpoint（model-registry.public.json，public-2026-04-29）
 
-output_type 分布：video 241 / image 138 / LLM 文本 76 / 3d 48 / audio 43。主要家族（数量）：Kling 51、Seedance 32、MiniMax 30、Vidu 26、Wan+alibaba 25+42、Seedream 25、RHArt 全能聚合 59+49+8+17+26+8、Tripo ~40、TopazLabs 19、Mureka 17、PixVerse 15、HiTem3D 14、Marble 13 等。每个 endpoint 带 `endpoint/output_type/category/params` 完整参数 schema，可直接用 `vibex_generate` 编程调用（如 `rhart-image-n-pro/text-to-image`）。
+output_type 分布：video 241 / image 138 / LLM 文本 76 / 3d 48 / audio 43。主要家族（数量）：Kling 51、Seedance 32、MiniMax 30、Vidu 26、Wan+alibaba 25+42、Seedream 25、RHArt 全能聚合 59+49+8+17+26+8、Tripo ~40、TopazLabs 19、Mureka 17、PixVerse 15、HiTem3D 14、Marble 13 等。每个 endpoint 带 `endpoint/output_type/category/params` 完整参数 schema，可直接用 `generate` 编程调用（如 `rhart-image-n-pro/text-to-image`）。
 
 官方文档口径：视频 322 / 图像 189 / 音频 47 / 3D 16 个模型（runninghub-api-doc-cn/llms.txt）。GPT/Gemini 在 AIGC registry 无独立家族；Claude 仅出现在编码侧 custom 档。
 
@@ -124,4 +124,4 @@ output_type 分布：video 241 / image 138 / LLM 文本 76 / 3d 48 / audio 43。
 - Lite 日额度实测 `daily_token_limit` 1 亿（weighted 1400 万，display_scale 7.14），`token_ratio` 0.001，全平台日成本上限 ¥8000；缓存命中按 0.1 折算。
 - 三种余额：新版积分制（`billing_version: NEW`，`/uc/point/summary` 的 balancePoint + 分桶）与旧版 RH币+钱包并存；门槛 lite_paid ¥10/1000 积分、pro/ultra ¥30/3000 积分；充值页 `https://www.runninghub.cn/vip-rights/1`（AIGC 余额不足跳 `/vip-rights/4`）。
 - 创作者 markup：对访客调用 RunningHub 模型加价 0-100%，SKU 或 family（endpoint 前缀）钉住，最多 50 条；每日加价金额有平台上限。**插件未封装 markup 接口**，请在 VibeX 网页操作。
-- 能力配置（`/vc/api/capabilities/options` 实测）：必需 `rh-aigc`（生图生视频）、`rh-llm`（LLM 文本）、`rh-ai-app`（AI 应用接入）；可选 `rh-login`、`local-auth`、`rh-agent`。对应插件工具 `vibex_capabilities`。
+- 能力配置（`/vc/api/capabilities/options` 实测）：必需 `rh-aigc`（生图生视频）、`rh-llm`（LLM 文本）、`rh-ai-app`（AI 应用接入）；可选 `rh-login`、`local-auth`、`rh-agent`。对应插件工具 `capabilities`。

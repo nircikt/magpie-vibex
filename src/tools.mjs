@@ -1,6 +1,6 @@
 import { API_KEY_PAGE, BALANCE_HINT, DEFAULT_REGION, LLM_REGIONS, OPENAPI, VIBEX_HOME } from "./context.mjs"
 import { verifyWebToken } from "./auth.mjs"
-import { pickFetch, request, str, num } from "./http.mjs"
+import { request, str, num } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { fetchCatalog } from "./llm.mjs"
 import { apiKeyStatus, resetOpenapiKey, resolveChatKey } from "./rh-key.mjs"
@@ -16,8 +16,17 @@ const NOT_LOGGED_IN = {
 
 // 灵感广场一次返回 3765 条 / 4.7MB，且服务端忽略任何过滤参数（实测 q/search/page/limit 都无效），
 // 所以只能拉一次、缓存、本地过滤。工具输出一律裁剪，避免把 4.7MB 塞进模型上下文。
+// 缓存挂 globalThis（参照 ws-bridge）：网关与 GUI 双份加载共享同一份，4.7MB 不再拉两次。
 const GALLERY_TTL = 5 * 60_000
-const galleryCache = { at: 0, items: null, inflight: null }
+const galleryCache = (globalThis.__magpieVibexGalleryCache ??= { at: 0, items: null, inflight: null })
+
+// 厂商未报的数字（undefined/null/非有限数）一律省略，绝不填 0（G/N5 铁律）：
+// 新版积分账号不回 point_balance，填 0 会被误判「余额耗尽」。
+function optNum(value) {
+  if (value === undefined || value === null) return undefined
+  const parsed = num(value, Number.NaN)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
 
 function trimmed(item) {
   return {
@@ -40,23 +49,51 @@ function trimmed(item) {
   }
 }
 
+// 调用方自己的 signal 与共享 promise 竞速：取消只影响本调用方，不连带共享 fetch。
+function raceSignal(promise, signal, onAbort) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve(onAbort())
+  return new Promise((resolve, reject) => {
+    const handleAbort = () => resolve(onAbort())
+    signal.addEventListener("abort", handleAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", handleAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener("abort", handleAbort)
+        reject(error)
+      }
+    )
+  })
+}
+
 async function galleryItems(client, { signal, fetchImpl } = {}) {
   const now = Date.now()
   if (galleryCache.items && now - galleryCache.at < GALLERY_TTL) return { ok: true, items: galleryCache.items, cached: true }
-  if (galleryCache.inflight) return galleryCache.inflight
-  galleryCache.inflight = (async () => {
-    const result = await client.gallery(undefined, { timeout: 40_000 })
-    if (!result.ok) return { ok: false, error: result.error, reason: result.reason }
-    const items = Array.isArray(result.data?.items) ? result.data.items : []
-    galleryCache.items = items
-    galleryCache.at = Date.now()
-    return { ok: true, items }
-  })()
-  try {
-    return await galleryCache.inflight
-  } finally {
-    galleryCache.inflight = null
+  if (!galleryCache.inflight) {
+    // 共享 fetch 只带内部 40s 超时、不带任何调用方 signal：A 取消不连带 B（跨账号共享 inflight）。
+    const sharedClient = createVibexClient({ token: client.token, fetchImpl })
+    galleryCache.inflight = (async () => {
+      try {
+        const result = await sharedClient.gallery(undefined, { timeout: 40_000 })
+        if (!result.ok) return { ok: false, error: result.error, reason: result.reason }
+        const items = Array.isArray(result.data?.items) ? result.data.items : []
+        galleryCache.items = items
+        galleryCache.at = Date.now()
+        return { ok: true, items }
+      } finally {
+        galleryCache.inflight = null
+      }
+    })()
   }
+  const inflight = galleryCache.inflight
+  return raceSignal(inflight, signal, () => ({
+    ok: false,
+    reason: "cancelled",
+    error: "调用已取消（广场拉取仍在后台进行并写入缓存，下次调用直接命中）"
+  }))
 }
 
 export function clearGalleryCache() {
@@ -73,7 +110,15 @@ export async function refreshWebToken(ctx = {}) {
   const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal })
   if (!verified.ok) return { ok: false, reason: verified.reason, error: verified.error }
   // C3：写进该账号自己的分会话（无账号作用域时 fp="" 走旧全局文件），不污染别的账号
-  const fp = currentCredential(ctx.directory)?.fingerprint ?? ""
+  const credential = currentCredential(ctx.directory, ctx.accountKey)
+  const fp = credential?.fingerprint ?? ""
+  // R6/N4：有账号作用域时强制验归属——浏览器里可能登录的是 B，绝不能把 B 的令牌写进 A 的分会话
+  // （与 llm.freshWebToken 同判据：双方 userId 必须已知且相等）。无作用域（fp=""）才放行全局兜底。
+  const expected = str(credential?.userId ?? "")
+  const got = str(verified.userId ?? "")
+  if (fp && (!expected || !got || expected !== got)) {
+    return { ok: false, reason: "auth", error: "本机浏览器登录态与当前账号不一致，已拒绝刷新（避免串号烧错账号额度）" }
+  }
   writeSession(
     ctx.directory,
     {
@@ -95,14 +140,14 @@ function isAuthFailure(result) {
   return /TOKEN_INVALID|TOKEN_MISSION|412/u.test(str(result.error))
 }
 
-function needToken(ctx = {}) {
-  const credential = currentCredential(ctx.directory)
+function needToken(ctx = {}, accountKey) {
+  const credential = currentCredential(ctx.directory, accountKey)
   if (!credential?.webToken) return { error: { ...NOT_LOGGED_IN, account: credential ?? null } }
   return { credential }
 }
 
-function clientFor(ctx = {}) {
-  const { credential, error } = needToken(ctx)
+function clientFor(ctx = {}, args = {}) {
+  const { credential, error } = needToken(ctx, str(args.account_key).trim() || undefined)
   if (error) return { error }
   const client = createVibexClient({ token: credential.webToken, fetchImpl: ctx.fetchImpl, signal: ctx.signal })
   return { client, credential }
@@ -141,8 +186,8 @@ function appBrief(app) {
 
 // ---------------------------------------------------------------- 账号 / 额度
 
-async function toolAccount(ctx) {
-  const credential = currentCredential(ctx?.directory)
+async function toolAccount(ctx, args = {}) {
+  const credential = currentCredential(ctx?.directory, str(args.account_key).trim() || undefined)
   if (!credential) return { ...NOT_LOGGED_IN }
   const out = {
     ok: true,
@@ -170,30 +215,35 @@ async function toolAccount(ctx) {
   const liteData = lite.ok ? lite.data ?? {} : null
   const codingData = coding.ok ? coding.data ?? {} : null
   out.site = {
-    loggedIn: client ? true : false,
+    loggedIn: true,
     capabilities: capability.ok ? capability.data : null,
+    // 厂商未报的数字字段一律省略（optNum），绝不填 0：新版计费账号不回 point_balance 等旧字段
     wallet: walletData
       ? {
           billingVersion: str(walletData.billing_version) || undefined,
-          points: num(walletData.point_balance),
+          points: optNum(walletData.point_balance),
           unit: str(walletData.balance_unit) || undefined,
-          cash: walletData.wallet_balance === null ? null : num(walletData.wallet_balance),
+          cash: walletData.wallet_balance === null ? null : optNum(walletData.wallet_balance),
           currency: str(walletData.currency) || undefined,
           rhCoins: str(walletData.total_coin) || undefined,
           rechargeUrl: str(walletData.recharge_url) || undefined
         }
       : null,
     dailyQuota: liteData
-      ? {
-          tokensWeighted: num(liteData.tokens_weighted),
-          limitWeighted: num(liteData.daily_token_limit_weighted),
-          usedPercent:
-            num(liteData.daily_token_limit_weighted) > 0
-              ? Number(((num(liteData.tokens_weighted) / num(liteData.daily_token_limit_weighted)) * 100).toFixed(2))
-              : null,
-          costYuan: num(liteData.cost_yuan),
-          resetAt: str(liteData.reset_at) || undefined
-        }
+      ? (() => {
+          const used = optNum(liteData.tokens_weighted)
+          const limit = optNum(liteData.daily_token_limit_weighted)
+          return {
+            tokensWeighted: used,
+            limitWeighted: limit,
+            usedPercent:
+              used !== undefined && limit !== undefined && limit > 0
+                ? Number(((used / limit) * 100).toFixed(2))
+                : undefined,
+            costYuan: optNum(liteData.cost_yuan),
+            resetAt: str(liteData.reset_at) || undefined
+          }
+        })()
       : null,
     codingUsage7d: codingData?.summary ?? null
   }
@@ -210,7 +260,7 @@ function keyPreview(key) {
 }
 
 async function toolApiKey(ctx, args = {}) {
-  const credential = currentCredential(ctx?.directory)
+  const credential = currentCredential(ctx?.directory, str(args.account_key).trim() || undefined)
   if (!credential?.webToken) return { ...NOT_LOGGED_IN }
   const fp = str(credential.fingerprint)
   const action = str(args.action || "status").toLowerCase()
@@ -254,7 +304,8 @@ async function toolApiKey(ctx, args = {}) {
 
 async function toolModels(ctx, args = {}) {
   const region = str(args.region || DEFAULT_REGION).toLowerCase() === "hk" ? "hk" : "cn"
-  const models = await fetchCatalog({ region, fetchImpl: ctx.fetchImpl })
+  // 透传宿主取消信号（ctx.abort 已在包装层合并成 ctx.signal）：已取消就不再拉目录
+  const models = await fetchCatalog({ region, fetchImpl: ctx.fetchImpl, signal: ctx.signal })
   const wantReasoning = args.reasoning === true
   const wantTools = args.tools === true
   const wantVision = args.vision === true
@@ -287,7 +338,7 @@ async function toolModels(ctx, args = {}) {
 }
 
 async function toolCodeModels(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const result = await client.llmProviders()
   if (!result.ok) return fail(result)
@@ -325,8 +376,26 @@ async function toolCodeModels(ctx, args = {}) {
 }
 
 async function toolCapabilities(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
+  const action = str(args.action || "options").toLowerCase()
+  if (action === "set") {
+    // CONTRACT.md §2.8 / CA@305940 `Hm`：PUT /apps/{id}/capabilities {enabled, expected_config_revision}
+    const appId = str(args.appId || args.app_id).trim()
+    if (!appId) return { ok: false, error: "保存能力需要 appId" }
+    if (!Array.isArray(args.enabled)) {
+      return { ok: false, error: "保存能力需要 enabled（能力名数组，可为空数组=只保留必选；先用 app_detail 查当前配置）" }
+    }
+    const revision = optNum(args.expectedConfigRevision)
+    if (revision === undefined) {
+      return { ok: false, error: "保存能力需要 expectedConfigRevision（先用 app_detail 查 config_revision，防并发覆盖）" }
+    }
+    const enabled = args.enabled.map((name) => str(name).trim()).filter(Boolean)
+    const result = await client.setAppCapabilities(appId, enabled, revision)
+    if (!result.ok) return fail(result)
+    return { ok: true, action, appId, enabled, data: result.data }
+  }
+  if (action !== "options") return { ok: false, error: `不支持的 action: ${action}（options | set）` }
   const appType = str(args.appType || args.app_type || "web")
   const result = await client.capabilitiesOptions({ app_type: appType })
   if (!result.ok) return fail(result)
@@ -354,7 +423,7 @@ async function toolCapabilities(ctx, args = {}) {
 // ---------------------------------------------------------------- 项目
 
 async function toolApps(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const result = await client.apps()
   if (!result.ok) return fail(result)
@@ -366,12 +435,12 @@ async function toolApps(ctx, args = {}) {
     total: apps.length,
     running: apps.filter((app) => app.status === "running").length,
     published: apps.filter((app) => app.published).length,
-    apps: filtered.slice(0, Math.min(num(args.limit, 50) || 50, 200))
+    apps: filtered.slice(0, Math.min(Math.max(num(args.limit, 50) || 50, 1), 200))
   }
 }
 
 async function toolAppCreate(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const name = str(args.name).trim() || "magpie 新项目"
   const appType = str(args.appType || args.app_type || "web")
@@ -388,12 +457,12 @@ async function toolAppCreate(ctx, args = {}) {
   return {
     ok: true,
     app: appBrief(app),
-    next: "项目创建后容器要冷启动十几秒；接着可以在 VibeX 网页里用自然语言让它写代码，或用 vibex_app_source 看源码。"
+    next: "项目创建后容器要冷启动十几秒；接着可以在 VibeX 网页里用自然语言让它写代码，或用 app_source 工具看源码。"
   }
 }
 
 async function toolAppAction(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
   const action = str(args.action).toLowerCase()
@@ -409,15 +478,31 @@ async function toolAppAction(ctx, args = {}) {
   }
   if (action === "llm-provider") {
     const providerId = str(args.llmProviderId || args.providerId)
-    if (!providerId) return { ok: false, error: "切模型需要 llmProviderId（先用 vibex_code_models 查）" }
+    if (!providerId) return { ok: false, error: "切模型需要 llmProviderId（先用 code_models 工具查）" }
     const result = await client.setAppLlmProvider(appId, providerId)
     return result.ok ? { ok: true, action, appId, providerId, data: result.data } : fail(result)
   }
-  return { ok: false, error: `不支持的 action: ${action}（start | stop | delete | llm-provider）` }
+  if (action === "rollback") {
+    // CONTRACT.md §2.2 / CA@312510 `jh`：POST /apps/{id}/rollback {commit}
+    const commit = str(args.commit).trim()
+    if (!commit) return { ok: false, error: "回滚需要 commit（先用 app_detail 工具查检查点列表）" }
+    const result = await client.rollback(appId, commit)
+    return result.ok ? { ok: true, action, appId, commit, data: result.data } : fail(result)
+  }
+  if (action === "remix") {
+    // CONTRACT.md §2.1 / CA@309110 `uh`：POST /apps/{id}/remix {name, llm_provider_id}（均可 null）
+    const name = str(args.name).trim()
+    const providerId = str(args.llmProviderId || args.providerId).trim()
+    const result = await client.remix(appId, { name: name || null, llm_provider_id: providerId || null })
+    if (!result.ok) return fail(result)
+    const app = result.data?.app ?? result.data ?? {}
+    return { ok: true, action, appId, app: appBrief(app) }
+  }
+  return { ok: false, error: `不支持的 action: ${action}（start | delete | llm-provider | rollback | remix）` }
 }
 
 async function toolAppDetail(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
   if (!appId) return { ok: false, error: "缺少 appId" }
@@ -443,7 +528,7 @@ async function toolAppDetail(ctx, args = {}) {
 }
 
 async function toolAppSource(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
   if (!appId) return { ok: false, error: "缺少 appId" }
@@ -459,7 +544,7 @@ async function toolAppSource(ctx, args = {}) {
       appId,
       roots: tree.data?.roots ?? [],
       total: entries.length,
-      files: list.slice(0, Math.min(num(args.limit, 120) || 120, 400)).map((item) => ({
+      files: list.slice(0, Math.min(Math.max(num(args.limit, 120) || 120, 1), 400)).map((item) => ({
         path: str(item.path),
         size: num(item.size),
         readonly: item.readonly === true
@@ -480,40 +565,92 @@ async function toolAppSource(ctx, args = {}) {
   }
 }
 
+// 发布静态数据（全局策略/URL 能力）按账号指纹 TTL 缓存，挂 globalThis 跨模块实例共享；
+// 三轮串行×30s 曾可达 90s+，现在总预算 45s（宿主 55s 硬超时内），按剩余预算降级。
+const PUBLISH_TTL = 5 * 60_000
+const TOOL_BUDGET_MS = 45_000
+const publishStatics = (globalThis.__magpieVibexPublishStatics ??= new Map())
+
 async function toolPublish(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, credential, error } = clientFor(ctx, args)
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
-  const [policy, urlCapability] = await Promise.all([client.publishPolicy(), client.publishUrlCapabilities()])
+  const startedAt = Date.now()
+  const budgetMs = num(ctx.budgetMs, TOOL_BUDGET_MS) || TOOL_BUDGET_MS
+  const remaining = () => budgetMs - (Date.now() - startedAt)
+  const fp = str(credential.fingerprint)
+  let policy = null
+  let urlCapability = null
+  const cached = publishStatics.get(fp)
+  if (cached && Date.now() - cached.at < PUBLISH_TTL) {
+    policy = cached.policy
+    urlCapability = cached.urlCapability
+  } else {
+    const timeout = Math.max(1_000, Math.min(30_000, remaining()))
+    const [policyResult, urlResult] = await Promise.all([
+      client.publishPolicy({ timeout }),
+      client.publishUrlCapabilities({ timeout })
+    ])
+    policy = policyResult.ok ? policyResult.data : null
+    urlCapability = urlResult.ok ? urlResult.data : null
+    if (policyResult.ok && urlResult.ok) publishStatics.set(fp, { at: Date.now(), policy, urlCapability })
+    if (!policyResult.ok && policyResult.reason === "timeout" && !appId) {
+      return { ok: false, timed_out: true, error: policyResult.error, policy, urlCapability }
+    }
+  }
   if (!appId) {
     return {
       ok: true,
-      policy: policy.ok ? policy.data : null,
-      urlCapability: urlCapability.ok ? urlCapability.data : null,
+      policy,
+      urlCapability,
       hint: "发布要看单个项目：传 appId 查就绪度与 slug 可用性。"
     }
   }
-  const [readiness, suggest] = await Promise.all([client.publishReadiness(appId), client.slugSuggest(appId)])
+  const left = remaining()
+  if (left < 2_000) {
+    // 预算耗尽：静态数据已拿到就随失败一起返回，不再发第二轮
+    return {
+      ok: false,
+      timed_out: true,
+      appId,
+      policy,
+      urlCapability,
+      error: `发布检查超出 ${Math.round(budgetMs / 1000)}s 预算：静态策略已返回，就绪度/slug 未查，请稍后重试。`
+    }
+  }
+  const timeout = Math.min(30_000, left)
   const slug = str(args.slug).trim()
-  const slugCheck = slug ? await client.slugCheck(appId, slug) : null
-  return {
-    ok: true,
+  // slugCheck 与就绪度/建议并行（第三轮不再串行等待）
+  const [readiness, suggest, slugCheck] = await Promise.all([
+    client.publishReadiness(appId, { timeout }),
+    client.slugSuggest(appId, { timeout }),
+    slug ? client.slugCheck(appId, slug, { timeout }) : Promise.resolve(null)
+  ])
+  const partial = {
     appId,
-    policy: policy.ok ? policy.data : null,
-    urlCapability: urlCapability.ok ? urlCapability.data : null,
-    readiness: readiness.ok ? readiness.data : { error: readiness.error },
+    policy,
+    urlCapability,
     slugSuggestion: suggest.ok ? suggest.data : null,
     ...(slugCheck ? { slugCheck: slugCheck.ok ? slugCheck.data : { error: slugCheck.error } } : {})
+  }
+  if (!readiness.ok && readiness.reason === "timeout") {
+    // 超时不再 ok:true 内嵌 error：如实 ok:false + timed_out，附已拿到的部分数据
+    return { ok: false, timed_out: true, ...partial, error: readiness.error }
+  }
+  return {
+    ok: true,
+    ...partial,
+    readiness: readiness.ok ? readiness.data : { error: readiness.error }
   }
 }
 
 // ---------------------------------------------------------------- 广场 / 活动
 
 async function toolGallery(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
-  const loaded = await galleryItems(client)
-  if (!loaded.ok) return { ok: false, error: loaded.error }
+  const loaded = await galleryItems(client, { signal: ctx.signal, fetchImpl: ctx.fetchImpl })
+  if (!loaded.ok) return { ok: false, error: loaded.error, reason: loaded.reason }
   const query = str(args.query).toLowerCase()
   const category = str(args.category)
   const industry = str(args.industry)
@@ -553,7 +690,7 @@ async function toolGallery(ctx, args = {}) {
 }
 
 async function toolActivities(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const [active, surface] = await Promise.all([client.announcements(), client.announcementSurface()])
   const shapeAnnouncement = (item) =>
@@ -568,13 +705,13 @@ async function toolActivities(ctx, args = {}) {
           endsAt: str(item.end_at || item.ends_at).slice(0, 19) || undefined
         }
       : null
-  const loaded = await galleryItems(client)
+  const loaded = await galleryItems(client, { signal: ctx.signal, fetchImpl: ctx.fetchImpl })
   const ACTIVITY_WORDS = /活动|大赛|挑战|激励|征集|比赛|赛季|榜单|创作营/u
   const activityApps = loaded.ok
     ? loaded.items
         .filter((item) => str(item.showcase_group) === "recommended" || ACTIVITY_WORDS.test(str(item.title)))
         .sort((left, right) => num(right.official_recommend_score) - num(left.official_recommend_score))
-        .slice(0, Math.min(num(args.limit, 20) || 20, 60))
+        .slice(0, Math.min(Math.max(num(args.limit, 20) || 20, 1), 60))
         .map(trimmed)
     : []
   return {
@@ -591,7 +728,7 @@ async function toolActivities(ctx, args = {}) {
 }
 
 async function toolFavorites(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
   const action = str(args.action || (appId ? "add" : "list")).toLowerCase()
@@ -608,11 +745,21 @@ async function toolFavorites(ctx, args = {}) {
 }
 
 async function toolComments(ctx, args = {}) {
-  const { client, error } = clientFor(ctx)
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
   if (!appId) return { ok: false, error: "需要 appId" }
-  const result = await client.comments(appId, { limit: Math.min(num(args.limit, 20) || 20, 50) })
+  const action = str(args.action || "list").toLowerCase()
+  if (action === "post") {
+    // CONTRACT.md §2.4 / CA@322341 `Fg`：POST /gallery/{id}/comments {content}
+    const content = str(args.content).trim()
+    if (!content) return { ok: false, error: "发评论需要 content" }
+    const posted = await client.postComment(appId, content)
+    if (!posted.ok) return fail(posted)
+    return { ok: true, action, appId, data: posted.data }
+  }
+  if (action !== "list") return { ok: false, error: `不支持的 action: ${action}（list | post）` }
+  const result = await client.comments(appId, { limit: Math.min(Math.max(num(args.limit, 20) || 20, 1), 50) })
   if (!result.ok) return fail(result)
   const items = Array.isArray(result.data?.items) ? result.data.items : []
   return {
@@ -629,8 +776,8 @@ async function toolComments(ctx, args = {}) {
   }
 }
 
-async function toolStats(ctx) {
-  const { client, error } = clientFor(ctx)
+async function toolStats(ctx, args = {}) {
+  const { client, error } = clientFor(ctx, args)
   if (error) return error
   const [revenue, profile] = await Promise.all([client.revenue(), client.creatorProfile()])
   if (!revenue.ok && revenue.reason === "auth") return fail(revenue)
@@ -654,7 +801,8 @@ function openApiBizError(json) {
   const code = json?.errorCode ?? json?.code
   const message = str(json?.errorMessage ?? json?.msg)
   if (code === undefined || code === null || code === "") return null
-  if (Number(code) === 0) return null
+  // 豁免码与 vibex.mjs 站点客户端统一：0 与 200 都是成功信封
+  if (Number(code) === 0 || Number(code) === 200) return null
   const text = `${code} ${message}`.trim()
   return {
     ok: false,
@@ -663,18 +811,18 @@ function openApiBizError(json) {
     hint:
       quotaHint(text) ??
       (/APIKEY|API_KEY|806|1602/u.test(text)
-        ? "API Key 无效或无模型 API 权限：先跑 vibex_api_key action=create（已存在则 action=reset + confirm:true），或到 https://www.runninghub.cn/user-center/api-key 手动复制企业级-共享 key。"
+        ? "API Key 无效或无模型 API 权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true），或到 https://www.runninghub.cn/user-center/api-key 手动复制企业级-共享 key。"
         : undefined)
   }
 }
 
 async function toolGenerate(ctx, args = {}) {
-  const credential = currentCredential(ctx?.directory)
+  const credential = currentCredential(ctx?.directory, str(args.account_key).trim() || undefined)
   if (!credential?.apiKey) {
     return {
       ok: false,
       error: "缺少 RunningHub API Key",
-      hint: "先跑 vibex_api_key action=create 自动创建个人 key；或到 https://www.runninghub.cn/user-center/api-key 复制企业级-共享 key 后重新登录 VibeX。"
+      hint: "先跑 api_key 工具 action=create 自动创建个人 key；或到 https://www.runninghub.cn/user-center/api-key 复制企业级-共享 key 后重新登录 VibeX。"
     }
   }
   const action = str(args.action || "submit").toLowerCase()
@@ -709,12 +857,17 @@ async function toolGenerate(ctx, args = {}) {
   if (!endpoint) {
     return {
       ok: false,
-      error: "submit 需要 endpoint（例如 rhart-image-n-pro/text-to-image），先用 vibex_models 或 RunningHub 文档选一个"
+      error: "submit 需要 endpoint（例如 rhart-image-n-pro/text-to-image），先用 models 工具或 RunningHub 文档选一个"
     }
+  }
+  // endpoint 形状校验：「厂商/模型」slug（上游注册表里最多三段，如 rhart-audio/suno-v4.5/custom；
+  // 段内允许版本号点号，如 doubao-seed-tts-2.0）。拒绝路径遍历（..）、绝对 URL、反斜杠、超过三段。
+  if (!/^[\w.-]+(?:\/[\w.-]+){1,2}$/u.test(endpoint) || endpoint.includes("..")) {
+    return { ok: false, error: `endpoint 形状不合法：${endpoint.slice(0, 80)}（必须是「厂商/模型」slug，如 rhart-image-n-pro/text-to-image）` }
   }
   const payload = args.input && typeof args.input === "object" ? args.input : {}
   const result = await request({
-    url: `${OPENAPI}/${endpoint.replace(/^\/+/u, "")}`,
+    url: `${OPENAPI}/${endpoint}`,
     method: "POST",
     headers,
     body: payload,
@@ -730,7 +883,7 @@ async function toolGenerate(ctx, args = {}) {
       hint:
         quotaHint(result.text) ??
         (result.status === 401
-          ? "API Key 无效或无模型 API 权限：先跑 vibex_api_key action=create（已存在则 action=reset + confirm:true），或用企业级-共享 key。"
+          ? "API Key 无效或无模型 API 权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true），或用企业级-共享 key。"
           : undefined)
     }
   }
@@ -747,21 +900,28 @@ async function toolGenerate(ctx, args = {}) {
   }
 }
 
+// 工具名一律短名：宿主会再加 magpie-vibex_ 前缀，自写 vibex_* 会变成 magpie-vibex_vibex_gallery 双前缀。
+const ACCOUNT_KEY_ARG = {
+  type: "string",
+  description: "多账号时指定账号 key（如 vibex#2）；不传默认第一个账号"
+}
+
 export const TOOL_DEFINITIONS = {
   account: {
     description:
-      "查看 VibeX / RunningHub 账号状态：登录方式、余额（积分/RH币/现金）、今日 Lite 免费额度与消耗、7 天编码用量、站点能力开关。不返回任何凭据。",
-    args: { type: "object", properties: {}, additionalProperties: false },
+      "查看 VibeX / RunningHub 账号状态：登录方式、余额（积分/RH币/现金）、今日 Lite 免费额度与消耗、7 天编码用量、站点能力开关。厂商未报的数字字段一律省略（不填 0）。不返回任何凭据。",
+    args: { type: "object", properties: { account_key: ACCOUNT_KEY_ARG }, additionalProperties: false },
     execute: toolAccount
   },
-  vibex_api_key: {
+  api_key: {
     description:
       "管理 RunningHub API Key（模型对话/OpenAPI 用）：status 查看账号上的 key（掩码）与插件是否已存完整 key；create 非破坏地创建个人 key（已存在则提示）；reset 重置个人 key（旧 key 立即失效，必须 confirm:true）。全程只输出掩码。",
     args: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["status", "create", "reset"], description: "默认 status" },
-        confirm: { type: "boolean", description: "action=reset 时必须为 true（旧 key 立即失效）" }
+        confirm: { type: "boolean", description: "action=reset 时必须为 true（旧 key 立即失效）" },
+        account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
     },
@@ -769,7 +929,7 @@ export const TOOL_DEFINITIONS = {
     writes: true,
     execute: toolApiKey
   },
-  vibex_models: {
+  models: {
     description:
       "列出 RunningHub LLM 网关里可用的对话模型（OpenAI 兼容），可按关键词、是否需要思考/工具/看图过滤，含上下文长度与价格。",
     args: {
@@ -786,51 +946,61 @@ export const TOOL_DEFINITIONS = {
     },
     execute: toolModels
   },
-  vibex_code_models: {
+  code_models: {
     description:
       "列出 VibeX 自己的编码模型目录（写网站/应用时用哪个模型）：档位 lite（免费额度）/pro/custom（按量），含上游模型 id 与额度倍率。",
     args: {
       type: "object",
       properties: {
         tier: { type: "string", enum: ["lite", "pro", "ultra", "custom"], description: "只看某个档位" },
-        query: { type: "string", description: "按名称/上游 id 过滤" }
+        query: { type: "string", description: "按名称/上游 id 过滤" },
+        account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
     },
     execute: toolCodeModels
   },
-  vibex_capabilities: {
+  capabilities: {
     description:
-      "列出 VibeX 项目可以配置的能力（RunningHub AIGC 生图生视频、RH-API LLM、AI 应用、RH 登录、Agent、Taste/GSAP/图表等设计能力），含必选/可选与冲突关系。",
+      "项目能力：action=options（默认）列 VibeX 项目可配置的能力目录（RunningHub AIGC 生图生视频、RH-API LLM、AI 应用、RH 登录、Agent、Taste/GSAP/图表等设计能力，含必选/可选与冲突关系）；action=set 保存某项目的已启用能力（PUT，需 appId + enabled + expectedConfigRevision，先用 app_detail 查 config_revision）。",
     args: {
       type: "object",
       properties: {
-        appType: { type: "string", enum: ["web", "mini_program", "custom"], description: "项目类型，默认 web" }
+        action: { type: "string", enum: ["options", "set"], description: "默认 options（读目录）；set 保存项目能力" },
+        appType: { type: "string", enum: ["web", "mini_program", "custom"], description: "action=options 时的项目类型，默认 web" },
+        appId: { type: "string", description: "action=set 时必填：项目 id" },
+        enabled: { type: "array", items: { type: "string" }, description: "action=set 时必填：启用的能力名数组，可为空数组表示只保留必选" },
+        expectedConfigRevision: { type: "integer", description: "action=set 时必填：app_detail 返回的 config_revision（乐观锁，防并发覆盖）" },
+        account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
     },
+    // set 是写操作（PUT）：auth 重试必须能证明首个请求未执行（M7）
+    writes: true,
     execute: toolCapabilities
   },
-  vibex_apps: {
+  apps: {
     description: "列出我创建的 VibeX 项目：状态（running 等）、编码模型、预览地址、发布地址与已启用能力。",
     args: {
       type: "object",
       properties: {
         query: { type: "string", description: "按项目名/id 过滤" },
-        limit: { type: "integer", minimum: 1, maximum: 200, description: "返回条数，默认 50" }
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "返回条数，默认 50" },
+        account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
     },
     execute: toolApps
   },
-  vibex_app_create: {
+  app_create: {
     description: "新建一个 VibeX 项目（网站/小程序/自定义）。会启动容器，返回项目 id 与预览地址。",
     args: {
       type: "object",
       properties: {
         name: { type: "string", description: "项目名" },
         appType: { type: "string", enum: ["web", "mini_program", "custom"], description: "默认 web" },
-        llmProviderId: { type: "string", description: "编码模型 id（先用 vibex_code_models 查，如 free-deepseek-v4.1-flash）" }
+        llmProviderId: { type: "string", description: "编码模型 id（先用 code_models 工具查，如 free-deepseek-v4.1-flash）" },
+        account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
     },
@@ -838,15 +1008,19 @@ export const TOOL_DEFINITIONS = {
     writes: true,
     execute: toolAppCreate
   },
-  vibex_app_action: {
-    description: "对 VibeX 项目执行动作：start 启动容器 / delete 删除（不可撤销，要 confirm:true）/ llm-provider 切换编码模型。VibeX 没有独立的「停止」接口（容器由平台托管）。",
+  app_action: {
+    description:
+      "对 VibeX 项目执行动作：start 启动容器 / delete 删除（不可撤销，要 confirm:true）/ llm-provider 切换编码模型 / rollback 回滚到检查点（要 commit，先用 app_detail 查）/ remix 以他人项目为模板二创新项目。VibeX 没有独立的「停止」接口（容器由平台托管）。",
     args: {
       type: "object",
       properties: {
-        appId: { type: "string", description: "项目 id（app-…）" },
-        action: { type: "string", enum: ["start", "delete", "llm-provider"] },
-        llmProviderId: { type: "string", description: "action=llm-provider 时必填" },
-        confirm: { type: "boolean", description: "删除时必须为 true" }
+        appId: { type: "string", description: "项目 id（app-…；remix 时是模板项目 id）" },
+        action: { type: "string", enum: ["start", "delete", "llm-provider", "rollback", "remix"] },
+        llmProviderId: { type: "string", description: "action=llm-provider 时必填；remix 时可选（新项目编码模型）" },
+        confirm: { type: "boolean", description: "删除时必须为 true" },
+        commit: { type: "string", description: "action=rollback 时必填：检查点 commit（app_detail 可查）" },
+        name: { type: "string", description: "action=remix 时可选：新项目名" },
+        account_key: ACCOUNT_KEY_ARG
       },
       required: ["appId", "action"],
       additionalProperties: false
@@ -855,17 +1029,17 @@ export const TOOL_DEFINITIONS = {
     writes: true,
     execute: toolAppAction
   },
-  vibex_app_detail: {
-    description: "查看单个 VibeX 项目的详情：项目元数据、已启用能力、历史检查点（可以据此回滚版本）。",
+  app_detail: {
+    description: "查看单个 VibeX 项目的详情：项目元数据、已启用能力（含 config_revision）、历史检查点（配合 app_action action=rollback 回滚版本）。",
     args: {
       type: "object",
-      properties: { appId: { type: "string", description: "项目 id" } },
+      properties: { appId: { type: "string", description: "项目 id" }, account_key: ACCOUNT_KEY_ARG },
       required: ["appId"],
       additionalProperties: false
     },
     execute: toolAppDetail
   },
-  vibex_app_source: {
+  app_source: {
     description: "浏览 VibeX 项目源码：不带 path 时返回源码树（可按关键词过滤），带 path 时返回该文件内容（自动截断）。",
     args: {
       type: "object",
@@ -874,26 +1048,28 @@ export const TOOL_DEFINITIONS = {
         path: { type: "string", description: "文件路径，如 app/src/App.tsx；不传则列目录树" },
         query: { type: "string", description: "列树时按路径关键词过滤" },
         limit: { type: "integer", minimum: 1, maximum: 400, description: "列树条数，默认 120" },
-        maxChars: { type: "integer", minimum: 1000, maximum: 120000, description: "读文件时最大字符数，默认 20000" }
+        maxChars: { type: "integer", minimum: 1000, maximum: 120000, description: "读文件时最大字符数，默认 20000" },
+        account_key: ACCOUNT_KEY_ARG
       },
       required: ["appId"],
       additionalProperties: false
     },
     execute: toolAppSource
   },
-  vibex_publish: {
-    description: "发布相关：发布配额（免费档可公开几个）、发布就绪度、域名模式能力、slug 建议与可用性检查。",
+  publish: {
+    description: "发布相关：发布配额（免费档可公开几个）、发布就绪度、域名模式能力、slug 建议与可用性检查。静态策略缓存 5 分钟；总预算 45s，超预算如实返回 timed_out。执行发布本身请在 VibeX 网页操作（见 docs backlog）。",
     args: {
       type: "object",
       properties: {
         appId: { type: "string", description: "项目 id（可选；不传只返回全局发布策略）" },
-        slug: { type: "string", description: "想用的二级域名前缀，传了就检查可用性" }
+        slug: { type: "string", description: "想用的二级域名前缀，传了就检查可用性" },
+        account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
     },
     execute: toolPublish
   },
-  vibex_gallery: {
+  gallery: {
     description:
       "搜索 VibeX 灵感广场（3700+ 个已发布作品）：按关键词/分类/行业过滤并按推荐、最新、浏览量或收藏数排序。这是找同类作品与运营活动的主入口。",
     args: {
@@ -906,67 +1082,78 @@ export const TOOL_DEFINITIONS = {
         },
         industry: {
           type: "string",
-          enum: ["short_drama", "culture_entertainment", "design", "ecommerce", "games", "advertising", "lifestyle", "office", "education", "social", "sports", "other"]
+          enum: ["short_drama", "culture_entertainment", "design", "ecommerce", "games", "advertising", "lifestyle", "office", "education", "social", "sports", "iot", "other"]
         },
         sort: { type: "string", enum: ["recommend", "hot", "updated", "created", "title", "favorite"], description: "排序（对齐站点枚举），默认 recommend" },
-        limit: { type: "integer", minimum: 1, maximum: 50, description: "返回条数，默认 10" }
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "返回条数，默认 10" },
+        account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
     },
     execute: toolGallery
   },
-  vibex_activities: {
+  activities: {
     description:
       "查看 VibeX 全部运营活动与公告：站内公告（active/feed/banner）、官方推荐位（showcase）、以及标题含活动/大赛/挑战/激励字样的活动页。",
     args: {
       type: "object",
-      properties: { limit: { type: "integer", minimum: 1, maximum: 60, description: "活动条目上限，默认 20" } },
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 60, description: "活动条目上限，默认 20" },
+        account_key: ACCOUNT_KEY_ARG
+      },
       additionalProperties: false
     },
     execute: toolActivities
   },
-  vibex_favorites: {
-    description: "我收藏的 VibeX 作品列表；传 appId + action=add/remove 收藏或取消收藏。",
+  favorites: {
+    description: "我收藏的 VibeX 作品列表；传 appId + action=add/remove 收藏或取消收藏（add 走上游实证的 PUT + source:gallery）。",
     args: {
       type: "object",
       properties: {
         appId: { type: "string", description: "作品 id（app-…）" },
-        action: { type: "string", enum: ["list", "add", "remove"], description: "默认 list" }
+        action: { type: "string", enum: ["list", "add", "remove"], description: "默认 list" },
+        account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
     },
-    // 写操作（POST/PATCH/DELETE）：auth 重试必须能证明首个请求未执行（M7）
+    // 写操作（PUT/DELETE）：auth 重试必须能证明首个请求未执行（M7）
     writes: true,
     execute: toolFavorites
   },
-  vibex_comments: {
-    description: "查看某个 VibeX 作品下的评论（作者、内容、时间）。",
+  comments: {
+    description: "某个 VibeX 作品下的评论：action=list（默认）读评论（作者、内容、时间）；action=post 发评论（要 content）。",
     args: {
       type: "object",
       properties: {
         appId: { type: "string", description: "作品 id" },
-        limit: { type: "integer", minimum: 1, maximum: 50, description: "默认 20" }
+        action: { type: "string", enum: ["list", "post"], description: "默认 list" },
+        content: { type: "string", description: "action=post 时必填：评论内容" },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "list 条数，默认 20" },
+        account_key: ACCOUNT_KEY_ARG
       },
       required: ["appId"],
       additionalProperties: false
     },
+    // post 是写操作（POST）：auth 重试必须能证明首个请求未执行（M7）
+    writes: true,
     execute: toolComments
   },
-  vibex_stats: {
+  stats: {
     description: "创作者数据：发布作品的浏览量/激励金额/加价分成，以及创作者资料与徽章。",
-    args: { type: "object", properties: {}, additionalProperties: false },
+    args: { type: "object", properties: { account_key: ACCOUNT_KEY_ARG }, additionalProperties: false },
     execute: toolStats
   },
-  vibex_generate: {
+  generate: {
     description:
-      "用 RunningHub OpenAPI 跑图像/视频模型（任务型）：action=submit 传 endpoint + input 提交任务拿 taskId，action=query 用 taskId 查状态与结果。需要企业级-共享 API Key。",
+      "用 RunningHub OpenAPI v2 跑任务型模型：action=submit 传 endpoint + input 提交任务拿 taskId，action=query 用 taskId 查状态与结果。除图像/视频外，同一 submit 通道也可达上游音频（MiniMax speech/豆包语音/Qwen3-TTS 等 43 个语音端点）与 3D 生成（48 个端点）——无专用工具，endpoint 传对即可。需 API Key（个人 key 可过鉴权，按量计费）。",
     args: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["submit", "query"], description: "默认 submit" },
-        endpoint: { type: "string", description: "模型 endpoint，如 rhart-image-n-pro/text-to-image" },
+        endpoint: { type: "string", description: "模型 endpoint（「厂商/模型」slug，最多三段），如 rhart-image-n-pro/text-to-image、bytedance/doubao-seed-tts-2.0" },
         input: { type: "object", description: "模型入参，如 {prompt, aspectRatio, resolution}", additionalProperties: true },
-        taskId: { type: "string", description: "action=query 时的任务 id" }
+        taskId: { type: "string", description: "action=query 时的任务 id" },
+        account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
     },
@@ -986,15 +1173,30 @@ export function buildTools(ctx = {}) {
       async execute(args = {}, hostCtx = {}) {
         const merged = { ...ctx, ...hostCtx }
         if (merged.abort && !merged.signal) merged.signal = merged.abort
+        const startedAt = Date.now()
+        // 总预算 45s（宿主 55s 硬超时内留余量）；ctx.budgetMs 仅供宿主/测试覆盖
+        const budgetMs = num(merged.budgetMs, TOOL_BUDGET_MS) || TOOL_BUDGET_MS
         const result = await definition.execute(merged, args)
         if (!isAuthFailure(result)) return result
         // M7：写工具（建项目/删项目/收藏/提交任务/改 key）只有「鉴权层明确拒绝、可证明首个请求
         // 未执行」时才允许刷新后重跑；网络中断/5xx/无标记的 auth 失败一律不重跑，防重复写。
         if (definition.writes === true && !(result.reason === "auth" && result.authRejected === true)) return result
         // RH 令牌按 epoch 轮换：先从本机浏览器就地刷新一次，成功才重跑（只重试一次）
+        const accountKey = str(args.account_key).trim() || undefined
         const doRefresh = typeof merged.refreshWebToken === "function" ? merged.refreshWebToken : refreshWebToken
-        const refreshed = await doRefresh(merged)
+        const refreshed = await doRefresh({ ...merged, accountKey })
         if (!refreshed?.ok) return result
+        // 预算钳制：刷新耗掉的时间算进总预算，剩余不够一次有意义的请求（5s）就不再重跑
+        const remaining = budgetMs - (Date.now() - startedAt)
+        if (remaining < 5_000) {
+          return {
+            ...result,
+            retrySkipped: "budget",
+            hint: [str(result.hint), `登录态已刷新，但剩余预算不足（${Math.max(0, remaining)}ms < 5000ms），未重跑；请直接重试本工具。`]
+              .filter(Boolean)
+              .join(" ")
+          }
+        }
         const second = await definition.execute(merged, args)
         if (second?.ok === false) {
           return {

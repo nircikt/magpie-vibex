@@ -1,5 +1,52 @@
 # CHANGELOG
 
+## 1.2.0 — 2026-12-11
+
+全面自检后的缺陷修复版（核心层 + tools 层），110/110 单测绿 + `scripts/check.mjs` 完全离线通过 + 网关 E2E 实测（免费流/非流 200、5 并发全 200 零 502、取消竞态后下一条干净 200、付费 429 文案命中网关 creditWords/brokeWords 立即透传）。
+
+**核心层（llm / ws-bridge / usage / methods / plugin / session / store / http）**
+- **修流式宽限期被上游早错误盖掉（N3）**：免费桥 `error`/`result.is_error` 帧经 `onUpstreamError` 永久清掉 role 宽限定时器，不再「3ms 假 ✓ 后 20s 才取消」；流式 `upstreamErrored` 一旦置位不再重 arm。
+- **修取消竞态 502**：`cancelPending` 守卫——cancel 已发出后只认 cancel 自己的收尾或真实成功，服务端「nothing to cancel」/迟到错误帧不再盖掉超时真因；abort→499+kept、busy→503+kept（不再误判 429 触发网关指数重试）。
+- **修多文本消息回合重复吐字**：`turnText`/`sawDelta` 升为回合级，`message_start` 不重置；流尾去重（`startsWith` 补尾巴，否则补全文）。
+- **修 app 池闸门泄漏**：`codingChat` 用 `heldGateKey` 跟踪，`APP_DELETING` 换 app 先释放旧闸再抢新闸；`createPooledApp` 单飞（`globalThis` 共享，无调用方 signal）+ 重取真实 `host_ip` meta；`accountKeyOf` 用 JWT `sub`（缺省 token 尾 24）隔离池/切模型记录。
+- **修网关 200 业务信封当成功**：`normalizeGatewayResponse` 解 200 JSON 信封（bizFail→真实 400–599，缺省 502；quota→429+`BALANCE_HINT`+`Retry-After:60`；`wantsStream`+choices→折 SSE）；SSE 走 `wrapGatewaySseIdle`（只认 `data:` 续期、`[DONE]` 主动 cancel、空闲错误帧）。
+- **修网关首字节挂死**：`gatewayFetch` TTFB `Promise.race`→504+kept；`mapGatewayError` 保留上游 `Retry-After`。
+- **修额度文案不命中网关**：免费 quota 错误拼 `FREE_QUOTA_HINT`（含「余额不足/充值」），网关 `failCredit` 立即透传不指数重试（A3/N5）。
+- **修 usage 缺数画 0**：`openAiUsage` 无有限 input/output 返 null；`completionPayload` 条件 usage；积分缺余额省略 display（used-omit-never-0）。
+- **修 usage 串号/连坐取消**：缓存/单飞挂 `globalThis`；`raceCancel` 调用方 signal 只取消自己（A 取消不连带 B）；403→kept+note、200+412 信封→kept+note；会话令牌按账号指纹优先。
+- **修 N4 账号隔离**：`credentials()` `key??access??apiKey`+userId；`getAuth` 存在且无凭据→空（不回落 store/`keys[0]`）；`freshWebToken` 归属校验（expected≠got→null）；`ensureApiKey` 按指纹单飞。
+- **修 refresh 钩子形状**：只续网页令牌、账号作用域、归属校验、返回 `{key,access,metadata}` 无 `type:"success"`、瞬态→undefined；`provider.models` 目录回落标 `FELL_BACK`。
+- **修登录备份/升级**：`successOf` 写完整会话备份（webToken+apiKey+userId+name 按指纹）；`verifyFast` 8s 预算 abort 输家；SSO 基线扫描挪 callback；paste-web-token 后台升级 chat key；paste-api-key 去身份缝合。
+- **修会话指纹隔离被 env 豁免**：`sessionPath` 的 `VIBEX_SESSION_FILE` 覆盖只换基名，带指纹仍分文件（多账号不串号）。
+- **修凭据读取**：`readCredential` `key??access`；`currentCredential` 幽灵 key（未命中账号）→null；`rh-key` create/reset 兼容 `data` 为字符串或 `{apiKey}`；`verifyWebToken` wallet+profile 并行。
+- **修传输层**：`numMs` 数值化超时；`timeoutSignal` 移除监听防泄漏；`request` body 读取守卫；`fetchCatalog` 透传 signal + 回落标记；`toModelEntry`/`modelEntries` 透传 `discountRate`→`rate`。
+- 超时参数化：`idleTimeoutMs`（默认 60s）/`firstByteMs`（stream 120s / 非流 120s）经 `createLoader` 透传；`package.json magpie.options` 暴露 region/rhApiKey/timeoutMs/idleTimeoutMs/firstByteMs 编辑器示例。
+
+**tools 层（tools / vibex / json-cache / check / docs）**
+- **修收藏写错端点**：favorites add 改 `PUT /gallery/favorites/{id}`+`{source:"gallery"}`（上游逐字核对）。
+- **修 account 缺数画 0**：`optNum()` 厂商未报一律省略（points/cash/tokens/usedPercent/costYuan）。
+- **修鉴权刷新重试无预算**：总预算 45s（`ctx.budgetMs` 可覆盖），刷新耗时计入，剩余 <5s 返首次结果+`retrySkipped:"budget"`。
+- **修 publish 串行慢/假成功**：policy/urlCapability 按指纹 TTL 5min 缓存；slugCheck 并入三路并行；每轮 timeout 按剩余预算钳制；预算耗尽→`ok:false+timed_out:true`+部分数据。
+- **修缓存不共享/连坐取消**：gallery/json-cache 挂 `globalThis`；共享 fetch 重建无调用方 signal 的 client，各调用方 `raceSignal` 竞速。
+- **修多账号工具串号**：16 个用凭据工具加可选 `account_key`，透传 `currentCredential(directory, account_key)`。
+- **修工具名带前缀**：17 工具全改短名（account…generate），宿主自加 `magpie-vibex_` 前缀；check 加「不许 vibex_ 前缀」断言。
+- **修 generate endpoint 注入**：拒绝路径遍历/绝对 URL/反斜杠（`^[\w.-]+(?:\/[\w.-]+){1,2}$`+显式拒 `..`，兼容上游版本点号/三段端点）。
+- **修杂项**：industry 枚举补 `iot`（13 值）；app_action 文案删 `stop`；apps/app_source/comments/activities limit `Math.max(1,…)`；`openApiBizError` 豁免 0/200；models 透传 signal；vibex 网络/超时错误保留传输层真因。
+- **新增动作（契约逐字核对，各配离线测试）**：`app_action rollback`（commit 必填）/`remix`；`capabilities set`（乐观锁 expectedConfigRevision）；`comments post`。工具总数保持 17。
+- **check.mjs 重写为完全离线**：stub fetch 注入（拦下 GET /v1/models、POST createConsumer 两次真实网络意图）；icon base64 解码 XML 良构校验；工具数 ===17；真令牌检测覆盖任意 alg JWT+32 位 hex key（排除声明合成夹具）。
+- 文档：README 删 screenshot 引用、展示名「Free·GLM 5.2」、loader 描述更正、新增 generate 音频/3D 覆盖与 Backlog；MODELS/KNOWN_ISSUES/ACTIVITIES 同步。
+
+**第二轮复核修复（发布前再审发现的回归/残留，各配回归测试）**
+- **R1（P1 回归）修 JWT 污染 apiKey 槽**：`successOf` 完整备份只在 `credentialKind(chatKey)==="apiKey"` 时写 `session.apiKey`（web-token 源 JWT 绝不写进 apiKey 槽）；`llm.credentials` 加 `cleanApi` 防御（历史备份/缓存里的 `eyJ…` 一律视为无 key）——否则网关拿 JWT 当 Bearer 出网必 401，且 truthy 假 key 堵死 `ensureApiKey` 自愈。
+- **R6（P1）修 tools 刷新不验归属**：`refreshWebToken` 收养前强制双方 userId 已知且相等（与 `llm.freshWebToken` 同判据），浏览器登录的是 B 时拒绝写进 A 的分会话，不串号烧错账号额度。
+- **R2（P2）修 refresh 覆盖顶层 API Key**：混合账号（顶层真 API Key + metadata.vibexToken）只续 metadata 网页令牌，不用 JWT 覆盖顶层 key/access；归属闸对齐 llm（双方 userId 必须已知且相等）。
+- **R3（P2）修网关超时不 abort 输家**：`gatewayFetch` 自建 AbortController 合并调用方 signal，超时真正掐掉底层 fetch（停止上游继续生成计费/连接悬挂），返回 504+kept。
+- **R4（P2）修网关 SSE 截断假成功**：`wrapGatewaySseIdle` 上游中途断开/提前结束且未收 `[DONE]` → 注入 `vibex_gateway_truncated` error 帧再收尾，不让半截正文静默记 200。
+- **R5（P2/N6）修网关空正文假成功**：`sseFromGatewayCompletion` 与非流式两路对「无 content 且无 tool_calls」的 200 完成体 → 502 `empty_content`（免费通道已有守卫，网关通道补齐）。
+- 低优先残留同批清：重建 SSE Response 删 `content-encoding/content-length`（fetch 已解码，gzip 标记骗客户端）；`openAiUsage`/`buildWindows` 显式 null/空串视为「厂商未报」（`Number(null)=0` 不再误画假 0）；app 池拉取失败回落短 TTL 30s（不锁死并发池 60s）；`sessionPath` env 基名非 `.json` 也追加指纹后缀；busy 超时注释 429→503 对齐实际。
+
+**测试**：69 → 116（新增 core-fixes 14、ws-bridge multimsg、tools-fixes/publish/gallery-cache/actions 23、round2-fixes R1–R6 共 6 等）。
+
 ## 1.1.11 — 2026-12-10
 
 - **修 GUI 并发探测全红**：magpie 会同时探测 5 个免费模型，而「app 回合锁」是 1 app = 1 轮对话。1.1.10 的同 app 串行闸门让后 4 个探测排队，30s 上限直接返 429 → GUI 显示 `✕ 429 免费通道同账号串行排队超时`。

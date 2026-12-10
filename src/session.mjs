@@ -10,11 +10,12 @@ import { storePath } from "./store.mjs"
 // C3：会话文件按账号指纹分文件（vibex-session-<fp>.json），多账号绝不共享一个全局文件；
 // 不带指纹 = 无账号作用域（刚装完插件 / 工具兜底），沿用旧全局文件名。
 export function sessionPath(directory, fingerprint) {
-  if (process.env.VIBEX_SESSION_FILE) return process.env.VIBEX_SESSION_FILE
-  const base = storePath(directory).replace(/plugin-auth\.json$/u, "vibex-session.json")
   const fp = String(fingerprint ?? "").replace(/[^A-Za-z0-9_-]/gu, "")
+  // env 覆盖只换基名，绝不豁免指纹隔离（否则测试/自定义路径下多账号共用一个文件 → 串号）。
+  const base = process.env.VIBEX_SESSION_FILE || storePath(directory).replace(/plugin-auth\.json$/u, "vibex-session.json")
   if (!fp) return base
-  return base.replace(/vibex-session\.json$/u, `vibex-session-${fp}.json`)
+  // ③：基名非 .json 结尾也要追加指纹后缀（否则 env 自定义基名下隔离静默失效）。
+  return /\.json$/u.test(base) ? base.replace(/\.json$/u, `-${fp}.json`) : `${base}-${fp}`
 }
 
 export function readSession(directory, fingerprint) {

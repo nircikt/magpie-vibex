@@ -1,21 +1,30 @@
 import { DEFAULT_REGION, MAX_CONCURRENCY, PROVIDER, PROVIDER_ICON, PROVIDER_NAME, PROVIDER_WEBSITE } from "./context.mjs"
+import { credentialKind, decodeJwt, verifyWebToken } from "./auth.mjs"
+import { str } from "./http.mjs"
 import { createLoader, fetchCatalog } from "./llm.mjs"
+import { pickBrowserToken } from "./local-import.mjs"
 import { methodsHook, optionApiKey } from "./methods.mjs"
 import { configureProvider, freeCodingEntries, loadModels, modelEntries } from "./models.mjs"
+import { accountSession } from "./store.mjs"
 import { buildTools } from "./tools.mjs"
 import { usageHook } from "./usage.mjs"
+
+const FELL_BACK = Symbol.for("magpie.fellBack")
 
 /**
  * 一张卡片装下 VibeX：
  *   provider —— RunningHub LLM 网关（OpenAI 兼容）的对话模型
- *   auth     —— 四条快速登录路径（本机导入 / SSO / 网页令牌 / API Key）
+ *   auth     —— 四条快速登录路径（本机导入 / SSO / 网页令牌 / API Key）+ refresh（网页令牌轮换自愈）
  *   usage    —— 每日 Lite 额度 + RunningHub 积分
  *   tool     —— 站点全部功能：项目、源码、发布、广场、活动、收藏、评论、数据、OpenImage/Video
  *
  * options（plugins.json 里这条的 options）：
- *   region      cn | hk                  LLM 网关区域，默认 cn
- *   rhApiKey    常驻 RunningHub API Key   不想在登录里粘时用
- *   fetch       宿主注入的 fetch（Bun 下别自己抓 globalThis.fetch）
+ *   region         cn | hk                  LLM 网关区域，默认 cn
+ *   rhApiKey       常驻 RunningHub API Key   不想在登录里粘时用
+ *   timeoutMs      免费通道硬总上限          默认 180000（0/空串回落默认）
+ *   idleTimeoutMs  流空闲看门狗              默认 60000（只认真实 data 帧续期）
+ *   firstByteMs    首字节看门狗              默认 120000（慢免费模型首包 15-85s，别调太小）
+ *   fetch          宿主注入的 fetch（Bun 下别自己抓 globalThis.fetch）
  */
 export function createVibexPlugin(options = {}, fetchImpl) {
   const region = String(options.region ?? "").toLowerCase() === "hk" ? "hk" : DEFAULT_REGION
@@ -40,16 +49,67 @@ export function createVibexPlugin(options = {}, fetchImpl) {
       icon: PROVIDER_ICON,
       maxConcurrency: MAX_CONCURRENCY,
       methods: methodsHook({ options: { ...options, rhApiKey: presetKey }, fetchImpl: doFetch }),
-      loader: createLoader({ region, fetchImpl: doFetch, directory: options.directory, timeoutMs: options.timeoutMs }),
-      usage: usageHook({ fetchImpl: doFetch })
+      loader: createLoader({
+        region,
+        fetchImpl: doFetch,
+        directory: options.directory,
+        timeoutMs: options.timeoutMs,
+        idleTimeoutMs: options.idleTimeoutMs,
+        firstByteMs: options.firstByteMs
+      }),
+      usage: usageHook({ fetchImpl: doFetch, directory: options.directory }),
+      // 网页令牌按 epoch 轮换：宿主调度续期时从本账号分会话/浏览器取更新令牌（验归属）。
+      // 合并语义：返回值不带 type:"success"；瞬态失败返 undefined 保留旧 token（A5/A6）。
+      // 静态 API Key 无续期端点，不伪造（到期 401 即可）。
+      async refresh(getAuth) {
+        try {
+          const record = (await getAuth?.()) ?? {}
+          const metadata = record?.metadata && typeof record.metadata === "object" ? record.metadata : {}
+          const webToken = str(metadata.vibexToken)
+          if (!webToken) return undefined
+          const userId = str(metadata.userId) || str(decodeJwt(webToken)?.sub ?? "")
+          const { session } = accountSession(options.directory, { webToken, userId })
+          const scoped = str(session.webToken)
+          const candidate = scoped && scoped !== webToken ? scoped : str(pickBrowserToken()?.token)
+          if (!candidate || candidate === webToken) return undefined
+          const verified = await verifyWebToken(candidate, { fetchImpl: doFetch, timeoutMs: 12_000 })
+          if (!verified?.ok) return undefined
+          // R2/N4：归属闸对齐 llm.freshWebToken——双方 userId 必须已知且相等，任一方未知即拒绝收养
+          // （否则 userId 缺失时可把浏览器里 B 的令牌续进 A）。
+          if (!userId || !verified.userId || userId !== verified.userId) return undefined
+          // R2：混合账号（顶层是真 API Key + metadata.vibexToken 并存）只续 metadata 里的网页令牌，
+          // 绝不用 JWT 覆盖顶层 API Key；只有 web 型记录才更新 key/access。
+          const top = str(record?.key ?? record?.access ?? "")
+          const updated = {
+            metadata: {
+              ...metadata,
+              vibexToken: candidate,
+              vibexExpiresAt: verified.expiresAt ?? metadata.vibexExpiresAt ?? null
+            }
+          }
+          if (credentialKind(top) !== "apiKey") {
+            updated.key = candidate
+            updated.access = candidate
+          }
+          return updated
+        } catch {
+          return undefined
+        }
+      }
     },
 
     provider: {
       id: PROVIDER,
-      models: async () => ({
-        ...freeCodingEntries(),
-        ...modelEntries({ models: await fetchCatalog({ region, fetchImpl: doFetch }), region })
-      })
+      models: async () => {
+        const catalog = await fetchCatalog({ region, fetchImpl: doFetch })
+        const entries = {
+          ...freeCodingEntries(),
+          ...modelEntries({ models: catalog, region })
+        }
+        // 目录失败回退时打标：宿主不把兜底当权威目录（契约 §P4.1）。
+        if (catalog?.[FELL_BACK]) entries[FELL_BACK] = true
+        return entries
+      }
     },
 
     tool: buildTools({ fetchImpl: doFetch })

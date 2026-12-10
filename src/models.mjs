@@ -140,7 +140,8 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
         output: { ...TEXT_ONLY }
       },
       limit: { context: model.context || 131_072, output: 8_192 },
-      ...(model.pricing ? { cost: { input: model.pricing.input ?? 0, output: model.pricing.output ?? 0 } } : {})
+      ...(Number.isFinite(Number(model.rate)) ? { rate: Number(model.rate) } : {}),
+      ...(model.pricing ? { cost: { input: Number(model.pricing.input?.amount ?? model.pricing.input) || 0, output: Number(model.pricing.output?.amount ?? model.pricing.output) || 0 } } : {})
     }
   }
   return entries

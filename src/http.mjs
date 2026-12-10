@@ -16,6 +16,12 @@ export function num(value, fallback = 0) {
   return fallback
 }
 
+// 超时专用：0/负数/空串一律回落默认值（num() 的 0 对数据字段合法，对 setTimeout 是立即触发）。
+export function numMs(value, fallback) {
+  const parsed = num(value, Number.NaN)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
 export function str(value, fallback = "") {
   if (value === null || value === undefined) return fallback
   return String(value)
@@ -25,21 +31,22 @@ function timeoutSignal(ms, outer) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), ms)
   if (timer.unref) timer.unref()
-  let signal = controller.signal
+  let onOuterAbort = null
   if (outer) {
     if (outer.aborted) controller.abort()
     else {
-      const onAbort = () => controller.abort()
-      outer.addEventListener("abort", onAbort, { once: true })
-      signal = controller.signal
-      const clear = () => outer.removeEventListener("abort", onAbort)
-      if (typeof signal.addEventListener === "function") signal.addEventListener("abort", clear, { once: true })
+      onOuterAbort = () => controller.abort()
+      outer.addEventListener("abort", onOuterAbort, { once: true })
     }
   }
   return {
-    signal,
+    signal: controller.signal,
     done() {
       clearTimeout(timer)
+      // 成功路径也要摘掉 outer 监听器，否则长命 signal 上每请求泄漏一个（P3）。
+      if (outer && onOuterAbort && typeof outer.removeEventListener === "function") {
+        outer.removeEventListener("abort", onOuterAbort)
+      }
     }
   }
 }
@@ -60,26 +67,42 @@ export async function request(options) {
     signal: outer
   } = options
   const doFetch = pickFetch(fetchImpl)
-  const guard = timeoutSignal(timeoutMs, outer)
+  // body 读取也在同一超时护栏内：headers 秒回但 body 涓流挂死时同样到点收口（P1）。
+  const guard = timeoutSignal(numMs(timeoutMs, 30_000), outer)
   let response
   try {
     const init = { method, headers, signal: guard.signal }
     if (body !== undefined) init.body = typeof body === "string" ? body : JSON.stringify(body)
     response = await doFetch(url, init)
   } catch (error) {
+    guard.done()
     const name = str(error?.name)
     const aborted = name === "AbortError" || name === "TimeoutError"
+    const canceled = outer?.aborted === true
     return {
       ok: false,
       status: 0,
-      reason: aborted ? "timeout" : "network",
-      error: `${aborted ? "请求超时" : "网络错误"}：${str(error?.message, String(error))}`
+      reason: canceled ? "aborted" : aborted ? "timeout" : "network",
+      error: `${canceled ? "已取消" : aborted ? "请求超时" : "网络错误"}：${str(error?.message, String(error))}`
     }
-  } finally {
-    guard.done()
   }
 
-  const text = await response.text().catch(() => "")
+  let text = ""
+  try {
+    text = await response.text()
+  } catch (error) {
+    guard.done()
+    const name = str(error?.name)
+    const aborted = name === "AbortError" || name === "TimeoutError"
+    const canceled = outer?.aborted === true
+    return {
+      ok: false,
+      status: response.status,
+      reason: canceled ? "aborted" : aborted ? "timeout" : "network",
+      error: `${canceled ? "已取消" : aborted ? "响应体读取超时" : "响应体读取失败"}：${str(error?.message, String(error))}`
+    }
+  }
+  guard.done()
   let json = null
   if (text) {
     try {

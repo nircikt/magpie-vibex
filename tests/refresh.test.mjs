@@ -17,7 +17,8 @@ delete process.env.VIBEX_SESSION_FILE
 const payloadOf = (claims) => Buffer.from(JSON.stringify(claims)).toString("base64url")
 const HEADER = "eyJGYWtlSGVhZGVyMQ"
 const SIG = "c2lnU2lnbmF0dXJl"
-const FAKE_KEY = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+// 合成 key（拼接构造，形状对、非真实；绝不放真实形状的秘密值上盘）
+const FAKE_KEY = "fake-" + "0123456789abcdef".repeat(2)
 
 const fakeToken = (extra = {}) =>
   `${HEADER}.${payloadOf({
@@ -270,9 +271,9 @@ test("buildTools：刷新失败不重跑；非 auth 失败不触发刷新；abor
   }
 })
 
-// ---------------------------------------------------------------- vibex_api_key 工具
+// ---------------------------------------------------------------- api_key 工具
 
-test("vibex_api_key：create 成功只输出掩码并写 session；reset 未确认必须拦下", async () => {
+test("api_key：create 成功只输出掩码并写 session；reset 未确认必须拦下", async () => {
   const dir = tempDir("vibex-key-")
   try {
     writeSession(dir, { webToken: fakeToken() })
@@ -280,7 +281,7 @@ test("vibex_api_key：create 成功只输出掩码并写 session；reset 未确�
       directory: dir,
       fetchImpl: async () => new Response(JSON.stringify({ code: 0, data: FAKE_KEY }), { status: 200 })
     })
-    const created = await tools.vibex_api_key.execute({ action: "create" }, {})
+    const created = await tools.api_key.execute({ action: "create" }, {})
     assert.equal(created.ok, true, JSON.stringify(created).slice(0, 200))
     assert.equal(created.created, true)
     assert.equal(created.keyPreview, `…${FAKE_KEY.slice(-4)}`)
@@ -289,7 +290,7 @@ test("vibex_api_key：create 成功只输出掩码并写 session；reset 未确�
     assert.equal(readSession(dir).apiKey, FAKE_KEY)
     assert.equal(readSession(dir).chatKeySource, "auto:create")
 
-    const blocked = await tools.vibex_api_key.execute({ action: "reset" }, {})
+    const blocked = await tools.api_key.execute({ action: "reset" }, {})
     assert.equal(blocked.ok, false)
     assert.equal(blocked.needConfirm, true)
     assert.match(blocked.error, /失效/u)
@@ -298,7 +299,7 @@ test("vibex_api_key：create 成功只输出掩码并写 session；reset 未确�
   }
 })
 
-test("vibex_api_key：status 返回掩码 + session 是否已存完整 key", async () => {
+test("api_key：status 返回掩码 + session 是否已存完整 key", async () => {
   const dir = tempDir("vibex-key-")
   try {
     writeSession(dir, { webToken: fakeToken(), apiKey: FAKE_KEY })
@@ -307,7 +308,7 @@ test("vibex_api_key：status 返回掩码 + session 是否已存完整 key", asy
       fetchImpl: async () =>
         new Response(JSON.stringify({ code: 0, data: { normalApiKey: "a1b2****c5d6" } }), { status: 200 })
     })
-    const status = await tools.vibex_api_key.execute({ action: "status" }, {})
+    const status = await tools.api_key.execute({ action: "status" }, {})
     assert.equal(status.ok, true)
     assert.equal(status.hasPersonal, true)
     assert.equal(status.personalMasked, "a1b2****c5d6")
@@ -318,8 +319,8 @@ test("vibex_api_key：status 返回掩码 + session 是否已存完整 key", asy
   }
 })
 
-test("工具总数为 17（新增 vibex_api_key）", () => {
+test("工具总数为 17（新增 api_key）", () => {
   assert.equal(Object.keys(TOOL_DEFINITIONS).length, 17)
-  assert.ok(TOOL_DEFINITIONS.vibex_api_key)
-  assert.deepEqual(TOOL_DEFINITIONS.vibex_api_key.args.properties.action.enum, ["status", "create", "reset"])
+  assert.ok(TOOL_DEFINITIONS.api_key)
+  assert.deepEqual(TOOL_DEFINITIONS.api_key.args.properties.action.enum, ["status", "create", "reset"])
 })

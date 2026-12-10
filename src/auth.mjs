@@ -99,9 +99,12 @@ export async function verifyWebToken(token, { fetchImpl, signal, timeoutMs = 15_
   const userId = str(claims?.sub) || str(claims?.userId)
   const name =
     str(claims?.nickName) || str(claims?.user_name) || str(claims?.username) || (userId ? `RH·${userId.slice(-6)}` : "VibeX")
-  const account = await request({ url: `${API}/me/wallet-balance`, headers, timeoutMs, fetchImpl, signal })
+  // 钱包与资料互不依赖：并行拿，省一个串行 RTT（验真总时长 15+15+12 → 15+max(15,12)）。
+  const [account, profile] = await Promise.all([
+    request({ url: `${API}/me/wallet-balance`, headers, timeoutMs, fetchImpl, signal }),
+    fetchUserProfile({ token, userId, fetchImpl, signal, timeoutMs })
+  ])
   const balance = account.ok ? account.json : null
-  const profile = await fetchUserProfile({ token, userId, fetchImpl, signal, timeoutMs })
   return {
     ok: true,
     userId,

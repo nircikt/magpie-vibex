@@ -1,4 +1,4 @@
-# KNOWN_ISSUES — magpie-vibex 已知限制（1.1.2）
+# KNOWN_ISSUES — magpie-vibex 已知限制（1.1.11）
 
 如实记录，按影响排序。每条注明验证方式与绕行办法。
 
@@ -17,19 +17,19 @@
 ## ③ 应用沙箱域名对未发布应用 404；AIGC 走 OpenAPI v2
 
 - **现象**：应用内沙箱中转（`POST /vc/api/sandbox-token/exchange` 换 sandbox token、`/api/aigc` 系列调用）只对运行中的发布应用有效；对未发布/未运行应用沙箱域名 404。
-- **插件取舍**：`vibex_generate` 不走应用内 AIGC 通道，直接走 RunningHub OpenAPI v2（`https://www.runninghub.cn/openapi/v2`，submit→query），稳定且不依赖项目状态。sandbox-token/exchange 仅封装在客户端（`vibex.mjs`），未暴露为工具。
-- **绕行**：生图生视频一律用 `vibex_generate`；应用内模型调用请在 VibeX 网页或已发布应用里做。
+- **插件取舍**：`generate` 不走应用内 AIGC 通道，直接走 RunningHub OpenAPI v2（`https://www.runninghub.cn/openapi/v2`，submit→query），稳定且不依赖项目状态。sandbox-token/exchange 仅封装在客户端（`vibex.mjs`），未暴露为工具。
+- **绕行**：生图生视频一律用 `generate`；应用内模型调用请在 VibeX 网页或已发布应用里做。
 
 ## ④ gallery 服务端忽略过滤参数
 
 - **现象**：`GET /vc/api/gallery` 实测传 `q/search/page/limit` 均无效，匿名一次返回全量 3765 条 / 4.7MB。
-- **插件实现**：拉一次缓存 5 分钟，本地过滤/排序，输出裁剪 ≤50 条。首次调用需 90 秒超时预算，偏慢；缓存过期后再次慢一次。
+- **插件实现**：拉一次缓存 5 分钟，本地过滤/排序，输出裁剪 ≤50 条。首次调用走 40 秒超时预算（共享 fetch 只用内部超时 signal，调用方取消不连带其他调用方），偏慢；缓存过期后再次慢一次。缓存挂 globalThis，网关与 GUI 双份加载共享。
 - **影响**：数据最多滞后 5 分钟；无分页（全量已在本地）。
 
 ## ⑤ announcements 响应字段名未证实
 
 - **现象**：`/vc/api/announcements/active` 与 `/announcements/surface` 匿名可访问（实测有数据），但响应 JSON 的字段名未证实（公告组件在懒加载 chunk，CONTRACT.md §8.2）。
-- **插件实现**：`vibex_activities` 对字段做多候选兜底读取（`level|kind`、`link|url|cta_url`、`start_at|starts_at`、`end_at|ends_at`），读不到的省略；`body` 截断 400 字符。若站点改字段名，可能显示缺项但不会报错。
+- **插件实现**：`activities` 对字段做多候选兜底读取（`level|kind`、`link|url|cta_url`、`start_at|starts_at`、`end_at|ends_at`），读不到的省略；`body` 截断 400 字符。若站点改字段名，可能显示缺项但不会报错。
 
 ## ⑥ 新装插件的 provider 卡片要 magpie 重启才注册（宿主行为，非插件缺陷）
 
@@ -45,7 +45,7 @@
 ## ⑧ 编码模型目录里有脏 id（上游数据问题）
 
 - **现象**：`GET /vc/api/llm-providers` 返回 17 条，其中两条 `id` 是 `"0"`（Free-Doubao2.1 Pro，lite）与 `"2"`（test，custom），不是可读 slug。
-- **插件实现**：原样透传（不猜测、不重命名），`vibex_code_models` 输出里可直接看到；切模型时把这两个 id 原样传给 `vibex_app_action action=llm-provider`。
+- **插件实现**：原样透传（不猜测、不重命名），`code_models` 输出里可直接看到；切模型时把这两个 id 原样传给 `app_action action=llm-provider`。
 
 ## ⑨ 网页令牌按 epoch 轮换，旧令牌一律 412
 
@@ -60,7 +60,7 @@
 - **现象**：拿网页令牌（JWT）当 API Key 调 `llm.runninghub.cn/v1/chat/completions` 返回 401 `APIKEY_USER_NOT_FOUND`（即 ① 的根因）。
 - **实测证据**：2026-12-10 主站 bundle 实测 UC API Key 接口：`POST /uc/apiKey/get {type:"SHARED"}` 只回掩码 `xxxx****xxxx`（永不回明文）；`POST /uc/apiKey/createConsumer {}` 首次创建个人 key 返回完整 32 位 key（已存在则 301）；`GET /uc/openapi/reset` 重置个人 key 返回新完整 key，旧 key 立即失效。用个人 key 调网关（model `qwen/qwen3.8-flash-next`）鉴权通过（余额问题见 ⑪）。
 - **根因**：网关只认 API Key、不认 JWT；SHARED 的 get 接口设计上也从不回明文，所以"丢了再查一次"这条路不存在。
-- **修复**：插件 1.1.0 起登录后自动 `createConsumer` 获取个人对话 key（非破坏：已存在则不动）；新增工具 `vibex_api_key`（status/create/reset，reset 需 `confirm=true`）。
+- **修复**：插件 1.1.0 起登录后自动 `createConsumer` 获取个人对话 key（非破坏：已存在则不动）；新增工具 `api_key`（status/create/reset，reset 需 `confirm=true`）。
 - **绕行**：个人 key 一旦丢失只能 `GET /uc/openapi/reset` 重置——**破坏性操作**，旧 key 即刻失效，所有在用旧 key 的调用方都要换新 key。
 
 ## ⑪ 网关对话 429 insufficient_quota：免费额度不覆盖网关
@@ -76,7 +76,7 @@
 - **现象**：`free-*` 5 个免费模型走站内 app-ws 通道（`src/ws-bridge.mjs`），由「AI 写代码」智能体回答：回复可能带建站口吻；不支持 OpenAI 工具调用、不支持图片输入；需要账号下至少一个 VibeX 项目；每日免费加权额度（1400 万）用完报 `FREE_LLM_QUOTA_EXCEEDED`。
 - **实测证据**：2026-12-10 发「只回复两个字：可用」→ 返回文本"可用"、`usage.output_tokens=168`、`result.subtype=success`（智能体内部消耗远大于可见文本，免费额度按内部用量加权扣）。测试 46/46 全绿（含 ws-bridge 12 条，覆盖 FREE_LLM_QUOTA_EXCEEDED 透传）。
 - **根因**：通道驱动的是站内编码智能体（init_root → new_session → prompt permission_mode=dontAsk），自带建站上下文与系统开销；每次请求 new_session 后把多轮 messages 拍平成一段 prompt（system 最前），没有服务端会话记忆，也没有 OpenAI 工具调用/视觉输入协议。
-- **修复**：插件如实标注能力位（tools/vision=false）；无项目时提示先 `vibex_app_create` 建一个；`FREE_LLM_QUOTA_EXCEEDED` 原样透传并附提示「今日免费额度已用完，明天 0 点重置或切 pro 档」。
+- **修复**：插件如实标注能力位（tools/vision=false）；无项目时提示先 `app_create` 建一个；`FREE_LLM_QUOTA_EXCEEDED` 原样透传并附提示「今日免费额度已用完，明天 0 点重置或切 pro 档」。
 - **绕行**：要纯对话/工具调用/图片输入 → 用网关模型（按量计费，需 API Key + 余额）；介意建站口吻 → 在 system prompt 里约束回答风格；额度用尽 → 等次日 0 点重置，或充值走网关/pro 档。
 
 ## ⑬ magpie 连接测试的模型选择与暴露顺序
@@ -122,7 +122,7 @@
 - mapGatewayError 重建响应头删 content-length/content-encoding（gzip 残留）。
 - 调试默认路径去开发者硬编码（用 USERPROFILE/HOME）；npm test 改 `node --test` 全量发现（旧版漏 ws-bridge 12 条）。
 
-**待修（深层，1.1.10）**：多账号凭据隔离（store/session/loader 按账号分���，杜绝串号烧额度）；流式两阶段（首字节前失败按真实状态码抛，不吞成 200）；body 空闲看门狗（真实 delta 续期）+ 首字节分档；prompt 已发后断连不整条重跑（防双倍扣额度）；连接池定时驱逐 + globalThis 共享 + 容量上限；session 原子写 0600 按账号分文件；flatten 跳过 harness 注入条 + 长度截断；tools 写型操作鉴权重试守卫；免费通道按账号串行闸门（回合锁实际 1/app）；store 读盘缓存。
+**待修（深层，1.1.10）**：多账号凭据隔离（store/session/loader 按账号分文件，杜绝串号烧额度）；流式两阶段（首字节前失败按真实状态码抛，不吞成 200）；body 空闲看门狗（真实 delta 续期）+ 首字节分档；prompt 已发后断连不整条重跑（防双倍扣额度）；连接池定时驱逐 + globalThis 共享 + 容量上限；session 原子写 0600 按账号分文件；flatten 跳过 harness 注入条 + 长度截断；tools 写型操作鉴权重试守卫；免费通道按账号串行闸门（回合锁实际 1/app）；store 读盘缓存。
 
 **已修（深层，1.1.10 落地，2026-12-10）**：上述十项全部完成——`store.credentialFingerprint/accountSession` + `vibex-session-<fp>.json`（旧全局会话按 userId/指纹收养）；`llm.freeChatResponse` 两阶段提交（首字节前失败走 `freeErrorResult` 真实状态码，非流空文本 502 `empty_content`）；`ws-bridge` 首字节（stream 120s/非流 20s）/空闲 45s 看门狗 + `num(options.timeoutMs)` 硬上限，并修好 `onPromptSent` 未绑定 `options` 被 try/catch 吞掉（宽限帧此前实际未触发）；`finish()` 带 `promptSent`，已发出后断线只如实 503；池 `putPooled` 定时驱逐 + `POOL_MAX=4` + `globalThis.__magpieVibex{Pool,MetaCache,LastSwitch,FreeGates}`；`writeSession` tmp+rename+0600；`flattenMessages` 跳过注入消息 + 60k 截断；`buildTools` 写工具仅 `authRejected` 重试、鉴权正则收窄 `TOKEN_INVALID|TOKEN_MISSION|412`；免费通道/回合锁 30s 上限 → 429；`json-cache.mjs` 30s/5s + mtime+size 失效。测试 50 → 69。
 
@@ -152,3 +152,16 @@ magpie GUI 对每个模型并行发一次最小 chat 探测；VibeX 编码通道
 首次建 app 后容器要 2-10 分钟部署（`DEPLOY_ERROR` 窗口已由 1.1.5 的 8s/150s 退避覆盖）；GUI 探测 ~23s 超时可能仍短暂红，等容器 `running` 后恢复。之后 app 常驻，不再重建。
 
 **效率结论**：prompt_tokens ~40k 是上游编码智能体服务端巨型 system prompt 固定税（插件侧无解，⑫ 实测 2 字回答 output 168 tokens 证实内部开销）；连接池复用已省 TLS+init_root+new_session ~3-5s（1.1.1 实测 24s→12-16s）；冷握手 12-20s 是服务端 init_root/容器就绪延迟，宽限帧已把探测从「等满生成」降到「握手+3s」。协议层面 WS ping 20s 合理，无多余 keepalive SSE 帧。
+
+## ⑱ tools 层审计修复（2026-12-11，1.1.11）
+
+按 AUDIT-20261211 必修清单落地（tools 层所有权范围）：favorites add 改 PUT+{source:"gallery"}（上游 Kg 实证）；account 缺数省略不填 0；models 透传取消 signal；鉴权刷新重试加 45s 总预算钳制；publish 静态数据 TTL 缓存（globalThis）+ slugCheck 并行 + 预算降级 + 超时如实 ok:false/timed_out；gallery/json-cache 挂 globalThis，gallery inflight 跨调用方 signal 隔离；全部工具改短名（宿主加 magpie-vibex_ 前缀，不再双前缀）；多账号 account_key 参数（不传默认第一个账号）；industry 枚举补 iot（13 类）；app_action 文案删 stop；apps/app_source/comments/activities limit 下限钳制；openApiBizError 豁免 0/200；generate endpoint 形状校验（拒绝路径遍历，允许版本号点号与最多三段——上游注册表实测形状）；check.mjs 完全离线（stub fetch + globalThis.fetch 替换，零真实网络，含写端点）+ icon XML 校验 + 工具数精确 17 + 凭据扫描加固。新增动作（契约逐字核对）：app_action rollback/remix、capabilities set（PUT）、comments post。源码 zip 下载/执行发布等列 backlog（见 README）。
+
+- **测试现状**：tools 层 `node --test tests/tools.test.mjs tests/tools-*.test.mjs` 共 **31/31 pass**（原 tools.test 8 条 + 新增 tools-fixes 12 / tools-publish 4 / tools-gallery-cache 3 / tools-actions 4）；`node scripts/check.mjs` 全过且零真实网络。全量套件由 lead 合流核心层后统一跑。
+- **复发检测**：
+  ```powershell
+  $node="D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe"
+  Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
+  & $node --test tests/tools.test.mjs tests/tools-fixes.test.mjs tests/tools-publish.test.mjs tests/tools-gallery-cache.test.mjs tests/tools-actions.test.mjs
+  & $node scripts/check.mjs   # 应输出「完全离线，零真实网络」
+  ```

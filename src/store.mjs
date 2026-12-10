@@ -34,7 +34,8 @@ export function accountKeys(store = readStore()) {
  */
 export function readCredential(auth) {
   const metadata = auth?.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
-  const top = String(auth?.access ?? auth?.key ?? "").trim()
+  // 契约 B3：key 优先（续期写回顶层 key 后，旧 access 不得压掉新值）；与 llm.mjs 读取器同序。
+  const top = String(auth?.key ?? auth?.access ?? "").trim()
   const webToken = String(metadata.vibexToken ?? "").trim()
   const isJwt = /^eyJ[A-Za-z0-9_-]{8,}\./u.test(top)
   return {
@@ -88,7 +89,9 @@ export function accountSession(directory, credential = {}) {
 export function currentCredential(directory, accountKey) {
   const store = readStore(directory)
   const keys = accountKeys(store)
-  const key = accountKey && keys.includes(accountKey) ? accountKey : keys[0]
+  // N4：指定了 accountKey 就必须精确命中——未命中返回 null，绝不静默回落第一个账号（串号烧额度）。
+  if (accountKey && !keys.includes(accountKey)) return null
+  const key = accountKey || keys[0]
   if (!key) {
     // 账号库还没写（例如刚装完插件），但会话缓存里已有可用凭据时也要能干活
     const session = readSession(directory)

@@ -73,3 +73,7 @@ export const TEXT_ONLY = { text: true, image: false, audio: false, video: false,
 // 余额类错误（429 insufficient_quota 等）的统一文案：免费额度与按量计费是两条账（实测 2026-12-10）。
 export const BALANCE_HINT =
   "LLM 网关/OpenAPI 按量计费，账户余额不足；每日免费百亿 Token 额度只覆盖 VibeX 站内编码模型（lite 档），不含 OpenAPI"
+
+// 免费额度耗尽的统一文案（N5/A3）：必须同时命中网关 creditWords（余额/充值）与 brokeWords（余额不足），
+// 否则 429 会被网关按 failRate 指数重试放大。「额度」「重置」都不在网关词表里，别只写它们。
+export const FREE_QUOTA_HINT = "今日免费额度已用完（账户余额不足），明天 0 点重置，或切 pro 档充值继续使用"

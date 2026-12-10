@@ -46,7 +46,8 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
       ok: false,
       reason: result.reason === "ok" ? "http" : result.reason,
       status: result.status,
-      error: describeError(result),
+      // 网络/超时保留传输层真因（「请求超时：…」），别被 describeError 压成 HTTP 0
+      error: result.reason === "network" || result.reason === "timeout" ? result.error : describeError(result),
       json: result.json
     }
   }
@@ -83,13 +84,28 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
         method: "PATCH",
         body: { provider_id: providerId }
       }),
+    // 回滚到检查点：CONTRACT.md §2.2 / CA@312510 `jh`（POST {commit}，上游逐字证据）
+    rollback: (appId, commit) => call(`/apps/${encodeURIComponent(appId)}/rollback`, { method: "POST", body: { commit } }),
+    // 二创（以他人项目为模板建新项目）：CONTRACT.md §2.1 / CA@309110 `uh`（{name, llm_provider_id} 均可 null）
+    remix: (appId, body = {}) =>
+      call(`/apps/${encodeURIComponent(appId)}/remix`, {
+        method: "POST",
+        body: { name: body.name ?? null, llm_provider_id: body.llm_provider_id ?? null }
+      }),
+    // 保存项目能力：CONTRACT.md §2.8 / CA@305940 `Hm`（PUT {enabled, expected_config_revision}）
+    setAppCapabilities: (appId, enabled, expectedConfigRevision) =>
+      call(`/apps/${encodeURIComponent(appId)}/capabilities`, {
+        method: "PUT",
+        body: { enabled, expected_config_revision: expectedConfigRevision }
+      }),
 
     // ---- 发布 -----------------------------------------------------------
-    publishPolicy: () => call("/apps/public-publish-policy"),
-    publishUrlCapabilities: () => call("/apps/publish-url-capabilities"),
-    publishReadiness: (appId) => call(`/apps/${encodeURIComponent(appId)}/publish/readiness`),
-    slugCheck: (appId, slug) => call(`/apps/${encodeURIComponent(appId)}/slug-check`, { query: { slug } }),
-    slugSuggest: (appId) => call(`/apps/${encodeURIComponent(appId)}/slug-suggest`),
+    // 静态策略/就绪度都支持 timeout 覆盖：工具层按剩余预算钳制，保证在宿主 55s 硬超时内返回。
+    publishPolicy: (opts = {}) => call("/apps/public-publish-policy", { timeout: opts.timeout }),
+    publishUrlCapabilities: (opts = {}) => call("/apps/publish-url-capabilities", { timeout: opts.timeout }),
+    publishReadiness: (appId, opts = {}) => call(`/apps/${encodeURIComponent(appId)}/publish/readiness`, { timeout: opts.timeout }),
+    slugCheck: (appId, slug, opts = {}) => call(`/apps/${encodeURIComponent(appId)}/slug-check`, { query: { slug }, timeout: opts.timeout }),
+    slugSuggest: (appId, opts = {}) => call(`/apps/${encodeURIComponent(appId)}/slug-suggest`, { timeout: opts.timeout }),
 
     // ---- 源码 / 检查点 --------------------------------------------------
     sourceTree: (appId) => call(`/apps/${encodeURIComponent(appId)}/source/tree`),
@@ -100,9 +116,12 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
     // ---- 灵感广场 / 活动 ------------------------------------------------
     gallery: (query, opts = {}) => call("/gallery", { query, timeout: opts.timeout }),
     favorites: () => call("/gallery/favorites"),
-    favorite: (appId) => call(`/gallery/favorites/${encodeURIComponent(appId)}`, { method: "POST", body: {} }),
+    // 收藏必须 PUT + {source:"gallery"}：上游 Kg（CA@323432）逐字如此；旧版 POST+{} 是必坏写法
+    favorite: (appId) => call(`/gallery/favorites/${encodeURIComponent(appId)}`, { method: "PUT", body: { source: "gallery" } }),
     unfavorite: (appId) => call(`/gallery/favorites/${encodeURIComponent(appId)}`, { method: "DELETE" }),
     comments: (appId, query) => call(`/gallery/${encodeURIComponent(appId)}/comments`, { query }),
+    // 发评论：CONTRACT.md §2.4 / CA@322341 `Fg`（POST {content}）
+    postComment: (appId, content) => call(`/gallery/${encodeURIComponent(appId)}/comments`, { method: "POST", body: { content } }),
     announcements: () => call("/announcements/active"),
     announcementSurface: () => call("/announcements/surface"),
 

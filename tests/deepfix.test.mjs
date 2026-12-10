@@ -328,7 +328,7 @@ test("store 读取缓存：未命中不缓存空、写入后 mtime/size 变化�
 // ---------------------------------------------------------------- M7：写工具重试守卫
 
 test("buildTools：写工具只有 authRejected（可证明未执行）才刷新重跑；读工具照旧", async () => {
-  const original = TOOL_DEFINITIONS.vibex_app_action.execute
+  const original = TOOL_DEFINITIONS.app_action.execute
   let calls = 0
   let refreshCalls = 0
   const counter = () => {
@@ -337,24 +337,24 @@ test("buildTools：写工具只有 authRejected（可证明未执行）才刷新
   }
   try {
     // 1) 无 authRejected 的 auth 失败：写工具不重跑（可能已执行）
-    TOOL_DEFINITIONS.vibex_app_action.execute = async () => {
+    TOOL_DEFINITIONS.app_action.execute = async () => {
       counter()
       return { ok: false, reason: "auth", error: "412 TOKEN_INVALID" }
     }
     let tools = buildTools({ refreshWebToken: async () => { refreshCalls += 1; return { ok: true, token: "fresh" } } })
-    const first = await tools.vibex_app_action.execute({ appId: "app-1", action: "delete", confirm: true }, {})
+    const first = await tools.app_action.execute({ appId: "app-1", action: "delete", confirm: true }, {})
     assert.equal(first.ok, false)
     assert.equal(calls, 1, "写工具无 authRejected 时不能重跑")
     assert.equal(refreshCalls, 0)
 
     // 2) authRejected=true：鉴权层拒绝、未执行 → 允许一次刷新重跑
     calls = 0
-    TOOL_DEFINITIONS.vibex_app_action.execute = async () => {
+    TOOL_DEFINITIONS.app_action.execute = async () => {
       const round = counter()
       return round === 1 ? { ok: false, reason: "auth", authRejected: true, error: "412 TOKEN_INVALID" } : { ok: true, retried: true }
     }
     tools = buildTools({ refreshWebToken: async () => { refreshCalls += 1; return { ok: true, token: "fresh" } } })
-    const second = await tools.vibex_app_action.execute({ appId: "app-1", action: "start" }, {})
+    const second = await tools.app_action.execute({ appId: "app-1", action: "start" }, {})
     assert.equal(second.ok, true)
     assert.equal(second.retried, true)
     assert.equal(calls, 2)
@@ -387,7 +387,7 @@ test("buildTools：写工具只有 authRejected（可证明未执行）才刷新
       TOOL_DEFINITIONS.account.execute = accountOriginal
     }
   } finally {
-    TOOL_DEFINITIONS.vibex_app_action.execute = original
+    TOOL_DEFINITIONS.app_action.execute = original
   }
 })
 

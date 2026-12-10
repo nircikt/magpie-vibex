@@ -4,7 +4,8 @@ import { readFileSync, statSync } from "node:fs"
 
 const HIT_TTL_MS = 30_000
 const MISS_TTL_MS = 5_000
-const cache = new Map()
+// 挂 globalThis（参照 ws-bridge）：网关与 GUI 双份加载共享同一份读缓存，不再各读各的盘。
+const cache = (globalThis.__magpieVibexJsonCache ??= new Map())
 
 export function readJsonCached(path) {
   const now = Date.now()

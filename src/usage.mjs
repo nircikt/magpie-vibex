@@ -1,12 +1,14 @@
-import { UC } from "./context.mjs"
-import { num, request, str } from "./http.mjs"
+import { API, UC } from "./context.mjs"
+import { isVibexAuthFailure, num, request, str } from "./http.mjs"
 import { vibexHeaders } from "./auth.mjs"
-import { API } from "./context.mjs"
+import { accountSession } from "./store.mjs"
 
 // 额度卡片：只有拿到 VibeX 网页令牌才有数据（RunningHub API Key 本身查不到配额）。
 // 两条铁律：厂商报了 used 就原样给；没报额度就省略 used，绝不填 0。
+// 缓存/单飞挂 globalThis：网关与 GUI 双份加载共享（D5），不再各打各的上游。
 const CACHE_TTL = 60_000
-const cache = new Map()
+const cache = (globalThis.__magpieVibexUsage ??= new Map())
+const inflight = (globalThis.__magpieVibexUsageInflight ??= new Map())
 
 function windowOf({ id, name, label, used, limit, unit, display, aside, resetAt, resetsAt }) {
   // 契约权威字段是 name/resetsAt（resetAt 宿主不认）；used 与 limit 解耦：
@@ -39,20 +41,29 @@ async function fetchPointSummary({ token, fetchImpl, signal }) {
 
 async function fetchLiteUsage({ token, fetchImpl, signal }) {
   const result = await request({ url: `${API}/me/lite-usage`, headers: vibexHeaders(token), timeoutMs: 12_000, fetchImpl, signal })
-  if (result.status === 401 || result.status === 403) return { authFail: true }
+  // 契约 §P4.3/B6：只有真 401 才 expired；403（欠费/WAF/无权）必须 kept——
+  // expired 是粘性标记，一次误判长期红卡。
+  if (result.status === 401) return { authFail: true }
+  if (result.status === 403) return { kept: true, note: "VibeX 额度接口返回 403（无权/风控），登录态保留" }
   if (!result.ok || !result.json) return null
+  // 200 也可能藏业务失效信封（412 令牌轮换等）：归一为 kept+提示，不当数据也不误标 expired。
+  if (isVibexAuthFailure(result.json)) {
+    return { kept: true, note: "VibeX 网页令牌已轮换/失效，请重新一键导入本机登录态（对话通道会自动自愈）" }
+  }
   return result.json
 }
 
 function buildWindows({ lite, points }) {
+  // ③：显式 null/空串视为「厂商未报」（Number(null)=0 会误判报了 0 → 画假 0）。
+  const reported = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))
   // /me/lite-usage 的字段可能在信封顶层，也可能在 data 里：两种都认，避免额度卡整块空白
   const liteData = lite && typeof lite === "object" && lite.data && typeof lite.data === "object" ? lite.data : lite
   const windows = []
-  if (liteData) {
+  if (liteData && !liteData.kept && !liteData.authFail) {
     const used = num(liteData.tokens_weighted)
     const limit = num(liteData.daily_token_limit_weighted)
     // 铁律：厂商没报 used（tokens_weighted 缺失）就绝不写 used=0（0=已用尽会误路由）
-    const hasUsed = Number.isFinite(Number(liteData?.tokens_weighted))
+    const hasUsed = reported(liteData?.tokens_weighted)
     const hasLimit = limit > 0
     const pct = hasUsed && hasLimit ? Number(((used / limit) * 100).toFixed(2)) : undefined
     windows.push(
@@ -72,12 +83,16 @@ function buildWindows({ lite, points }) {
     )
   }
   if (points) {
+    // 厂商没报余额就不画「0 point」（缺数省略，不编造）。
+    const hasBalance = reported(points.balancePoint)
     const balance = num(points.balancePoint)
     windows.push(
       windowOf({
         id: "vibex-points",
         label: "RunningHub 积分余额",
-        display: `${balance.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} ${str(points.balanceUnit) || "point"}`,
+        display: hasBalance
+          ? `${balance.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} ${str(points.balanceUnit) || "point"}`
+          : undefined,
         aside: points.billingVersion ? `计费版本 ${str(points.billingVersion)}` : undefined
       })
     )
@@ -85,35 +100,81 @@ function buildWindows({ lite, points }) {
   return windows
 }
 
+// 调用方取消只竞速自己的等待，不 abort 共享任务（A 取消不连带 B；共享 fetch 有内部超时兜底）。
+function raceCancel(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve({ cancelled: true })
+  return new Promise((resolve) => {
+    const onAbort = () => resolve({ cancelled: true })
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve({ error: String(error?.message ?? error) })
+      }
+    )
+  })
+}
+
 /**
- * usage(getAuth)：getAuth 给的是 magpie 账号记录。
- * 记录里 metadata.vibexToken 是本插件「网页令牌 / 一键导入」登录时存下的站点令牌。
+ * usage(getAuth, provider, {signal})：getAuth 给的是 magpie 账号记录。
+ * 记录里 metadata.vibexToken 是「网页令牌 / 一键导入」登录时存下的站点令牌；
+ * 同账号分会话里若有更新的轮换令牌，优先用它（记录可能滞后，loader/tools 已自愈）。
  */
-export function usageHook({ fetchImpl } = {}) {
-  return async (getAuth) => {
+export function usageHook({ fetchImpl, directory } = {}) {
+  return async (getAuth, _provider, { signal } = {}) => {
     const record = (await getAuth?.()) ?? {}
-    const token = str(record?.metadata?.vibexToken ?? record?.vibexToken)
+    const metadata = record?.metadata && typeof record.metadata === "object" ? record.metadata : {}
+    let token = str(metadata.vibexToken ?? record?.vibexToken)
     if (!token) {
       return { plan: "RunningHub API Key", windows: [] }
     }
+    const userId = str(metadata.userId)
+    const { session } = accountSession(directory, { webToken: token, userId })
+    if (str(session.webToken)) token = str(session.webToken)
+    if (signal?.aborted) return { plan: "VibeX", windows: [], error: "已取消" }
     const now = Date.now()
     const cached = cache.get(token)
     if (cached && cached.expiresAt > now) return cached.value
-    const [lite, points] = await Promise.all([
-      fetchLiteUsage({ token, fetchImpl }),
-      fetchPointSummary({ token, fetchImpl })
-    ])
-    // 真 401/403 才标 expired（网络抖动/5xx 不标，让宿主下次重试）；额度卡如实告知需重登。
+    let task = inflight.get(token)
+    if (!task) {
+      task = (async () => {
+        const [lite, points] = await Promise.all([
+          fetchLiteUsage({ token, fetchImpl }),
+          fetchPointSummary({ token, fetchImpl })
+        ])
+        return { lite, points }
+      })().finally(() => inflight.delete(token))
+      inflight.set(token, task)
+    }
+    const fetched = await raceCancel(task, signal)
+    if (fetched?.cancelled) return { plan: "VibeX", windows: [], error: "已取消" }
+    const lite = fetched?.lite
+    const points = fetched?.points
+    // 真 401 才标 expired（网络抖动/5xx 不标，让宿主下次重试）；额度卡如实告知需重登。
     if (lite?.authFail) {
-      const value = { plan: "VibeX", windows: [], signIn: "expired", error: "VibeX 网页���录态已过期，请重新一键导入本机登录态" }
+      const value = { plan: "VibeX", windows: [], signIn: "expired", error: "VibeX 网页登录态已过期，请重新一键导入本机登录态" }
+      cache.set(token, { value, expiresAt: now + 5_000 })
+      return value
+    }
+    if (lite?.kept) {
+      const value = { plan: "VibeX", windows: [], signIn: "kept", error: str(lite.note) }
       cache.set(token, { value, expiresAt: now + 5_000 })
       return value
     }
     const value = {
-      plan: str(record?.metadata?.plan) || (points?.billingVersion ? `RH ${str(points.billingVersion)}` : "VibeX"),
+      plan: str(metadata.plan) || (points?.billingVersion ? `RH ${str(points.billingVersion)}` : "VibeX"),
       windows: buildWindows({ lite, points })
     }
     cache.set(token, { value, expiresAt: now + (lite || points ? CACHE_TTL : 5_000) })
+    while (cache.size > 64) {
+      const oldest = cache.keys().next().value
+      cache.delete(oldest)
+    }
     return value
   }
 }

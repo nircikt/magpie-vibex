@@ -4,9 +4,9 @@
 //   输出 claude_event(stream_event/content_block_delta/text_delta)，结束认 result（done 不是结束）。
 // 铁律：token 绝不进日志/返回值；WebSocketImpl 可注入供测试。
 
-import { API, WEB_ORIGIN } from "./context.mjs"
-import { vibexHeaders } from "./auth.mjs"
-import { describeError, num, request, str } from "./http.mjs"
+import { API, FREE_QUOTA_HINT, WEB_ORIGIN } from "./context.mjs"
+import { decodeJwt, vibexHeaders } from "./auth.mjs"
+import { describeError, num, numMs, request, str } from "./http.mjs"
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -14,13 +14,16 @@ const WS_BASE = `${WEB_ORIGIN.replace(/^http/u, "ws")}/app-ws`
 const CWD = "/workspace/app"
 const PING_INTERVAL_MS = 20_000
 const SESSION_SETTLE_MS = 1_200
-// H4：空闲看门狗 45s（只在真实 text delta 到达时续期）；首字节看门狗 stream 120s / 非流 20s；
-// M8：app 回合锁 busy 等待自己的独立上限（到点如实 429，不无限排队）。
-const IDLE_TIMEOUT_MS = 45_000
+// H4：空闲看门狗 60s（只在真实 text delta 到达时续期）；首字节看门狗 stream/非流都 120s——
+// 免费慢模型（qwen-3.8-max/doubao/glm）首个真实 token 实测 15-85s，非流式 20s 会误杀健康请求。
+// M8：app 回合锁 busy 等待自己的独立上限（到点如实 503+kept，不无限排队）。
+const IDLE_TIMEOUT_MS = 60_000
 const FIRST_BYTE_STREAM_MS = 120_000
-const FIRST_BYTE_NONSTREAM_MS = 20_000
+const FIRST_BYTE_NONSTREAM_MS = 120_000
 const BUSY_WAIT_CAP_MS = 30_000
-const FREE_QUOTA_HINT = "今日免费额度已用完，明天 0 点重置或切 pro 档"
+
+// 账号键：userId（JWT sub）优先——令牌按 epoch 轮换也不碎片化缓存/连接池；解不出才用 token 尾 24 位。
+const accountKeyOf = (token) => str(decodeJwt(str(token))?.sub) || str(token).slice(-24)
 
 /**
  * GET /vc/api/apps 取第一个 app，组装 init_root 需要的 meta。
@@ -140,7 +143,22 @@ export async function createDefaultApp({ token, fetchImpl, signal } = {}) {
     fetchImpl,
     signal
   })
-  return { ok: true, appId: str(app.app_id) }
+  // 返回新 app 自己的 meta（host_ip/host_ports 是新容器的，绝不能借第一个 app 的——P2）。
+  return {
+    ok: true,
+    appId: str(app.app_id),
+    meta: {
+      app_id: str(app.app_id),
+      name: str(app.name),
+      app_type: str(app.app_type),
+      image: str(app.image),
+      host_ip: str(app.host_ip),
+      host_ports: app.host_ports && typeof app.host_ports === "object" ? app.host_ports : {},
+      created_at: str(app.created_at),
+      pocketbase_url: str(app.pocketbase_url),
+      running: str(app.status_cached || app.status) === "running"
+    }
+  }
 }
 
 // OpenAI 风格 content：字符串或 [{type:"text",text}] 数组，其他块（图片等）忽略。
@@ -272,7 +290,15 @@ const connectionPool = (globalThis.__magpieVibexPool ??= new Map())
 const lastSwitch = (globalThis.__magpieVibexLastSwitch ??= new Map())
 const metaCache = (globalThis.__magpieVibexMetaCache ??= new Map())
 const freeGates = (globalThis.__magpieVibexFreeGates ??= new Map())
-const poolKey = (token, meta) => `${str(meta?.app_id)}:${str(token).slice(-24)}`
+const poolKey = (token, meta) => `${str(meta?.app_id)}:${accountKeyOf(token)}`
+
+// metaCache/lastSwitch 容量封顶：账号键再多也不无限长（Map 迭代 = 插入序，淘汰最旧）。
+function capMap(map, max = 64) {
+  while (map.size > max) {
+    const oldest = map.keys().next().value
+    map.delete(oldest)
+  }
+}
 
 function evictPoolEntry(entry) {
   if (!entry) return
@@ -339,6 +365,7 @@ async function runOnce({
   busyWaitMs,
   onDelta,
   onPromptSent,
+  onUpstreamError,
   WebSocketImpl,
   fetchImpl,
   reuse
@@ -353,12 +380,13 @@ async function runOnce({
 
   if (providerId) {
     // 同 app 同模型 60s 内不重复 PATCH（省一次 RTT + 一个失败面）；模型变了或过期才切。
-    const switchKey = `${str(meta.app_id)}:${str(token).slice(-24)}`
+    const switchKey = `${str(meta.app_id)}:${accountKeyOf(token)}`
     const last = lastSwitch.get(switchKey)
     if (!(last && last.providerId === providerId && Date.now() - last.at < 60_000)) {
       const switched = await switchCodingModel({ token, appId: meta.app_id, providerId, fetchImpl, signal })
       if (!switched.ok) return { ok: false, error: switched.error, reason: switched.reason || "switch" }
       lastSwitch.set(switchKey, { providerId, at: Date.now() })
+      capMap(lastSwitch)
     }
     if (signal?.aborted) return { ok: false, error: "已取消", reason: "aborted" }
   }
@@ -375,6 +403,9 @@ async function runOnce({
     let reused = null
     let sawDelta = false
     let deltaText = ""
+    // 全回合累计文本：一回合可能有多条 assistant 文本消息（工具调用前后各一段），
+    // message_start 只重置「当前消息」的 deltaText，绝不重置回合累计（否则兜底补发会重复吐字）。
+    let turnText = ""
     let assistantText = ""
     let lastAssistantText = ""
     // 回合边界：只收「本轮 message_start 之后、text 块打开期间」的 delta。
@@ -393,11 +424,13 @@ async function runOnce({
     let busyTimer = null
     let busySince = 0
     let cancelling = false
-    // H4 看门狗：首字节（stream 120s / 非流 20s）→ 首个真实 delta 后换成空闲看门狗（真实 delta 才续期，
-    // keepalive/ping 不算）；总时长另设硬上限（宿主 options.timeoutMs 经 num 读入）。
-    const idleMs = num(idleTimeoutMs, IDLE_TIMEOUT_MS)
-    const firstByteLimitMs = num(firstByteMs, typeof onDelta === "function" ? FIRST_BYTE_STREAM_MS : FIRST_BYTE_NONSTREAM_MS)
-    const busyCapMs = num(busyWaitMs, BUSY_WAIT_CAP_MS)
+    // cancel 收尾期间服务端的回应（如 "nothing to cancel"）绝不能盖掉真实超时/取消原因（P1 竞态）。
+    let cancelPending = null
+    // H4 看门狗：首字节（stream/非流都 120s）→ 首个真实 delta 后换成空闲看门狗（真实 delta 才续期，
+    // keepalive/ping 不算）；总时长另设硬上限（宿主 options.timeoutMs 经 numMs 读入，0/空串回落默认）。
+    const idleMs = numMs(idleTimeoutMs, IDLE_TIMEOUT_MS)
+    const firstByteLimitMs = numMs(firstByteMs, typeof onDelta === "function" ? FIRST_BYTE_STREAM_MS : FIRST_BYTE_NONSTREAM_MS)
+    const busyCapMs = numMs(busyWaitMs, BUSY_WAIT_CAP_MS)
     let idleTimer = null
     let firstByteTimer = null
 
@@ -440,6 +473,9 @@ async function runOnce({
 
     function finish(value) {
       if (settled) return
+      // cancel 已发出：只认 cancelOut 自己的收尾结果（或真实成功），
+      // 服务端对 cancel 的报错/迟到的错误帧一律忽略——否则 "nothing to cancel" 会盖掉超时真因变 502。
+      if (cancelling && value !== cancelPending && !(value && value.ok)) return
       settled = true
       // 失败结果带上「本轮是否已吐过 delta / prompt 是否已发出」：供外层回退判断——
       // 已吐过不能整条重跑（重复全文）；prompt 已发出后连接掉了也不能重跑（服务端可能已执行 = 双扣费，H5）。
@@ -467,11 +503,23 @@ async function runOnce({
     function cancelOut(error, reason) {
       if (settled || cancelling) return
       cancelling = true
+      cancelPending = { ok: false, error, reason }
       send({ type: "cancel" })
       // 留 400ms 让服务端真正处理 cancel 再关连接：立刻 close 会让上一轮继续跑，
-      // 下一条请求撞 app 回合锁（SOURCE_TURN_RUNNING）。
-      const t = setTimeout(() => finish({ ok: false, error, reason }), 400)
+      // 下一条请求撞 app 回合锁（SOURCE_TURN_RUNNING）。期间服务端的 cancel 回应只作日志，不作结果。
+      const t = setTimeout(() => finish(cancelPending), 400)
       if (t.unref) t.unref()
+    }
+
+    // 上游错误一到达就通知上层（llm 的 role 宽限帧据此立即取消——N3：错误先于宽限 → 真实状态码，
+    // 绝不让桥内 busy/激活重试的 ≥3s 窗口把失败吞成 HTTP 200 假 ✓）。
+    function notifyUpstreamError(message) {
+      if (typeof onUpstreamError !== "function") return
+      try {
+        onUpstreamError(str(message))
+      } catch {
+        // 回调异常不影响主流程
+      }
     }
 
     // —— H4 看门狗：首字节 / 空闲（只在真实 text delta 时续期） ——
@@ -500,15 +548,16 @@ async function runOnce({
       // 兜底文本只认本轮 prompt 之后到达的 assistant 帧（busy 重发后旧值必须清掉）
       assistantText = ""
       lastAssistantText = ""
+      turnText = ""
+      sawDelta = false
       if (settleTimer) {
         clearTimeout(settleTimer)
         settleTimer = null
       }
       send({ type: "prompt", text: prompt, permission_mode: "dontAsk" })
       if (!sawDelta) armFirstByte() // 从 prompt 发出起算首字节窗口
-      // 通知上层「prompt 已被服务端接收」：llm 据此在短宽限后发 role 帧，
-      // 让 magpie 探测在 ~3-5s 内 ✓（不必等慢模型 15-85s 的首个 delta），
-      // 而 init/prompt 阶段的早期错误（APP_DELETING/DEPLOY_ERROR/MODEL_UNSUPPORTED）仍先于宽限到达 → 如实 ✗。
+      // 通知上层「prompt 已发出」：llm 据此在短宽限后发 role 帧。
+      // 注意这不是服务端 ack——上游早期错误（busy/模型未激活）会经 onUpstreamError 清掉宽限（N3）。
       if (typeof onPromptSent === "function") {
         try {
           onPromptSent()
@@ -519,7 +568,7 @@ async function runOnce({
     }
 
     // app 级回合锁被占用：等一会儿重发 prompt（官方客户端排队重发的等价实现）。
-    // M8：busy 等待有独立上限（默认 30s），到点如实 429（reason busy），不无限排队。
+    // M8：busy 等待有独立上限（默认 30s），到点如实 503+kept（reason busy，瞬时不判账号坏），不无限排队。
     function enterBusy() {
       if (settled || cancelling) return
       if (!busySince) busySince = Date.now()
@@ -554,7 +603,7 @@ async function runOnce({
           turnStarted = true
           textBlockOpen = false
           deltaText = ""
-          sawDelta = false
+          // sawDelta/turnText 是回合级状态：多文本消息回合不重置（否则兜底补发重复吐字、deltasEmitted 误判）。
           return
         }
         if (inner?.type === "content_block_start") {
@@ -570,6 +619,7 @@ async function runOnce({
           if (chunk && turnStarted && textBlockOpen) {
             sawDelta = true
             deltaText += chunk
+            turnText += chunk
             disarmFirstByte() // 首字节已到：换成空闲看门狗
             armIdle() // H4：真实 delta 才续期（keepalive/pong 不续）
             if (typeof onDelta === "function") {
@@ -606,6 +656,7 @@ async function runOnce({
         if (busyWaiting) return
         if (event.is_error) {
           const errText = str(event.result) || "编码会话返回错误"
+          notifyUpstreamError(errText)
           if (errText.includes("上一轮对话仍在进行中")) {
             enterBusy()
             return
@@ -615,7 +666,7 @@ async function runOnce({
         }
         finish({
           ok: true,
-          text: (sawDelta ? deltaText : lastAssistantText || assistantText).trim(),
+          text: (sawDelta ? turnText : assistantText || lastAssistantText).trim(),
           usage: event.usage ?? null,
           sessionId: str(event.session_id),
           costUsd: num(event.total_cost_usd),
@@ -642,7 +693,8 @@ async function runOnce({
       if (type === "error") {
         const message = str(frame?.message, "服务端错误")
         const code = str(frame?.code)
-        // app 级回合锁：上一轮还在跑。不报错，排队等空闲再重发（对齐官方客户端；超上限如实 429）。
+        notifyUpstreamError(code && code !== message ? `${message} (${code})` : message)
+        // app 级回合锁：上一轮还在跑。不报错，排队等空闲再重发（对齐官方客户端；超上限如实 503+kept）。
         if (code === "SOURCE_TURN_RUNNING" || code === "SOURCE_SESSION_ACTIVE" || message.includes("上一轮对话仍在进行中")) {
           enterBusy()
           return
@@ -703,7 +755,7 @@ async function runOnce({
         // 复用模式：连接已握手、ping 在跳，直接发 prompt（回合边界由 message_start/content_block framing 保证）
         ws = reused.ws
         pingTimer = reused.pingTimer
-        timeoutTimer = setTimeout(() => cancelOut("超时", "timeout"), num(timeoutMs, 120_000))
+        timeoutTimer = setTimeout(() => cancelOut("超时", "timeout"), numMs(timeoutMs, 120_000))
         if (timeoutTimer.unref) timeoutTimer.unref()
         armFirstByte()
         if (signal) {
@@ -732,7 +784,7 @@ async function runOnce({
       return
     }
 
-    timeoutTimer = setTimeout(() => cancelOut("超时", "timeout"), num(timeoutMs, 120_000))
+    timeoutTimer = setTimeout(() => cancelOut("超时", "timeout"), numMs(timeoutMs, 120_000))
     if (timeoutTimer.unref) timeoutTimer.unref()
     armFirstByte() // H4：连接建立即起首字节看门狗（握手挂死也能收口）
     pingTimer = setInterval(() => send({ type: "ping" }), PING_INTERVAL_MS)
@@ -756,7 +808,7 @@ async function runOnce({
  * 返回形状与 runCodingPrompt 一致。
  */
 // M8：免费通道同账号串行闸门（app 回合锁是 1/app，插件侧再抢并发只会撞 SOURCE_TURN_RUNNING）。
-// 排队超时 → 429（reason busy），由调用方如实返回；闸门挂 globalThis，网关/GUI 双份加载共享。
+// 排队超时 → 503+kept（reason busy），由调用方如实返回；闸门挂 globalThis，网关/GUI 双份加载共享。
 async function acquireFreeGate(gateKey, waitMs) {
   let gate = freeGates.get(gateKey)
   if (!gate) {
@@ -802,6 +854,24 @@ async function resolveAppMeta({ token, fetchImpl, signal }) {
   }
   return fetched
 }
+// 按需建 app 的单飞锁（跨模块实例共享）：并发探测全忙时只建一个，绝不 check-then-act 各建各的超上限。
+// 共享任务不继承首个调用者的 signal——A 取消不连带 B；创建本身有 request 内部超时兜底。
+const appCreateInflight = (globalThis.__magpieVibexAppCreate ??= new Map())
+async function createPooledApp({ token, fetchImpl, key }) {
+  let task = appCreateInflight.get(key)
+  if (!task) {
+    task = (async () => {
+      const created = await createDefaultApp({ token, fetchImpl })
+      if (!created.ok) return null
+      const listed = await fetchAppMetas({ token, fetchImpl })
+      const fresh = listed.ok ? listed.metas.find((m) => str(m.app_id) === created.appId) : null
+      return fresh || (str(created.meta?.host_ip) ? created.meta : null)
+    })().finally(() => appCreateInflight.delete(key))
+    appCreateInflight.set(key, task)
+  }
+  return await task
+}
+
 export async function codingChat({
   token,
   messages,
@@ -815,11 +885,12 @@ export async function codingChat({
   gateWaitMs,
   onDelta,
   onPromptSent,
+  onUpstreamError,
   WebSocketImpl,
   fetchImpl
 } = {}) {
   let appMeta = meta
-  const key = str(token).slice(-24)
+  const key = accountKeyOf(token)
   if (!appMeta || !str(appMeta.app_id)) {
     const hit = metaCache.get(key)
     if (hit && Date.now() - hit.at < META_TTL_MS) {
@@ -829,6 +900,7 @@ export async function codingChat({
       if (!fetched.ok) return { ok: false, error: fetched.error, reason: fetched.reason || "meta" }
       appMeta = fetched.meta
       metaCache.set(key, { meta: appMeta, at: Date.now() })
+      capMap(metaCache)
     }
   }
   const prompt = flattenMessages(messages)
@@ -840,27 +912,33 @@ export async function codingChat({
   if (!metas) {
     const listed = await fetchAppMetas({ token, fetchImpl, signal })
     metas = listed.ok ? listed.metas.slice() : []
-    appPoolCache.set(key, { metas, at: Date.now() })
+    // ③：失败回落短 TTL（30s），不让一次拉取失败把并发池锁死整整 60s。
+    appPoolCache.set(key, { metas, at: listed.ok ? Date.now() : Date.now() - APP_POOL_TTL_MS + 30_000 })
   }
   if (!metas.some((m) => str(m.app_id) === str(appMeta.app_id))) metas.unshift(appMeta)
   const idle = (m) => !freeGates.get(`${str(m.app_id)}:${key}`)?.active
   let picked = metas.find(idle)
   if (!picked && metas.length < MAX_PARALLEL_APPS) {
-    const created = await createDefaultApp({ token, fetchImpl, signal })
-    if (created.ok) {
-      picked = { ...appMeta, app_id: created.appId, name: "auto-parallel", running: false }
-      metas.push(picked)
+    const createdMeta = await createPooledApp({ token, fetchImpl, key })
+    if (createdMeta) {
+      const hit = appPoolCache.get(key)
+      const base = hit && Date.now() - hit.at < APP_POOL_TTL_MS ? hit.metas.slice() : metas
+      if (!base.some((m) => str(m.app_id) === str(createdMeta.app_id))) base.push(createdMeta)
+      metas = base
       appPoolCache.set(key, { metas, at: Date.now() })
+      picked = metas.find(idle)
     }
   }
   if (!picked) picked = metas[0] || appMeta
   appMeta = picked
-  // 同 app 串行（排队上限默认 120s，覆盖 5 个并发探测排队）；到点如实 503+kept（瞬时，不标账号坏）
-  const gateKey = `${str(appMeta.app_id)}:${key}`
-  const acquired = await acquireFreeGate(gateKey, num(gateWaitMs, 120_000))
+  // heldGateKey 只释放自己真正持有的闸门（APP_DELETING 换 app 时先释放旧闸再抢新闸）。
+  let gateKey = `${str(appMeta.app_id)}:${key}`
+  let heldGateKey = null
+  const acquired = await acquireFreeGate(gateKey, numMs(gateWaitMs, 120_000))
   if (!acquired) {
     return { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
   }
+  heldGateKey = gateKey
   try {
     let result = await runCodingPrompt({
       token,
@@ -874,6 +952,7 @@ export async function codingChat({
       busyWaitMs,
       onDelta,
       onPromptSent,
+      onUpstreamError,
       WebSocketImpl,
       fetchImpl
     })
@@ -888,23 +967,34 @@ export async function codingChat({
           connectionPool.delete(poolKey(token, appMeta)) // 旧 app 的池条目作废
           evictPoolEntry(oldEntry)
         }
-        appMeta = fresh.meta
-        metaCache.set(key, { meta: appMeta, at: Date.now() })
-        result = await runCodingPrompt({
-          token,
-          meta: appMeta,
-          text: prompt,
-          providerId,
-          signal,
-          timeoutMs,
-          idleTimeoutMs,
-          firstByteMs,
-          busyWaitMs,
-          onDelta,
-          onPromptSent,
-          WebSocketImpl,
-          fetchImpl
-        })
+        releaseFreeGate(heldGateKey)
+        heldGateKey = null
+        gateKey = `${str(fresh.meta.app_id)}:${key}`
+        const reacquired = await acquireFreeGate(gateKey, numMs(gateWaitMs, 120_000))
+        if (!reacquired) {
+          result = { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
+        } else {
+          heldGateKey = gateKey
+          appMeta = fresh.meta
+          metaCache.set(key, { meta: appMeta, at: Date.now() })
+          capMap(metaCache)
+          result = await runCodingPrompt({
+            token,
+            meta: appMeta,
+            text: prompt,
+            providerId,
+            signal,
+            timeoutMs,
+            idleTimeoutMs,
+            firstByteMs,
+            busyWaitMs,
+            onDelta,
+            onPromptSent,
+            onUpstreamError,
+            WebSocketImpl,
+            fetchImpl
+          })
+        }
       } else if (!fresh.ok) {
         result = { ok: false, error: fresh.error, reason: fresh.reason || "meta" }
       }
@@ -927,13 +1017,14 @@ export async function codingChat({
         busyWaitMs,
         onDelta,
         onPromptSent,
+        onUpstreamError,
         WebSocketImpl,
         fetchImpl
       })
     }
     return result
   } finally {
-    releaseFreeGate(gateKey)
+    if (heldGateKey) releaseFreeGate(heldGateKey)
   }
 }
 
@@ -948,6 +1039,7 @@ export const poolInternals = {
   evictPoolEntry,
   acquireFreeGate,
   releaseFreeGate,
+  accountKeyOf,
   POOL_MAX,
   POOL_TTL_MS
 }

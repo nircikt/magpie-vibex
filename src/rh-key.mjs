@@ -71,7 +71,8 @@ export async function createConsumerKey(token, { fetchImpl, signal, timeoutMs = 
     signal
   })
   const json = result.json ?? {}
-  const key = str(json.data)
+  // data 可能是字符串（完整 key）或对象（{apiKey}）：str(对象) 得 "[object Object]" 会压掉对象兜底。
+  const key = typeof json.data === "string" ? json.data.trim() : str(json.data?.apiKey)
   if (Number(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "create" }
   if (Number(json.code) === 301) return { ok: false, exists: true, error: "个人 API Key 已存在（接口只返回掩码）；要拿完整 key 需重置（action=reset，旧 key 会失效）" }
   return { ok: false, error: str(json.msg) || "创建 API Key 失败", status: result.status }
@@ -88,7 +89,7 @@ export async function resetOpenapiKey(token, { fetchImpl, signal, timeoutMs = 20
     signal
   })
   const json = result.json ?? {}
-  const key = str(json.data) || str(json.data?.apiKey)
+  const key = typeof json.data === "string" ? json.data.trim() : str(json.data?.apiKey)
   if (Number(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "reset" }
   return { ok: false, error: str(json.msg) || "重置 API Key 失败", status: result.status }
 }

@@ -77,6 +77,8 @@ class FakeWS {
           event: { type: "assistant", message: { content: [{ type: "text", text: "兜底" }] } }
         })
         this.emit(resultEvent)
+      } else if (FakeWS.script === "multimsg") {
+        this.runMultiMsgScript()
       } else if (FakeWS.script === "quota") {
         this.emit({ type: "error", message: "FREE_LLM_QUOTA_EXCEEDED: daily free quota used up" })
       } else if (FakeWS.script === "error") {
@@ -114,6 +116,19 @@ class FakeWS {
     this.readyState = 3
     this.closed = true
     setTimeout(() => this.onclose && this.onclose({ code: 1000 }), 0)
+  }
+
+  // 一个回合里两条 assistant 文本消息（两次 message_start）：turnText 必须跨消息累计。
+  runMultiMsgScript() {
+    const msg = (text) => {
+      this.emit({ type: "claude_event", event: { type: "stream_event", event: { type: "message_start" } } })
+      this.emit({ type: "claude_event", event: { type: "stream_event", event: { type: "content_block_start", content_block: { type: "text" } } } })
+      this.emit(deltaEvent(text))
+      this.emit({ type: "claude_event", event: { type: "stream_event", event: { type: "content_block_stop" } } })
+    }
+    msg("第一段")
+    msg("第二段")
+    this.emit(resultEvent)
   }
 }
 
@@ -167,6 +182,22 @@ test("assistant 兜底：没有任何 delta 时用 assistant.message.content 文
   const result = await runCodingPrompt({ token: TOKEN, meta: META, text: "hi", timeoutMs: 5000, WebSocketImpl: FakeWS })
   assert.equal(result.ok, true)
   assert.equal(result.text, "兜底")
+})
+
+test("多文本消息回合：turnText 跨 message_start 累计，不重置不重复（兜底补发只补尾巴）", async () => {
+  FakeWS.reset("multimsg")
+  const deltas = []
+  const result = await runCodingPrompt({
+    token: TOKEN,
+    meta: META,
+    text: "hi",
+    timeoutMs: 5000,
+    onDelta: (chunk) => deltas.push(chunk),
+    WebSocketImpl: FakeWS
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.text, "第一段第二段")
+  assert.deepEqual(deltas, ["第一段", "第二段"])
 })
 
 test("error 帧：FREE_LLM_QUOTA_EXCEEDED 原样透传并带额度 hint", async () => {

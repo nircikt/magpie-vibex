@@ -6,16 +6,16 @@
 
 | 站点功能 | 插件覆盖 | 说明 |
 |---|---|---|
-| 项目管理（建/删/启/切模型） | `vibex_app_create` / `vibex_app_action` / `vibex_apps` | app_type：web / mini_program / custom；删除=容器+镜像+代码+数据，需 confirm |
-| 项目详情/能力/检查点 | `vibex_app_detail` / `vibex_capabilities` | 检查点可对照回滚；回滚本身未封装（`POST /apps/{id}/rollback`） |
-| 源码 | `vibex_app_source` | 只读（tree/file）；写文件、上传、下载 zip 未封装 |
-| 发布 | `vibex_publish` | 策略/就绪度/slug 建议+检查；执行发布（`POST /apps/{id}/publish`）未封装 |
-| 灵感广场 | `vibex_gallery` | 匿名全量 3765 条，插件本地过滤排序（服务端忽略过滤参数，实测） |
-| 活动/公告 | `vibex_activities` | announcements active/surface + 官方推荐位 + 标题匹配 |
-| 收藏/评论 | `vibex_favorites` / `vibex_comments` | add/remove + list；评论只读 |
-| 创作者数据 | `vibex_stats` | 收益（pv/激励/加价分成）+ 创作者资料；改资料/徽章未封装 |
-| 图像/视频任务 | `vibex_generate` | RunningHub OpenAPI v2 submit/query |
-| AI 编码对话（WS）、小程序发布链路、Agent/渠道/Skills、markup 定价、Remix、附件、内存升级 | **未封装** | 编码对话走 `/app-ws/{app_id}/ws`；其余请在 VibeX 网页操作 |
+| 项目管理（建/删/启/切模型/回滚/二创） | `app_create` / `app_action` / `apps` | app_type：web / mini_program / custom；删除=容器+镜像+代码+数据，需 confirm；rollback 要 commit（`app_detail` 查检查点）；remix 以他人项目为模板建新项目 |
+| 项目详情/能力/检查点 | `app_detail` / `capabilities` | capabilities action=set 可保存项目能力（PUT，需 expectedConfigRevision 乐观锁） |
+| 源码 | `app_source` | 只读（tree/file）；写文件、上传、下载 zip 未封装（zip 下载需二进制传输层支持，backlog） |
+| 发布 | `publish` | 策略/就绪度/slug 建议+检查；执行发布（`POST /apps/{id}/publish`）未封装（安全审查两段式，backlog） |
+| 灵感广场 | `gallery` | 匿名全量 3765 条，插件本地过滤排序（服务端忽略过滤参数，实测） |
+| 活动/公告 | `activities` | announcements active/surface + 官方推荐位 + 标题匹配 |
+| 收藏/评论 | `favorites` / `comments` | 收藏 add（PUT+source:gallery）/remove/list；评论 list + post（发评论） |
+| 创作者数据 | `stats` | 收益（pv/激励/加价分成）+ 创作者资料；改资料/徽章未封装 |
+| 图像/视频/音频/3D 任务 | `generate` | RunningHub OpenAPI v2 submit/query 通用通道：注册表 546 端点含 43 音频（MiniMax/豆包/Qwen3-TTS 等）与 48 3D，无专用工具 |
+| AI 编码对话（WS）、小程序发布链路、Agent/渠道/Skills、markup 定价、附件、内存升级 | **部分/未封装** | 编码对话已封装为 free-* 免费模型（`/app-ws/{app_id}/ws`）；其余请在 VibeX 网页操作 |
 
 ## 灵感广场枚举（n=3765，实测统计）
 
