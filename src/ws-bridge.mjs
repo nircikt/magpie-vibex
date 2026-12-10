@@ -48,7 +48,8 @@ export async function fetchAppMeta({ token, fetchImpl, signal } = {}) {
       app_type: str(app.app_type),
       image: str(app.image),
       host_ip: str(app.host_ip),
-      host_ports: Array.isArray(app.host_ports) ? app.host_ports : [],
+      // 服务端要的是「容器端口 -> 宿主端口」的对象映射（实测缺了/给数组都报 meta.host_ports required）
+      host_ports: app.host_ports && typeof app.host_ports === "object" ? app.host_ports : {},
       created_at: str(app.created_at),
       pocketbase_url: str(app.pocketbase_url)
     }
@@ -171,6 +172,12 @@ export async function runCodingPrompt({
     let sawDelta = false
     let deltaText = ""
     let assistantText = ""
+    let lastAssistantText = ""
+    // 回合边界：只收「本轮 message_start 之后、text 块打开期间」的 delta。
+    // 实测服务端会把上一回合的整段回答作为游离 delta 重放（无 content_block_start  framing），
+    // 不按块过滤就会把旧答案拼在新答案前面（「好的2」「2我是你的建站小助手…」）。
+    let turnStarted = false
+    let textBlockOpen = false
     let sessionRequested = false
     let promptSent = false
     let settleTimer = null
@@ -229,9 +236,24 @@ export async function runCodingPrompt({
       const type = str(event?.type)
       if (type === "stream_event") {
         const inner = event.event
+        if (inner?.type === "message_start") {
+          turnStarted = true
+          textBlockOpen = false
+          deltaText = ""
+          sawDelta = false
+          return
+        }
+        if (inner?.type === "content_block_start") {
+          if (turnStarted && inner.content_block?.type === "text") textBlockOpen = true
+          return
+        }
+        if (inner?.type === "content_block_stop") {
+          textBlockOpen = false
+          return
+        }
         if (inner?.type === "content_block_delta" && inner.delta?.type === "text_delta") {
           const chunk = str(inner.delta.text)
-          if (chunk) {
+          if (chunk && turnStarted && textBlockOpen) {
             sawDelta = true
             deltaText += chunk
             if (typeof onDelta === "function") {
@@ -248,9 +270,12 @@ export async function runCodingPrompt({
       if (type === "assistant") {
         const parts = event.message?.content
         if (Array.isArray(parts)) {
-          for (const part of parts) {
-            if (part?.type === "text" && typeof part.text === "string") assistantText += part.text
-          }
+          const text = parts
+            .filter((part) => part?.type === "text" && typeof part.text === "string")
+            .map((part) => part.text)
+            .join("")
+          assistantText += text
+          if (text) lastAssistantText = text
         }
         return
       }
@@ -261,7 +286,7 @@ export async function runCodingPrompt({
         }
         finish({
           ok: true,
-          text: sawDelta ? deltaText : assistantText,
+          text: (sawDelta ? deltaText : lastAssistantText || assistantText).trim(),
           usage: event.usage ?? null,
           sessionId: str(event.session_id),
           costUsd: num(event.total_cost_usd),

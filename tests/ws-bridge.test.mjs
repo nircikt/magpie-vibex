@@ -10,7 +10,7 @@ const META = {
   app_type: "web",
   image: "img:1",
   host_ip: "10.1.2.3",
-  host_ports: [{ host: 8080, container: 80 }],
+  host_ports: { "80": 8080 },
   created_at: "2026-12-01T00:00:00Z",
   pocketbase_url: "https://pb.example"
 }
@@ -73,8 +73,14 @@ class FakeWS {
         this.emit({ type: "history_user", text: "旧问题" })
         this.emit({ type: "history_end" })
         this.emit({ type: "done" }) // done 不是本轮结束标志
+        // 实测：服务端会把上一回合整段回答作为游离 delta 重放（无块 framing），必须丢弃
+        this.emit(deltaEvent("上一回合的旧答案"))
+        this.emit({ type: "claude_event", event: { type: "stream_event", event: { type: "message_start" } } })
+        this.emit({ type: "claude_event", event: { type: "stream_event", event: { type: "content_block_start", content_block: { type: "thinking" } } } })
+        this.emit({ type: "claude_event", event: { type: "stream_event", event: { type: "content_block_start", content_block: { type: "text" } } } })
         this.emit(deltaEvent("可"))
         this.emit(deltaEvent("用"))
+        this.emit({ type: "claude_event", event: { type: "stream_event", event: { type: "content_block_stop" } } })
         this.emit(resultEvent)
       } else if (FakeWS.script === "assistant") {
         this.emit({
