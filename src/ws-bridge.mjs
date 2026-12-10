@@ -137,7 +137,39 @@ export function flattenMessages(messages) {
  * 成功 { ok:true, text, usage, sessionId, costUsd, durationMs }；
  * 失败 { ok:false, error, reason, hint? }。
  */
-export async function runCodingPrompt({
+export async function runCodingPrompt(options = {}) {
+  const first = await runOnce(options)
+  // 连接复用被服务端掐掉（closed/network）时，整条回退到全新连接再试一次
+  if (!first.ok && (first.reason === "closed" || first.reason === "network") && options.reuse !== false && typeof options.WebSocketImpl !== "function") {
+    return await runOnce({ ...options, reuse: false })
+  }
+  return first
+}
+
+// —— 连接池：把跑完一轮的健康 WS 留着复用，省掉 TLS+init_root+new_session 的 ~3-5 秒 ——
+const POOL_TTL_MS = 4 * 60_000
+const connectionPool = new Map()
+const poolKey = (token, meta) => `${str(meta?.app_id)}:${str(token).slice(-24)}`
+
+function takePooled(token, meta) {
+  const key = poolKey(token, meta)
+  const entry = connectionPool.get(key)
+  if (!entry) return null
+  connectionPool.delete(key)
+  const stale = Date.now() - entry.bornAt > POOL_TTL_MS || entry.ws?.readyState !== 1
+  if (stale) {
+    clearInterval(entry.pingTimer)
+    try {
+      if (entry.ws?.readyState !== 3) entry.ws.close()
+    } catch {
+      // 已断开
+    }
+    return null
+  }
+  return entry
+}
+
+async function runOnce({
   token,
   meta,
   text,
@@ -146,8 +178,11 @@ export async function runCodingPrompt({
   timeoutMs = 120_000,
   onDelta,
   WebSocketImpl,
-  fetchImpl
+  fetchImpl,
+  reuse
 } = {}) {
+  // 测试注入假 WebSocket 时不启用连接池，保持用例确定性
+  const poolable = Boolean(reuse) && typeof WebSocketImpl !== "function"
   if (!str(meta?.app_id)) return { ok: false, error: "meta.app_id is required", reason: "meta" }
   if (!str(meta?.host_ip)) return { ok: false, error: "meta.host_ip required (non-empty string)", reason: "meta" }
   const prompt = str(text)
@@ -169,6 +204,7 @@ export async function runCodingPrompt({
   return await new Promise((resolve) => {
     let ws = null
     let settled = false
+    let reused = null
     let sawDelta = false
     let deltaText = ""
     let assistantText = ""
@@ -186,23 +222,38 @@ export async function runCodingPrompt({
 
     const onAbort = () => cancelOut("已取消", "aborted")
 
-    function cleanup() {
-      if (settleTimer) clearTimeout(settleTimer)
-      if (pingTimer) clearInterval(pingTimer)
-      if (timeoutTimer) clearTimeout(timeoutTimer)
-      settleTimer = pingTimer = timeoutTimer = null
+    function cleanup({ keepOpen = false } = {}) {
+      if (settleTimer) {
+        clearTimeout(settleTimer)
+        settleTimer = null
+      }
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+      if (!keepOpen && pingTimer) {
+        clearInterval(pingTimer)
+        pingTimer = null
+      }
       if (signal && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", onAbort)
-      try {
-        if (ws && ws.readyState !== 3) ws.close()
-      } catch {
-        // close 失败不影响结果
+      if (!keepOpen) {
+        try {
+          if (ws && ws.readyState !== 3) ws.close()
+        } catch {
+          // close 失败不影响结果
+        }
       }
     }
 
     function finish(value) {
       if (settled) return
       settled = true
-      cleanup()
+      // 复用连接且本轮成功：把连接连 ping 一起放回池子，供下一轮直接发 prompt
+      const keepOpen = Boolean(poolable && reused && value?.ok && ws && ws.readyState === 1)
+      cleanup({ keepOpen })
+      if (keepOpen) {
+        connectionPool.set(poolKey(token, meta), { ws, pingTimer, bornAt: Date.now() })
+      }
       resolve(value)
     }
 
@@ -324,7 +375,49 @@ export async function runCodingPrompt({
       // pong / history_start / history_user / history_end / done：忽略。done 不是本轮结束标志。
     }
 
+    function attachHandlers() {
+      ws.onmessage = (event) => {
+        let frame = null
+        try {
+          const raw = typeof event?.data === "string" ? event.data : String(event?.data ?? "")
+          frame = JSON.parse(raw)
+        } catch {
+          return
+        }
+        handleFrame(frame)
+      }
+      ws.onerror = (event) => {
+        finish({ ok: false, error: `WebSocket 错误：${str(event?.message, "连接失败")}`, reason: "network" })
+      }
+      ws.onclose = (event) => {
+        finish({ ok: false, error: `连接已关闭（code ${num(event?.code, 0)}）`, reason: "closed" })
+      }
+    }
+
+    if (poolable) reused = takePooled(token, meta)
+
     try {
+      if (reused) {
+        // 复用模式：连接已握手、ping 在跳，直接发 prompt（回合边界由 message_start/content_block framing 保证）
+        ws = reused.ws
+        pingTimer = reused.pingTimer
+        timeoutTimer = setTimeout(() => cancelOut("超时", "timeout"), num(timeoutMs, 120_000))
+        if (timeoutTimer.unref) timeoutTimer.unref()
+        if (signal) {
+          if (signal.aborted) {
+            cancelOut("已取消", "aborted")
+            return
+          }
+          signal.addEventListener("abort", onAbort, { once: true })
+        }
+        attachHandlers()
+        // 复用连接也必须 new_session：跳过会让智能体带着上一轮会话状态答非所问（实测复现）
+        sessionRequested = true
+        send({ type: "new_session" })
+        settleTimer = setTimeout(sendPrompt, SESSION_SETTLE_MS)
+        if (settleTimer.unref) settleTimer.unref()
+        return
+      }
       ws = new WS(url, {
         headers: {
           Cookie: `Rh-Accesstoken=${str(token)}`,
@@ -347,25 +440,9 @@ export async function runCodingPrompt({
       }
       signal.addEventListener("abort", onAbort, { once: true })
     }
-
+    attachHandlers()
     ws.onopen = () => {
       send({ type: "init_root", cwd: CWD, meta })
-    }
-    ws.onmessage = (event) => {
-      let frame = null
-      try {
-        const raw = typeof event?.data === "string" ? event.data : String(event?.data ?? "")
-        frame = JSON.parse(raw)
-      } catch {
-        return
-      }
-      handleFrame(frame)
-    }
-    ws.onerror = (event) => {
-      finish({ ok: false, error: `WebSocket 错误：${str(event?.message, "连接失败")}`, reason: "network" })
-    }
-    ws.onclose = (event) => {
-      finish({ ok: false, error: `连接已关闭（code ${num(event?.code, 0)}）`, reason: "closed" })
     }
   })
 }
@@ -374,6 +451,8 @@ export async function runCodingPrompt({
  * loader 入口：meta 缺省时先 fetchAppMeta；messages 拍平后走 runCodingPrompt。
  * 返回形状与 runCodingPrompt 一致。
  */
+const META_TTL_MS = 5 * 60_000
+const metaCache = new Map()
 export async function codingChat({
   token,
   messages,
@@ -387,9 +466,16 @@ export async function codingChat({
 } = {}) {
   let appMeta = meta
   if (!appMeta || !str(appMeta.app_id)) {
-    const fetched = await fetchAppMeta({ token, fetchImpl, signal })
-    if (!fetched.ok) return { ok: false, error: fetched.error, reason: fetched.reason || "meta" }
-    appMeta = fetched.meta
+    const key = str(token).slice(-24)
+    const hit = metaCache.get(key)
+    if (hit && Date.now() - hit.at < META_TTL_MS) {
+      appMeta = hit.meta
+    } else {
+      const fetched = await fetchAppMeta({ token, fetchImpl, signal })
+      if (!fetched.ok) return { ok: false, error: fetched.error, reason: fetched.reason || "meta" }
+      appMeta = fetched.meta
+      metaCache.set(key, { meta: appMeta, at: Date.now() })
+    }
   }
   const prompt = flattenMessages(messages)
   if (!prompt) return { ok: false, error: "messages 里没有可用的文本内容", reason: "input" }

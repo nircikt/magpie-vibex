@@ -275,7 +275,7 @@ function sseResponse(chunks) {
 }
 
 /** 免费编码通道：app-ws → OpenAI 响应（流式/非流式都支持） */
-async function freeChatResponse({ model, body, init, webToken, fetchImpl, freshWebToken, bridge = codingChat }) {
+function freeChatResponse({ model, body, init, webToken, fetchImpl, freshWebToken, bridge = codingChat }) {
   const entry = FREE_CODING_MODELS.find((item) => item.id === model)
   const providerId = entry?.upstreamProviderId ?? model
   const id = `chatcmpl-vibex-${Date.now().toString(36)}`
@@ -287,36 +287,90 @@ async function freeChatResponse({ model, body, init, webToken, fetchImpl, freshW
   if (!token) {
     return jsonResponse(401, { error: { message: "免费编码模型需要 VibeX 网页登录态：请先登录（一键导入本机登录态）。", code: "vibex_not_logged_in" } })
   }
-  let result = await bridge({
-    token,
-    messages: Array.isArray(body.messages) ? body.messages : [],
-    providerId,
-    signal: init.signal,
-    fetchImpl,
-    timeoutMs: 180_000
-  })
-  if (!result.ok && /412|TOKEN_INVALID|令牌/u.test(String(result.error))) {
-    const refreshed = await freshWebToken?.(token)
-    if (refreshed) {
-      result = await bridge({ token: refreshed, messages: body.messages ?? [], providerId, signal: init.signal, fetchImpl, timeoutMs: 180_000 })
-    }
-  }
-  if (!result.ok) {
-    return jsonResponse(result.reason === "quota" ? 429 : 502, {
+  const messages = Array.isArray(body.messages) ? body.messages : []
+  const runOnce = (tok, onDelta) =>
+    bridge({ token: tok, messages, providerId, signal: init.signal, fetchImpl, timeoutMs: 180_000, onDelta })
+
+  const quotaHintResult = (result) =>
+    jsonResponse(result.reason === "quota" ? 429 : 502, {
       error: { message: str(result.error) || "VibeX 免费通道调用失败", type: "vibex_free_channel_error", code: result.code ?? null }
     })
+
+  // 412 轮换重试：只在还没有吐出任何 delta 前做，避免流里重复内容
+  const runWithRefresh = async (onDelta, onRetry) => {
+    let result = await runOnce(token, onDelta)
+    if (!result.ok && /412|TOKEN_INVALID|令牌/u.test(String(result.error))) {
+      const refreshed = await freshWebToken?.(token)
+      if (refreshed) {
+        onRetry?.()
+        result = await runOnce(refreshed, onDelta)
+      }
+    }
+    return result
   }
-  const text = str(result.text)
-  if (body.stream === true) {
-    const created = Math.floor(Date.now() / 1000)
-    const chunk = (delta, finish = null) => ({
-      id,
-      object: "chat.completion.chunk",
-      created,
-      model,
-      choices: [{ index: 0, delta, finish_reason: finish }]
-    })
-    return sseResponse([chunk({ role: "assistant", content: text }), chunk({}, "stop")])
+
+  if (body.stream !== true) {
+    return (async () => {
+      const result = await runWithRefresh(null, null)
+      if (!result.ok) return quotaHintResult(result)
+      return jsonResponse(200, completionPayload({ id, model, text: str(result.text), usage: result.usage }))
+    })()
   }
-  return jsonResponse(200, completionPayload({ id, model, text, usage: result.usage }))
+
+  // 流式：立即返回 SSE，delta 一到就推（首包秒回，不再等整段生成完）
+  const encoder = new TextEncoder()
+  const created = Math.floor(Date.now() / 1000)
+  const chunk = (delta, finish = null, extra = {}) =>
+    encoder.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`)
+  const stream = new ReadableStream({
+    start(controller) {
+      let open = true
+      let pushedBuffer = ""
+      const push = (data) => {
+        if (open) controller.enqueue(data)
+      }
+      const close = () => {
+        if (open) {
+          open = false
+          try {
+            controller.close()
+          } catch {
+            // 已关闭
+          }
+        }
+      }
+      push(chunk({ role: "assistant", content: "" }))
+      ;(async () => {
+        try {
+          const onDelta = (piece) => {
+            pushedBuffer += str(piece)
+            push(chunk({ content: str(piece) }))
+          }
+          const result = await runWithRefresh(onDelta, () => {
+            if (pushedBuffer) {
+              pushedBuffer = ""
+              push(chunk({ content: "" }))
+            }
+          })
+          if (!result.ok) {
+            push(encoder.encode(`data: ${JSON.stringify({ error: { message: str(result.error) || "VibeX 免费通道调用失败", type: "vibex_free_channel_error", code: result.code ?? null } })}\n\n`))
+          } else {
+            const finalText = str(result.text)
+            // 兜底路径（没有任何 delta）或补齐漏掉的尾巴
+            if (finalText && !finalText.startsWith(pushedBuffer)) push(chunk({ content: finalText }))
+            else if (finalText.length > pushedBuffer.length) push(chunk({ content: finalText.slice(pushedBuffer.length) }))
+            push(chunk({}, "stop", { usage: openAiUsage(result.usage) }))
+            push(encoder.encode(`data: [DONE]\n\n`))
+          }
+        } catch (error) {
+          push(encoder.encode(`data: ${JSON.stringify({ error: { message: str(error?.message, String(error)), type: "vibex_free_channel_error" } })}\n\n`))
+        }
+        close()
+      })()
+    }
+  })
+  return new Response(stream, {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" }
+  })
 }

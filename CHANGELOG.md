@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 1.1.1 — 2026-12-10
+
+针对 `magpie provider test`（23 秒超时）「连接不上」的实测修复：
+
+- **免费模型排序**：把实测最快的 free-deepseek-v4.1-flash（~13s）排到 provider.models 第一位——探测超时的直接原因（原第一位 free-qwen-3.8-flash-next 实测 27s）。
+- **真流式首包**：`stream:true` 不再等整段生成完才吐一个 chunk，delta 到一条推一条（实测首包 9.2s），末尾补 `usage` 与 `[DONE]`；中途失败吐 OpenAI 风格 error 帧；412 刷新重试只在尚未吐 delta 时进行。
+- **连接池（仅生产）**：健康 WS 连同 ping 放回池子复用（TTL 4 分钟），下轮省 TLS+init_root 握手，实测同进程第二次调用 ~24s → 12-16s；复用连接仍发 `new_session`（跳过会带上一轮会话状态答非所问）；closed/network 整条回退全新连接重试一次。测试注入假 WebSocket 时池子关闭，用例不受影响。
+- **meta 缓存**：`fetchAppMeta` 按 token 缓存 5 分钟。
+- 顺带发现并记录：编码智能体对无营养问题的回答是服务端行为（同 prompt 全新连接也能答「别难为我啦」），与连接池无关。
+
 ## 1.1.0 — 2026-12-10
 
 已实现并装机，代码已推 GitHub（commit e5a5e13）。以下均为 2026-12-10 实测口径。
