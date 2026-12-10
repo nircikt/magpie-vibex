@@ -222,6 +222,10 @@ async function runOnce({
     let settleTimer = null
     let pingTimer = null
     let timeoutTimer = null
+    // 服务端 app 级回合锁：上一轮还在跑时 prompt 会被拒（SOURCE_TURN_RUNNING / SOURCE_SESSION_ACTIVE，
+    // 文案「上一轮对话仍在进行中」）。官方客户端的做法是排队等 source_turn_ready/done 再重发，这里照做。
+    let busyWaiting = false
+    let busyTimer = null
 
     const onAbort = () => cancelOut("已取消", "aborted")
 
@@ -229,6 +233,10 @@ async function runOnce({
       if (settleTimer) {
         clearTimeout(settleTimer)
         settleTimer = null
+      }
+      if (busyTimer) {
+        clearTimeout(busyTimer)
+        busyTimer = null
       }
       if (timeoutTimer) {
         clearTimeout(timeoutTimer)
@@ -284,6 +292,19 @@ async function runOnce({
       send({ type: "prompt", text: prompt, permission_mode: "dontAsk" })
     }
 
+    // app 级回合锁被占用：等一会儿重发 prompt（官方客户端排队重发的等价实现）
+    function retryPromptSoon(delayMs) {
+      if (busyTimer) clearTimeout(busyTimer)
+      busyTimer = setTimeout(() => {
+        busyTimer = null
+        if (settled) return
+        busyWaiting = false
+        promptSent = false
+        sendPrompt()
+      }, delayMs)
+      if (busyTimer.unref) busyTimer.unref()
+    }
+
     function handleEvent(event) {
       // 历史回放阶段也可能带 claude_event，prompt 发出前一律不收，防历史混进输出。
       if (!promptSent) return
@@ -335,7 +356,13 @@ async function runOnce({
       }
       if (type === "result") {
         if (event.is_error) {
-          finish({ ok: false, error: str(event.result) || "编码会话返回错误", reason: "result" })
+          const errText = str(event.result) || "编码会话返回错误"
+          if (errText.includes("上一轮对话仍在进行中")) {
+            busyWaiting = true
+            retryPromptSoon(2_500)
+            return
+          }
+          finish({ ok: false, error: errText, reason: "result" })
           return
         }
         finish({
@@ -366,9 +393,29 @@ async function runOnce({
       }
       if (type === "error") {
         const message = str(frame?.message, "服务端错误")
+        const code = str(frame?.code)
+        // app 级回合锁：上一轮还在跑。不报错，排队等空闲再重发（对齐官方客户端）。
+        if (code === "SOURCE_TURN_RUNNING" || code === "SOURCE_SESSION_ACTIVE" || message.includes("上一轮对话仍在进行中")) {
+          busyWaiting = true
+          retryPromptSoon(2_500)
+          return
+        }
         const value = { ok: false, error: message, reason: "server" }
         if (message.includes("FREE_LLM")) value.hint = FREE_QUOTA_HINT
         finish(value)
+        return
+      }
+      if (type === "source_turn_ready" || (type === "done" && busyWaiting)) {
+        // 上一轮结束、app 空闲：立即重发本轮 prompt
+        if (busyWaiting && !settled) {
+          busyWaiting = false
+          if (busyTimer) {
+            clearTimeout(busyTimer)
+            busyTimer = null
+          }
+          promptSent = false
+          sendPrompt()
+        }
         return
       }
       if (type === "claude_event") {

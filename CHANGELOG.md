@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 1.1.3 — 2026-12-10
+
+- **修「上一轮对话仍在进行中」红条**（GUI 逐模型测试可见 `free-qwen-3.8-max 通过 OpenAI 协议没有响应：200 · 上一轮对话仍在进行中`）：上游 app 有**回合级锁**——上一轮还在生成时，下一条 prompt 会被 `SOURCE_TURN_RUNNING` / `SOURCE_SESSION_ACTIVE` 拒绝。旧版直接把这句当错误返回（GUI 显示红 ✗）；1.1.3 对齐官方网页客户端行为：**不报错，排队等待，每 2.5s 重发 prompt，收到 `source_turn_ready`/`done` 立即补发**，直到上一轮结束本轮正常执行。同时把「超时窗口」覆盖到整个等待期（timer 全局重置逻辑见 timeoutMs）。错误帧与 `result.is_error` 两种信封都识别。测试 47/47（新增 busy 重试用例）。
+- 根因证据：反编译 vibex 网页 bundle（index-Dp9h1Cdj.js），官方客户端收到 `f_.has(code)`（SOURCE_TURN_RUNNING/SOURCE_SESSION_ACTIVE）时 `enqueueFront` 重新排队并显示「progress-source-turn-running」系统提示，等服务端 `source_turn_ready` 后重发。
+
 ## 1.1.2 — 2026-12-10
 
 - **让 `magpie provider test`（24 秒窗口）真正通过**：根因不只是排序——上游「AI 写代码」智能体对寒暄类 prompt 会生成超长回答（实测 "hi" 142 秒 → 24 秒窗口必超时）。给拍平后的 prompt 加一条「回答风格」指令（直接、简洁、别推销建站），实测 "hi" 142s → 11.1s、"1+1=?" 从拒答「别难为我啦」变成正确答案「1+1=2」。
