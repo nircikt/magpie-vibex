@@ -6,7 +6,7 @@
 
 | 层 | 是什么 | 插件里对应 | 是否需登录 |
 |---|---|---|---|
-| 编码模型（coding LLM provider） | VibeX 编辑器"AI 写代码"用的 LLM，按项目可切 | `vibex_code_models` / `vibex_app_action action=llm-provider` | 需要（未登录 401 TOKEN_MISSION，实测） |
+| 编码模型（coding LLM provider） | VibeX 编辑器"AI 写代码"用的 LLM，按项目可切 | `vibex_code_models` / `vibex_app_action action=llm-provider`；1.1.0 起其中 5 个免费档也是 provider 对话模型（`free-*`，app-ws 通道） | 需要（未登录 401 TOKEN_MISSION，实测） |
 | LLM 网关对话模型 | RunningHub OpenAI 兼容网关的聊天模型 | provider 对话模型 / `vibex_models` | 对话要 API Key（个人 key 实测可过鉴权）；目录公开 |
 | AIGC 模型 | 生图/生视频/TTS/3D 等 endpoint | `vibex_generate`（OpenAPI v2 submit/query） | 企业级-共享 API Key |
 
@@ -34,6 +34,24 @@
 
 上游 LLM 目录 30 个（均 owned_by runninghub）：Qwen 3.6~4、DeepSeek v4/v4.1（flash/pro/vision-exp）、GLM 5.2~5.4、Doubao-Seed 2.0~2.1、Kimi K3/K3.1-pro、MiniMax M2.7/M3.1/M4，含 context 与 CNY/1K 双向单价——这就是 LLM 网关 CN 目录的来源（插件 `context.mjs` 里的 30 条兜底表即 2026-12-10 实测快照）。
 
+## 免费编码模型（app-ws 通道，1.1.0 新增）
+
+5 个 `free-*` 模型在 magpie 里可直接当对话模型用（config 静态表与 provider.models 均含，模型总数 35 = 30 网关 + 5 免费）。展示名/上下文取自 `src/models.mjs`：
+
+| 模型 id | 展示名 | 倍率 | 上下文 | 上游 provider_id（站内） |
+|---|---|---|---|---|
+| free-qwen-3.8-flash-next | Free·Qwen3.8 Flash Next | 0.01× | 262144 | free-qwen-3.8-flash-next |
+| free-deepseek-v4.1-flash | Free·DeepSeek V4.1 Flash | 0.5× | 1048576 | free-deepseek-v4.1-flash |
+| free-glm-5.2 | Free·GLM 5.3 Flash | 0.5× | 1048576 | free-glm-5.2 |
+| free-qwen-3.8-max | Free·Qwen3.8 Max | 2× | 1000000 | free-qwen-3.8-max |
+| free-doubao-2.1-pro | Free·Doubao 2.1 Pro | 1× | 262144 | `"0"`（脏 id，插件已映射） |
+
+与网关模型的区别：
+
+- **计费**：free-* 吃每日免费加权额度（1400 万/日，倍率越高消耗越快），不扣钱、不需要 API Key；网关模型按量计费（余额 0 → 429 `insufficient_quota`）。额度用尽报 `FREE_LLM_QUOTA_EXCEEDED`，次日 0 点重置。
+- **通道**：free-* 不走 `llm.runninghub.cn`，由 `src/ws-bridge.mjs` 连 `wss://vibex.runninghub.cn/app-ws/<app_id>/ws`（Cookie 带 Rh-Accesstoken）驱动站内「AI 写代码」智能体：init_root（cwd=/workspace/app，meta 含 app_id/host_ip/host_ports）→ ready → new_session → prompt（permission_mode=dontAsk）→ 累加 `claude_event.stream_event.content_block_delta.text_delta` → result 收尾；ping 20s 保活、cancel 取消。loader 合成 OpenAI 兼容响应（流式/非流式）。
+- **能力位**：编码智能体而非纯对话模型——不支持 OpenAI 工具调用、不支持图片输入（能力位如实 false），回答可能带建站口吻；每次请求 new_session 后多轮 messages 拍平成一段 prompt（system 最前）；需账号下至少一个 VibeX 项目（没有先 `vibex_app_create`）。详见 KNOWN_ISSUES ⑫。
+
 ## LLM 网关对话模型
 
 - CN：`https://llm.runninghub.cn/v1`；HK：`https://llm.runninghub.ai/v1`（独立域名，不能靠 baseURL 兜）。
@@ -42,7 +60,7 @@
 ## LLM 网关对话模型：30 个全表（2026-12-10 14:25 实测 `GET https://llm.runninghub.cn/v1/models`）
 
 价格单位 CNY/1K token；`折后 = 原价 × discountRate`（`discountRate` 缺失按 1.0 计）。
-**免费口径**：网关目录里没有任何 free 模型，30 个全部按量计费；真正"免费"只有站内 `lite` 档编码模型（吃每日加权额度）。
+**免费口径**：网关目录里没有任何 free 模型，30 个全部按量计费；真正"免费"只有站内 `lite` 档编码模型（吃每日加权额度）——1.1.0 起在 magpie 里也能直接用，就是上节「免费编码模型（app-ws 通道）」的 5 个 `free-*`。
 
 | 模型 id | 上下文 | 输入原价 | 输出原价 | 折扣倍率 | 输入折后 | 输出折后 | 能力 |
 |---|---|---|---|---|---|---|---|
@@ -93,7 +111,7 @@ UC API Key 接口（主站 bundle 实测）：
 - `POST /uc/apiKey/createConsumer {}` 首次创建个人 key 返回完整 32 位 key；已存在则 301（非破坏）。插件 1.1.0 起登录后自动调用此接口拿对话 key。
 - `GET /uc/openapi/reset` 重置个人 key，返回新完整 key，**旧 key 立即失效**（破坏性；插件工具 `vibex_api_key action=reset` 需 `confirm=true`）。
 
-免费边界：用个人 key 调 `https://llm.runninghub.cn/v1/chat/completions`（model `qwen/qwen3.8-flash-next`）鉴权通过，但返回 429 `insufficient_quota`（账户积分 0、钱包余额空）。**401 `APIKEY_USER_NOT_FOUND` 的根因是拿网页 JWT 当 key，个人 key 已根除；免费额度只覆盖 VibeX 站内编码模型（lite 档，每日加权额度 1400 万，今日已用 111721 / 0.8%，倍率 0.01 / 0.5 / 0.5 / 1 / 2）；网关对话与 OpenAPI 是按量计费，要充值**（https://www.runninghub.cn/vip-rights/1 ）。共享 API Key 计费接口返回 `billingRate:6.00`（CNY），含义以官方文档为准。
+免费边界：用个人 key 调 `https://llm.runninghub.cn/v1/chat/completions`（model `qwen/qwen3.8-flash-next`）鉴权通过，但返回 429 `insufficient_quota`（账户积分 0、钱包余额空）。**401 `APIKEY_USER_NOT_FOUND` 的根因是拿网页 JWT 当 key，个人 key 已根除；免费额度只覆盖 VibeX 站内编码模型（lite 档，每日加权额度 1400 万，今日已用 111721 / 0.8%，倍率 0.01 / 0.5 / 0.5 / 1 / 2）——1.1.0 起 magpie 里的 `free-*` 5 个模型走站内 app-ws 通道吃的正是这份额度；网关对话与 OpenAPI 是按量计费，要充值**（https://www.runninghub.cn/vip-rights/1 ）。共享 API Key 计费接口返回 `billingRate:6.00`（CNY），含义以官方文档为准。
 
 ## AIGC 模型：546 个 endpoint（model-registry.public.json，public-2026-04-29）
 

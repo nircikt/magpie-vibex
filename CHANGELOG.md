@@ -2,13 +2,17 @@
 
 ## 1.1.0 — 2026-12-10
 
-unreleased（代码实现中；本条按 2026-12-10 实测事实先行记录口径）。
+已实现并装机，代码已推 GitHub（commit e5a5e13）。以下均为 2026-12-10 实测口径。
 
+- **免费编码通道（ws-bridge）**：新增 `src/ws-bridge.mjs`，连 `wss://vibex.runninghub.cn/app-ws/<app_id>/ws`（Cookie 带 Rh-Accesstoken）驱动站内「AI 写代码」智能体回答，吃每日免费加权额度（1400 万/日），不扣钱。协议：init_root（cwd=/workspace/app，meta 含 app_id/host_ip/host_ports）→ ready → new_session → prompt（permission_mode=dontAsk）→ 累加 `claude_event.stream_event.content_block_delta.text_delta` → result 收尾；ping 20s 保活、cancel 取消。
+- **free-\* 免费对话模型 5 个**：free-qwen-3.8-flash-next（0.01×）、free-deepseek-v4.1-flash（0.5×）、free-glm-5.2（0.5×）、free-qwen-3.8-max（2×）、free-doubao-2.1-pro（1×，站内上游 provider_id 是脏 id `"0"`，已映射）。模型总数 **35 = 30 网关 + 5 免费**（config 静态表与 provider.models 一致）。限制：编码智能体而非纯对话模型（可能带建站口吻）、不支持 OpenAI 工具调用/图片输入（能力位如实 false）、每次请求 new_session 后多轮 messages 拍平成一段 prompt（system 最前）、需账号下至少一个项目、额度用尽报 FREE_LLM_QUOTA_EXCEEDED。
+- **loader**：free-* → WS 桥合成 OpenAI 兼容响应（流式/非流式都支持）；网关模型只有网页令牌时自动 `createConsumer` 换个人 key（非破坏）；412 轮换自动从本机浏览器取最新 www 域令牌刷新。
 - 登录后自动 `POST /uc/apiKey/createConsumer {}` 获取个人对话 API Key（非破坏：首次创建返回完整 32 位 key，已存在则 301、不动现有 key）。根除拿网页 JWT 当 key 调网关的 401 `APIKEY_USER_NOT_FOUND`（个人 key 实测过网关鉴权；余额为 0 时上游返回 429 `insufficient_quota`，免费额度不覆盖网关对话）。
 - 新工具 `vibex_api_key`（工具总数 16 → 17）：`status`（查掩码状态，`POST /uc/apiKey/get {type:"SHARED"}` 只回 `xxxx****xxxx`）、`create`（createConsumer）、`reset`（`GET /uc/openapi/reset`，破坏性：旧 key 立即失效，需 `confirm=true`）。
 - 站点工具遇 412 `TOKEN_INVALID` 自动从本机浏览器 Local Storage 读最新 www 域（`https://www.runninghub.cn`）`Rh-Accesstoken` 并重试一次。背景：网页令牌按 epoch 轮换，实测 14:25 可用的 token 14:38 起全部 412；www 域令牌在 vibex `/vc/api` 与 www `/uc/*` 上均有效（capabilities / llm-providers / lite-usage 全 200）。
 - 插件自有会话缓存文件 `vibex-session.json`：刷新到的最新令牌等会话态存这里，**不写 magpie 的 `plugin-auth.json`**，避免宿主内存态回写风险。
-- 文档：`docs/KNOWN_ISSUES.md` 标题改「已知限制（1.1.0）」，新增 ⑨ epoch 轮换 412、⑩ 个人 API Key 方案（get 永远只回掩码、丢失只能 reset）、⑪ 429 insufficient_quota（免费额度只覆盖站内 lite 档编码模型；共享 key 接口返回 `billingRate:6.00`，含义以官方文档为准；充值 https://www.runninghub.cn/vip-rights/1 ）。README / MODELS.md 同步实测口径。
+- 测试：`node --test` **46/46 全绿**（auth 5 + llm 5 + tools 9 + refresh 15 + ws-bridge 12）；`node scripts/check.mjs` 通过（静态模型 35 / 工具 17）。免费通道实测：发「只回复两个字：可用」→ 文本"可用"、usage.output_tokens=168、result.subtype=success。
+- 文档：`docs/KNOWN_ISSUES.md` 标题改「已知限制（1.1.0）」，新增 ⑨ epoch 轮换 412、⑩ 个人 API Key 方案（get 永远只回掩码、丢失只能 reset）、⑪ 429 insufficient_quota（免费额度只覆盖站内 lite 档编码模型；共享 key 接口返回 `billingRate:6.00`，含义以官方文档为准；充值 https://www.runninghub.cn/vip-rights/1 ）、⑫ 免费编码通道的限制。README 补免费编码模型节与快速开始免费对话入口；MODELS.md 新增「免费编码模型（app-ws 通道）」表。
 
 ## 1.0.1 — 2026-12-10
 

@@ -69,4 +69,12 @@
 - **实测证据**：2026-12-10 用个人 key 调 `https://llm.runninghub.cn/v1/chat/completions`（model `qwen/qwen3.8-flash-next`）返回 429 `insufficient_quota`；账户积分 0、钱包余额空。免费额度明细：每日加权额度 1400 万（今日已用 111721，0.8%），只覆盖 VibeX 站内 `lite` 档编码模型（倍率 0.01 / 0.5 / 0.5 / 1 / 2）。共享 API Key 计费接口返回 `billingRate:6.00`（CNY），含义以官方文档为准。
 - **根因**：免费额度只覆盖站内 lite 档编码模型；LLM 网关对话与 OpenAPI 是按量计费，账户无余额即 429。
 - **修复**：非插件缺陷，插件侧无修复；错误原样透传并提示充值。
-- **绕行**：充值 https://www.runninghub.cn/vip-rights/1 ；或继续用站内 lite 档编码模型（免费额度内）。
+- **绕行**：充值 https://www.runninghub.cn/vip-rights/1 ；或继续用站内 lite 档编码模型（免费额度内，1.1.0 起 magpie 里直接选 `free-*` 即可）。
+
+## ⑫ 免费编码通道（free-*）是编码智能体，不是纯对话模型
+
+- **现象**：`free-*` 5 个免费模型走站内 app-ws 通道（`src/ws-bridge.mjs`），由「AI 写代码」智能体回答：回复可能带建站口吻；不支持 OpenAI 工具调用、不支持图片输入；需要账号下至少一个 VibeX 项目；每日免费加权额度（1400 万）用完报 `FREE_LLM_QUOTA_EXCEEDED`。
+- **实测证据**：2026-12-10 发「只回复两个字：可用」→ 返回文本"可用"、`usage.output_tokens=168`、`result.subtype=success`（智能体内部消耗远大于可见文本，免费额度按内部用量加权扣）。测试 46/46 全绿（含 ws-bridge 12 条，覆盖 FREE_LLM_QUOTA_EXCEEDED 透传）。
+- **根因**：通道驱动的是站内编码智能体（init_root → new_session → prompt permission_mode=dontAsk），自带建站上下文与系统开销；每次请求 new_session 后把多轮 messages 拍平成一段 prompt（system 最前），没有服务端会话记忆，也没有 OpenAI 工具调用/视觉输入协议。
+- **修复**：插件如实标注能力位（tools/vision=false）；无项目时提示先 `vibex_app_create` 建一个；`FREE_LLM_QUOTA_EXCEEDED` 原样透传并附提示「今日免费额度已用完，明天 0 点重置或切 pro 档」。
+- **绕行**：要纯对话/工具调用/图片输入 → 用网关模型（按量计费，需 API Key + 余额）；介意建站口吻 → 在 system prompt 里约束回答风格；额度用尽 → 等次日 0 点重置，或充值走网关/pro 档。

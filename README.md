@@ -1,11 +1,11 @@
 # VibeX（RunningHub）for magpie
 
-一句话：一个 magpie 插件封装 VibeX（RunningHub 出品的 AI 应用构建器，https://vibex.runninghub.cn/）的全部站点功能 + RunningHub LLM 网关对话模型 + RunningHub OpenAPI 图像/视频任务——登录一次，卡片里就能选模型、管项目、逛广场、跑生图生视频。
+一句话：一个 magpie 插件封装 VibeX（RunningHub 出品的 AI 应用构建器，https://vibex.runninghub.cn/）的全部站点功能 + RunningHub LLM 网关对话模型 + 免费编码对话通道（free-*，吃每日免费额度）+ RunningHub OpenAPI 图像/视频任务——登录一次，卡片里就能免费聊天、选模型、管项目、逛广场、跑生图生视频。
 
 ![截图占位](docs/images/screenshot.png)
 <!-- TODO: 截图：magpie 卡片（登录/额度）+ 一条 vibex_gallery 工具调用结果 -->
 
-- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.0.0）
+- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.1.0）
 - 前置条件：Node ≥ 20；同一账号在 VibeX 网页登录过一次最方便
 
 ## 功能矩阵
@@ -23,7 +23,7 @@
 
 令牌自动刷新（1.1.0）：网页令牌按 epoch 轮换，浏览器刷新会话后旧令牌一律 412 `TOKEN_INVALID`（实测 14:25 可用 → 14:38 全 412）。站点工具遇 412 会自动从本机浏览器 Local Storage 读最新 www 域（`https://www.runninghub.cn`）`Rh-Accesstoken` 并重试一次——www 域令牌在 vibex `/vc/api` 与 www `/uc/*` 上都有效（实测）。刷新到的会话态存插件自有缓存 `vibex-session.json`，不写 magpie 的 `plugin-auth.json`。
 
-### provider 对话模型（RunningHub LLM 网关，OpenAI 兼容）
+### provider 对话模型（35 个 = 30 网关 + 5 免费编码，OpenAI 兼容）
 
 | 项 | 说明 |
 |---|---|
@@ -31,7 +31,29 @@
 | HK 网关 | `https://llm.runninghub.ai/v1`，插件 options 里 `region: "hk"` 切换 |
 | 目录来源 | 运行时拉 `/v1/models`（成功缓存 10 分钟，失败短缓存 30 秒并回落到 30 条静态兜底表），能力位（vision/tools/reasoning/context/价格）全部来自目录 |
 | 对话要求 | **API Key**：个人 API Key 实测能过网关鉴权（`createConsumer` 首次免费拿完整 32 位 key）；企业级-共享是另一种计费模式（接口返回 `billingRate:6.00`，含义以官方文档为准）。免费额度不覆盖网关对话——余额为 0 时 429 `insufficient_quota`，需充值。loader 只透传流式/非流式请求，不读 body；错误由上游状态码表达 |
-| 凭据判定 | JWT 形状（三段点分 base64url）当网页令牌、其余当 API Key；三种 chat key 来源优先级：插件 options `rhApiKey` > 本机环境变量 `RH_API_KEY` 等 > 登录时粘的 key |
+| 凭据判定 | JWT 形状（三段点分 base64url）当网页令牌、其余当 API Key；三种 chat key 来源优先级：插件 options `rhApiKey` > 本机环境变量 `RH_API_KEY` 等 > 登录时粘的 key。1.1.0 起网关模型只有网页令牌时自动 `createConsumer` 换个人 key（非破坏） |
+
+### 免费编码模型（free-*，5 个，1.1.0 新增）
+
+模型 id 以 `free-` 开头的 5 个模型**不走付费 LLM 网关**，走 VibeX 站内「AI 写代码」通道，吃每日免费加权额度（1400 万/日），不扣钱、不需要 API Key：
+
+| 模型 id | 展示名 | 倍率 | 上下文 |
+|---|---|---|---|
+| `free-qwen-3.8-flash-next` | Free·Qwen3.8 Flash Next | 0.01× | 262144 |
+| `free-deepseek-v4.1-flash` | Free·DeepSeek V4.1 Flash | 0.5× | 1048576 |
+| `free-glm-5.2` | Free·GLM 5.3 Flash | 0.5× | 1048576 |
+| `free-qwen-3.8-max` | Free·Qwen3.8 Max | 2× | 1000000 |
+| `free-doubao-2.1-pro` | Free·Doubao 2.1 Pro | 1× | 262144 |
+
+（`free-doubao-2.1-pro` 的站内上游 provider_id 是脏 id `"0"`，插件已做映射；其余 4 个上游 provider_id 与模型 id 相同。）
+
+通道原理：`src/ws-bridge.mjs` 连 `wss://vibex.runninghub.cn/app-ws/<app_id>/ws`（Cookie 带 Rh-Accesstoken），驱动站内「AI 写代码」智能体回答。协议：`init_root`（cwd=/workspace/app，meta 含 app_id/host_ip/host_ports）→ `ready` → `new_session` → `prompt`（permission_mode=dontAsk）→ 累加 `claude_event.stream_event.content_block_delta.text_delta` → `result` 收尾；ping 20 秒保活、cancel 取消。loader 把这条 WS 通道合成 OpenAI 兼容响应，流式/非流式都支持。
+
+限制（详见 docs/KNOWN_ISSUES.md ⑫）：
+- 这是**编码智能体**而非纯对话模型：回答可能带建站口吻；**不支持 OpenAI 工具调用、不支持图片输入**（能力位如实标 false）。
+- 每次请求 `new_session` 后把多轮 messages 拍平成一段 prompt（system 最前），没有服务端会话记忆。
+- 需要账号下**至少一个 VibeX 项目**（没有就先用 `vibex_app_create` 建一个）。
+- 每日免费额度用完报 `FREE_LLM_QUOTA_EXCEEDED`（次日 0 点重置）。
 
 ### 额度卡片（usage）
 
@@ -64,7 +86,7 @@
 | `vibex_generate` | RunningHub OpenAPI v2 图像/视频任务：submit→query | `action`(submit/query)、`endpoint`、`input`、`taskId`；需 API Key |
 | `vibex_api_key` | 个人对话 API Key 管理（1.1.0 新增）：status 查状态（get 只回掩码 `xxxx****xxxx`）、create 首次创建返回完整 key（已存在则 301）、reset 重置返回新 key 且**旧 key 立即失效** | `action`(status/create/reset)、`confirm`(reset 必须 true) |
 
-注意：**项目内 AI 编码对话未封装**（VibeX 网页通过 WebSocket `/app-ws/{app_id}/ws` 发起 prompt 与源码编辑，插件未实现这条通道）——请在 VibeX 网页里用自然语言让 AI 写代码，插件负责建项目、看源码、切模型、发布、回收数据。
+注意：1.1.0 已把站内编码 WS 通道（`/app-ws/{app_id}/ws`）封装为 **free-* 免费对话模型**（见上节）；但完整的建站/源码编辑工作流仍建议在 VibeX 网页操作——插件负责建项目、看源码（`vibex_app_source`）、切模型、发布、回收数据。
 
 ## 快速开始
 
@@ -82,13 +104,15 @@ magpie provider on vibex
 
 想边聊边管站点：先走 1（拿网页令牌），再粘一把 API Key 并登录一次补齐 `chatReady`；或在插件 options 里常驻 `rhApiKey`。
 
+**免费对话**：登录后直接选 `free-deepseek-v4.1-flash`（或任一 `free-*` 模型）就能免费对话——走站内编码通道，吃每日免费加权额度，不扣钱、不需要 API Key；账号下需至少一个项目（没有就先 `vibex_app_create` 建一个）。
+
 ## 常见问题
 
 **FREE_PROJECT_LIMIT_REACHED**：免费档项目数到顶（站点默认上限 10 个，CONTRACT.md §5.2）。先删/发布一个旧项目，或升级会员。`vibex_app_create` 命中时会给提示。
 
 **APIKEY_USER_NOT_FOUND**：拿网页令牌（JWT）调 LLM 网关对话接口时网关的报错——根因是把 JWT 当 API Key。解决：用个人 API Key（1.1.0 登录后自动获取，或 `vibex_api_key action=create`），企业级-共享 key 也可（另一种计费模式）。key 丢了只能 `vibex_api_key action=reset confirm=true` 重置（旧 key 立即失效；get 接口永远只回掩码）。
 
-**429 insufficient_quota**：个人 key 鉴权通过但账户积分 0、钱包余额空（2026-12-10 实测）。免费额度（每日加权 1400 万）只覆盖 VibeX 站内 lite 档编码模型；网关对话/OpenAPI 按量计费，充值 https://www.runninghub.cn/vip-rights/1 。
+**429 insufficient_quota**：个人 key 鉴权通过但账户积分 0、钱包余额空（2026-12-10 实测）。免费额度（每日加权 1400 万）只覆盖 VibeX 站内 lite 档编码模型——1.1.0 起 magpie 里的 `free-*` 5 个模型走的正是这条免费通道；网关对话/OpenAPI 按量计费，充值 https://www.runninghub.cn/vip-rights/1 ，或改用 `free-*` 免费对话。
 
 **TOKEN_MISSION / TOKEN_INVALID**（CONTRACT.md §5.1）：`{"code":403,"msg":"TOKEN_MISSION"}` = 未登录（站点跳 SSO、不清 token）；`{"code":412,"msg":"TOKEN_INVALID"}` = token 失效（前端清 token 后跳 SSO）。网页令牌按 epoch 轮换，浏览器刷新会话即让旧令牌 412（KNOWN_ISSUES ⑨）。**1.1.0 起站点工具遇 412 自动从本机浏览器取最新 www 域令牌并重试一次**；重试仍失败才提示重新登录。网页令牌本身还带 JWT `exp`，过期（含 60 秒余量）会在导入时就拒绝。
 
@@ -96,7 +120,9 @@ magpie provider on vibex
 
 **vibex_generate 401**：API Key 无效或没有模型 API 权限。个人 API Key 实测能过网关鉴权（对话路径）；企业级-共享是另一种计费模式（`billingRate:6.00`）。OpenAPI 任务按量计费，余额不足报 429。
 
-**项目里让 AI 写代码**：插件未封装编码对话（走 WS），请在 VibeX 网页操作；插件可配合用 `vibex_app_source` 读结果。
+**项目里让 AI 写代码**：1.1.0 起 `free-*` 模型对话就是由站内编码智能体回答的（app-ws 通道）；完整建站/源码编辑请在 VibeX 网页操作，插件可配合用 `vibex_app_source` 读结果。
+
+**FREE_LLM_QUOTA_EXCEEDED**：`free-*` 免费通道的每日加权额度（1400 万）用完。次日 0 点重置；急用可充值走网关模型或站内 pro 档。
 
 ## 逆向依据（关键端点与证据出处）
 
