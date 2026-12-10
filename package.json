@@ -1,6 +1,6 @@
 {
   "name": "magpie-vibex",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "VibeX (RunningHub) for magpie: RunningHub LLM models, one-click site login, and every VibeX site function as tools",
   "type": "module",
   "main": "./index.mjs",
@@ -50,3 +50,4 @@
     "check": "node scripts/check.mjs"
   }
 }
+

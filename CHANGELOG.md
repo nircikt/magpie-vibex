@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.0.1 — 2026-12-10
+
+文档与实测数据更新（代码行为不变）。
+
+- `docs/MODELS.md`：补 30 个网关对话模型全表（上下文 / 输入输出原价 / `discountRate` 折扣倍率 / 折后价 / 能力位），并写明免费口径——网关无 free 模型，免费只有站内 `lite` 档编码模型（倍率 0.01 / 0.5 / 0.5 / 1 / 2）。附「把 24 个补齐到 30 个」的 `magpie provider models vibex +…` 命令。
+- `docs/KNOWN_ISSUES.md`：新增 ⑥ 新装插件 provider 卡片需重启 magpie 才注册（含重启前后 124→125 条目、pluginLeft 39→39 的无掉号实测）、⑦ api 型登录不能用管道喂值（CLI 只读交互终端）、⑧ 编码模型目录存在脏 id `"0"` / `"2"`（原样透传）。
+- 本机实测：`node --test` 18/18 通过，`node scripts/check.mjs` 通过（静态模型 30 / 工具 16 / 登录方式 4）；真账号 account / activities / gallery 联调 ok，今日加权额度 111721 / 14000000（0.8%）。
+
 ## 1.0.0 — 2026-12-10
 
 首发。

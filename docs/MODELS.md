@@ -39,6 +39,52 @@
 - CN：`https://llm.runninghub.cn/v1`；HK：`https://llm.runninghub.ai/v1`（独立域名，不能靠 baseURL 兜）。
 - 目录 `/v1/models` 公开（实测 200）；**对话必须企业级-共享 API Key**，网页令牌调网关实测 `APIKEY_USER_NOT_FOUND`。
 
+## LLM 网关对话模型：30 个全表（2026-12-10 14:25 实测 `GET https://llm.runninghub.cn/v1/models`）
+
+价格单位 CNY/1K token；`折后 = 原价 × discountRate`（`discountRate` 缺失按 1.0 计）。
+**免费口径**：网关目录里没有任何 free 模型，30 个全部按量计费；真正"免费"只有站内 `lite` 档编码模型（吃每日加权额度）。
+
+| 模型 id | 上下文 | 输入原价 | 输出原价 | 折扣倍率 | 输入折后 | 输出折后 | 能力 |
+|---|---|---|---|---|---|---|---|
+| qwen/qwen3.8-flash-next | 262144 | 0.0008 | 0.0027 | 1.0 | 0.0008 | 0.0027 | 工具+视觉+推理 |
+| qwen/qwen4-35b-a3b | 1048576 | 0.0004 | 0.0024 | 1.0 | 0.0004 | 0.0024 | 工具+视觉+推理 |
+| deepseek/deepseek-v4.1-flash | 1048576 | 0.002 | 0.008 | 0.6 | 0.0012 | 0.0048 | 工具+视觉+推理 |
+| deepseek/deepseek-v4-flash-vision-exp | 262144 | 0.002 | 0.008 | 1.0 | 0.002 | 0.008 | 工具+视觉 |
+| deepseek/deepseek-v4-pro | 1048576 | 0.009 | 0.027 | 0.6 | 0.0054 | 0.0162 | 工具 |
+| deepseek/deepseek-v4-flash | 1048576 | 0.003 | 0.009 | 0.6 | 0.0018 | 0.0054 | 工具 |
+| glm/glm-5.4 | 1048576 | 0.008 | 0.028 | 0.9 | 0.0072 | 0.0252 | 工具+视觉+推理 |
+| glm/glm-5.3 | 1048576 | 0.008 | 0.028 | 0.8 | 0.0064 | 0.0224 | 工具+推理 |
+| glm/glm-5.3-flash | 1048576 | 0.00102 | 0.0034 | 0.8 | 0.000816 | 0.00272 | 工具+视觉+推理 |
+| glm/glm-5.2 | 1000000 | 0.008 | 0.028 | 0.65 | 0.0052 | 0.0182 | 工具 |
+| qwen/qwen3.8-max | 1000000 | 0.012 | 0.036 | 1.0 | 0.012 | 0.036 | 工具+推理+联网 |
+| qwen/qwen3.7-max | 1000000 | 0.012 | 0.036 | 1.0 | 0.012 | 0.036 | 工具+推理+联网 |
+| qwen/qwen3.8-omni-flash | 1000000 | 0.0008 | 0.0027 | 1.0 | 0.0008 | 0.0027 | 工具+视觉+音频输入 |
+| qwen/qwen3.7-plus | 1000000 | 0.002 | 0.008 | 1.0 | 0.002 | 0.008 | 工具+视觉（分段计价） |
+| qwen/qwen3.6-plus | 1000000 | 0.002 | 0.012 | 1.0 | 0.002 | 0.012 | 工具+视觉（分段计价） |
+| qwen/qwen3.6-flash | 1000000 | 0.0012 | 0.0072 | 1.0 | 0.0012 | 0.0072 | 工具（分段计价） |
+| qwen/qwen3.6-max-preview | 256000 | 0.009 | 0.054 | 1.0 | 0.009 | 0.054 | 工具（分段计价） |
+| moonshotai/kimi-k3.1-pro | 1048576 | 0.013 | 0.068 | 0.85 | 0.01105 | 0.0578 | 工具+视觉+推理 |
+| moonshotai/kimi-k3 | 1048576 | 0.02 | 0.1 | 0.85 | 0.017 | 0.085 | 工具+视觉+推理 |
+| bytedance/doubao-seed-evolving | 262144 | 0.006 | 0.03 | 0.7 | 0.0042 | 0.021 | 工具+视觉 |
+| bytedance/doubao-seed-2.1-pro | 262144 | 0.006 | 0.03 | 0.7 | 0.0042 | 0.021 | 工具+视觉 |
+| bytedance/doubao-seed-2.1-turbo | 262144 | 0.003 | 0.015 | 0.7 | 0.0021 | 0.0105 | 工具+视觉 |
+| bytedance/doubao-seed-2.1-lite | 1048576 | 0.0008 | 0.0027 | 0.7 | 0.00056 | 0.00189 | 工具+视觉 |
+| bytedance/doubao-seed-2.0-pro | 262144 | 0.0032 | 0.016 | 0.85 | 0.00272 | 0.0136 | 视觉（分段计价） |
+| bytedance/doubao-seed-2.0-code | 262144 | 0.0032 | 0.016 | 0.85 | 0.00272 | 0.0136 | 工具（分段计价） |
+| bytedance/doubao-seed-2.0-lite | 262144 | 0.0006 | 0.0036 | 0.85 | 0.00051 | 0.00306 | 视觉（分段计价） |
+| bytedance/doubao-seed-character | 131072 | 0.0008 | 0.002 | 1.0 | 0.0008 | 0.002 | 工具+视觉（分段计价） |
+| minimax/minimax-m4 | 1000000 | 0.005 | 0.02 | 1.0 | 0.005 | 0.02 | 工具+视觉 |
+| minimax/minimax-m3.1-flash | 1000000 | 0.001 | 0.004 | 1.0 | 0.001 | 0.004 | 工具+视觉 |
+| minimax/minimax-m2.7 | 204800 | 0.0021 | 0.0084 | 无字段 | 0.0021 | 0.0084 | 工具 |
+
+magpie 侧默认只暴露交互手选的前 24 个；补齐全部 30 个：
+
+```powershell
+magpie provider models vibex "+bytedance/doubao-seed-2.0-lite" "+bytedance/doubao-seed-character" `
+  "+minimax/minimax-m4" "+minimax/minimax-m3.1-flash" "+minimax/minimax-m2.7" "+qwen/qwen3.6-max-preview"
+# 验证：magpie provider vibex → models 30 exposed of 30
+```
+
 ## AIGC 模型：546 个 endpoint（model-registry.public.json，public-2026-04-29）
 
 output_type 分布：video 241 / image 138 / LLM 文本 76 / 3d 48 / audio 43。主要家族（数量）：Kling 51、Seedance 32、MiniMax 30、Vidu 26、Wan+alibaba 25+42、Seedream 25、RHArt 全能聚合 59+49+8+17+26+8、Tripo ~40、TopazLabs 19、Mureka 17、PixVerse 15、HiTem3D 14、Marble 13 等。每个 endpoint 带 `endpoint/output_type/category/params` 完整参数 schema，可直接用 `vibex_generate` 编程调用（如 `rhart-image-n-pro/text-to-image`）。

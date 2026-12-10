@@ -1,6 +1,6 @@
 {
   "name": "magpie-vibex",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "registryName": "VibeX（RunningHub）",
   "oneLiner": "VibeX（RunningHub AI 应用构建器）全站接入：LLM 网关对话模型、一键本机登录、项目/源码/发布/灵感广场/活动/额度全套工具",
   "provider": "vibex",
@@ -10,3 +10,4 @@
   "auth": ["一键导入本机登录态", "RunningHub SSO 自动完成", "粘贴 Rh-Accesstoken", "粘贴 RunningHub API Key"],
   "notes": "对话模型走 RunningHub LLM 网关（OpenAI 兼容，需企业级-共享 API Key）；站点功能用 Rh-Accesstoken（自动从本机浏览器导入）。"
 }
+
