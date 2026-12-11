@@ -324,12 +324,17 @@ test("models 工具：schema 声明五个新过滤位且 execute 真过滤", asy
       { id: "fakevendor/plain", capabilities: {} }
     ]
   }
-  const tools = buildTools({ directory: tempDir("vibex-r13-models-"), fetchImpl: async () => jsonRes(catalog) })
-  const out = await tools.models.execute({ video: true })
-  assert.equal(out.ok, true)
-  assert.deepEqual(out.models.map((m) => m.id), ["fakevendor/vid"])
-  const doc = await tools.models.execute({ document: true })
-  assert.deepEqual(doc.models.map((m) => m.id), ["fakevendor/doc"])
+  const dir = tempDir("vibex-r13-models-")
+  try {
+    const tools = buildTools({ directory: dir, fetchImpl: async () => jsonRes(catalog) })
+    const out = await tools.models.execute({ video: true })
+    assert.equal(out.ok, true)
+    assert.deepEqual(out.models.map((m) => m.id), ["fakevendor/vid"])
+    const doc = await tools.models.execute({ document: true })
+    assert.deepEqual(doc.models.map((m) => m.id), ["fakevendor/doc"])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 // ---------------------------------------------------------------- generate price-preview
