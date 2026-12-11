@@ -321,7 +321,10 @@ function wrapGatewaySseIdle(response, idleMs) {
             controller.enqueue(value)
             const text = tail + decoder.decode(value, { stream: true })
             if (/(?:^|\n)data:/u.test(text)) arm()
-            tail = text.slice(-6)
+            // 1.2.1：保留最后一条不完整行（封顶 64 字符）——旧版只留 6 字符，
+            // "data: [DONE]"（12 字符）跨块被截断就认不出，正常完成被误报 truncated。
+            const lastNl = text.lastIndexOf("\n")
+            tail = (lastNl >= 0 ? text.slice(lastNl + 1) : text).slice(-64)
             if (/data: \[DONE\]/u.test(text)) {
               sawDone = true
               reader.cancel().catch(() => {})

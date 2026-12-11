@@ -42,12 +42,12 @@ function chatKeyFor({ webToken, options, localApiKey }) {
 
 // 登录成功后顺手把对话 key 备好：只做非破坏的 create（已存在返回 needsReset，不动现有 key）。
 // 成功时完整 key 只写进插件自有会话缓存（vibex-session.json），不碰 magpie 的 plugin-auth.json。
-async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs } = {}) {
+async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory } = {}) {
   if (!webToken) return { chat: null, needsReset: false }
   try {
     const resolved = await resolveChatKey(webToken, { fetchImpl, signal, timeoutMs })
     if (resolved.ok) {
-      writeSession(undefined, { apiKey: resolved.key, chatKeySource: resolved.source })
+      writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source })
       return { chat: { key: resolved.key, source: resolved.source }, needsReset: false }
     }
     return { chat: null, needsReset: resolved.needsReset === true }
@@ -57,13 +57,13 @@ async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs } = {}) {
 }
 
 // 没有现成 API Key（chat.source=web-token）时才去自动创建；created 后 chat 换成真 key。
-async function upgradeChat(chat, webToken, { fetchImpl, signal, timeoutMs } = {}) {
+async function upgradeChat(chat, webToken, { fetchImpl, signal, timeoutMs, directory } = {}) {
   if (chat.source !== "web-token") return { chat, needsReset: false }
-  const auto = await autoChatKey(webToken, { fetchImpl, signal, timeoutMs })
+  const auto = await autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory })
   return { chat: auto.chat ?? chat, needsReset: auto.needsReset }
 }
 
-function successOf({ webToken, userId, name, plan, chatKey, source, expiresAt, extra = {} }) {
+function successOf({ webToken, userId, name, plan, chatKey, source, expiresAt, extra = {}, directory }) {
   const record = {
     access: chatKey || webToken,
     accountId: accountLabel({ name, userId }),
@@ -87,7 +87,8 @@ function successOf({ webToken, userId, name, plan, chatKey, source, expiresAt, e
   try {
     const fp = credentialFingerprint({ webToken, apiKey: chatKey, userId })
     const backupApiKey = credentialKind(chatKey) === "apiKey" ? str(chatKey) : ""
-    writeSession(undefined, { webToken: str(webToken), apiKey: backupApiKey, userId: str(userId), name: str(name) }, fp || undefined)
+    // 1.2.1：备份写到宿主给的插件目录（与 tools/usage 同一份会话文件），不再固定落 CONFIG_HOME。
+    writeSession(directory, { webToken: str(webToken), apiKey: backupApiKey, userId: str(userId), name: str(name) }, fp || undefined)
   } catch {
     // 备份失败不阻塞登录
   }
@@ -133,6 +134,7 @@ async function verifyFast(token, { fetchImpl, signal } = {}) {
 
 export function methodsHook({ options = {}, fetchImpl } = {}) {
   const doFetch = pickFetch(fetchImpl)
+  const directory = str(options.directory) || undefined
 
   return [
     {
@@ -151,7 +153,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           let sawAuth = false
           const succeed = async (candidate, verified, source) => {
             const base = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
-            const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal })
+            const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory })
             return successOf({
               webToken: candidate.token,
               userId: verified.userId || candidate.userId,
@@ -160,6 +162,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
               chatKey: chat.key,
               source,
               expiresAt: verified.expiresAt,
+              directory,
               extra: {
                 chatKeySource: chat.source,
                 capabilities: verified.capabilities,
@@ -218,7 +221,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                   continue
                 }
                 const base = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
-                const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal })
+                const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory })
                 return successOf({
                   webToken: candidate.token,
                   userId: verified.userId || candidate.userId,
@@ -227,6 +230,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                   chatKey: chat.key,
                   source: `sso:${candidate.browser}`,
                   expiresAt: verified.expiresAt,
+                  directory,
                   extra: { chatKeySource: chat.source, ...(needsReset ? { apiKeyNeedsReset: true } : {}) }
                 })
               }
@@ -257,7 +261,8 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
             plan: "RunningHub API Key",
             chatKey: chat.key,
             source: "paste:apiKey",
-            expiresAt: null
+            expiresAt: null,
+            directory
           })
         }
         const verified = await verifyFast(raw, { fetchImpl: doFetch })
@@ -268,7 +273,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           .then(async () => {
             const localApiKey = scanLocalApiKey()
             const withLocal = localApiKey?.key ? { key: localApiKey.key, source: localApiKey.source } : base
-            await upgradeChat(withLocal, raw, { fetchImpl: doFetch, timeoutMs: 8_000 })
+            await upgradeChat(withLocal, raw, { fetchImpl: doFetch, timeoutMs: 8_000, directory })
           })
           .catch(() => {})
         return successOf({
@@ -279,6 +284,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           chatKey: base.key,
           source: "paste:web-token",
           expiresAt: verified.expiresAt,
+          directory,
           extra: {
             chatKeySource: base.source,
             verified: verified.unverified !== true
@@ -308,6 +314,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           chatKey: raw,
           source: "paste:api-key",
           expiresAt: null,
+          directory,
           extra: { chatKeySource: "pasted" }
         })
       }

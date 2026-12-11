@@ -300,6 +300,26 @@ function capMap(map, max = 64) {
   }
 }
 
+// —— 取消/忙冷却（1.2.1）：cancel 帧并不保证服务端立刻停轮（实测取消后同 app 下一请求
+// 撞回合锁或静默排队，悬挂 30-90s）。prompt 已发出后 aborted/timeout 的 app 记 90s 冷却、
+// busy 失败的 app 记 20s 冷却；调度优先避开冷却中的 app，成功一轮即解除。挂 globalThis 共享。
+const CANCEL_COOLDOWN_MS = 90_000
+const BUSY_COOLDOWN_MS = 20_000
+const appCooldowns = (globalThis.__magpieVibexCooldowns ??= new Map())
+function markCooldown(appId, key, ms) {
+  appCooldowns.set(`${str(appId)}:${key}`, Date.now() + ms)
+  capMap(appCooldowns)
+}
+function cooledUntil(appId, key) {
+  const k = `${str(appId)}:${key}`
+  const until = appCooldowns.get(k) ?? 0
+  if (until <= Date.now()) {
+    if (until) appCooldowns.delete(k)
+    return 0
+  }
+  return until
+}
+
 function evictPoolEntry(entry) {
   if (!entry) return
   if (entry.evictTimer) {
@@ -482,6 +502,15 @@ async function runOnce({
       if (value && !value.ok) {
         if (value.deltasEmitted === undefined) value.deltasEmitted = sawDelta
         if (value.promptSent === undefined) value.promptSent = promptSent
+      }
+      // 1.2.1：prompt 已发出后 aborted/timeout → 服务端回合可能还在跑，记冷却让调度避开这个 app；
+      // busy（回合锁被别人占着）记短冷却；成功一轮说明回合已结束，立即解除冷却。
+      if (value && !value.ok && promptSent && (value.reason === "aborted" || value.reason === "timeout")) {
+        markCooldown(meta?.app_id, accountKeyOf(token), CANCEL_COOLDOWN_MS)
+      } else if (value && !value.ok && value.reason === "busy") {
+        markCooldown(meta?.app_id, accountKeyOf(token), BUSY_COOLDOWN_MS)
+      } else if (value && value.ok) {
+        appCooldowns.delete(`${str(meta?.app_id)}:${accountKeyOf(token)}`)
       }
       // 复用连接且本轮成功：把连接连 ping 一起放回池子，供下一轮直接发 prompt
       const keepOpen = Boolean(poolable && reused && value?.ok && ws && ws.readyState === 1)
@@ -917,7 +946,9 @@ export async function codingChat({
   }
   if (!metas.some((m) => str(m.app_id) === str(appMeta.app_id))) metas.unshift(appMeta)
   const idle = (m) => !freeGates.get(`${str(m.app_id)}:${key}`)?.active
-  let picked = metas.find(idle)
+  // 1.2.1：冷却中的 app（刚取消/刚 busy）优先避开——服务端回合可能还在跑，抢它只会悬挂。
+  const ready = (m) => idle(m) && !cooledUntil(m.app_id, key)
+  let picked = metas.find(ready)
   if (!picked && metas.length < MAX_PARALLEL_APPS) {
     const createdMeta = await createPooledApp({ token, fetchImpl, key })
     if (createdMeta) {
@@ -926,8 +957,14 @@ export async function codingChat({
       if (!base.some((m) => str(m.app_id) === str(createdMeta.app_id))) base.push(createdMeta)
       metas = base
       appPoolCache.set(key, { metas, at: Date.now() })
-      picked = metas.find(idle)
+      picked = metas.find(ready)
     }
+  }
+  // 全在冷却但闸门空闲：回合可能已结束，仍可用——挑冷却最早到期的（最可能已跑完）。
+  if (!picked) {
+    const idleApps = metas.filter(idle)
+    idleApps.sort((a, b) => cooledUntil(a.app_id, key) - cooledUntil(b.app_id, key))
+    picked = idleApps[0]
   }
   if (!picked) picked = metas[0] || appMeta
   appMeta = picked
@@ -1034,6 +1071,9 @@ export const poolInternals = {
   metaCache,
   lastSwitch,
   freeGates,
+  appCooldowns,
+  markCooldown,
+  cooledUntil,
   putPooled,
   takePooled,
   evictPoolEntry,

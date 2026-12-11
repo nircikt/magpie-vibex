@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 1.2.1 — 2026-12-11
+
+1.2.0 留档项收尾版（取消后悬挂 / SSE 跨块 / 登录备份目录），120/120 单测绿 + `scripts/check.mjs` 完全离线通过 + 网关取消竞态活体复测（3 轮取消后下一请求全 200、零 90s 悬挂、零跨回合污染）。
+
+- **修取消后下一请求悬挂（⑲）**：`cancel` 帧并不保证服务端立刻停轮——prompt 已发出后 `aborted`/`timeout` 的 app 记 90s 冷却、`busy` 失败记 20s 冷却（`appCooldowns` 挂 `globalThis` 共享）；`codingChat` 调度优先避开冷却中的 app（`ready = idle && !cooled`），全冷却时挑冷却最早到期的，成功一轮即解除。实测取消后下一请求从「悬挂 90s 撞回合锁/静默排队」降到正常返回。
+- **修网关 SSE `[DONE]` 跨块误报截断**：`wrapGatewaySseIdle` 旧版只留 6 字符 tail，`data: [DONE]`（12 字符）跨块被截断就认不出，正常完成被误注入 `vibex_gateway_truncated`；改为保留最后一条不完整行（封顶 64 字符），跨块 `[DONE]` 正确识别。
+- **修登录备份固定落 CONFIG_HOME**：`successOf`/`autoChatKey` 旧版 `writeSession(undefined,…)` 无视宿主插件目录；改为透传 `options.directory`，备份与 tools/usage 写同一份会话文件（`vibex-session-<fp>.json`）。
+
+**测试**：116 → 120（新增 round3-fixes T1/T1b/T2/T3 共 4）。
+
 ## 1.2.0 — 2026-12-11
 
 全面自检后的缺陷修复版（核心层 + tools 层），110/110 单测绿 + `scripts/check.mjs` 完全离线通过 + 网关 E2E 实测（免费流/非流 200、5 并发全 200 零 502、取消竞态后下一条干净 200、付费 429 文案命中网关 creditWords/brokeWords 立即透传）。

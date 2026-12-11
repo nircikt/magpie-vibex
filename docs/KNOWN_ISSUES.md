@@ -1,4 +1,4 @@
-# KNOWN_ISSUES — magpie-vibex 已知限制（1.1.11）
+# KNOWN_ISSUES — magpie-vibex 已知限制（1.2.1）
 
 如实记录，按影响排序。每条注明验证方式与绕行办法。
 
@@ -165,3 +165,28 @@ magpie GUI 对每个模型并行发一次最小 chat 探测；VibeX 编码通道
   & $node --test tests/tools.test.mjs tests/tools-fixes.test.mjs tests/tools-publish.test.mjs tests/tools-gallery-cache.test.mjs tests/tools-actions.test.mjs
   & $node scripts/check.mjs   # 应输出「完全离线，零真实网络」
   ```
+
+## ⑲ 取消流式后下一请求悬挂（1.2.1 已修：app 冷却调度）
+
+### 现象
+取消一条免费通道流式请求后，紧接的下一请求曾悬挂 30–90s（撞 app 回合锁 `SOURCE_TURN_RUNNING`，或服务端静默排队不吐首字节），偶尔超时无响应。
+
+### 实测证据
+- 1.2.0：取消「香蕉」prompt 后探针请求 round1 悬挂 90s（探针超时）、round2 38s、round3 10s；无跨回合污染（香蕉从不混入下一答案）。
+- 1.2.1：同场景 3 轮探针全 200「可用」、零 90s 悬挂、零污染（round1 20s / round2 48s / round3 62s，余下耗时为冷容器部署/慢生成，见 ⑮，非回合锁悬挂）。
+
+### 根因
+`cancel` 帧并不保证服务端立刻停轮——上一轮可能仍在跑，占着该 app 的回合锁；旧调度只看插件侧闸门（`freeGates`），取消后闸门已释放，下一请求仍优先抢同一个 app → 撞锁 busy 等待或静默排队（首字节看门狗 120s 才兜底）。
+
+### 修复
+`ws-bridge.mjs` 1.2.1：prompt 已发出后 `aborted`/`timeout` 的 app 记 90s 冷却、`busy` 失败记 20s 冷却（`appCooldowns` 挂 `globalThis`，网关/GUI 共享）；`codingChat` 调度 `ready = idle && !cooled` 优先避开冷却 app，全冷却时挑冷却最早到期的，成功一轮即解除冷却。回归测试 `tests/round3-fixes.test.mjs` T1/T1b。
+
+### 复发检测
+```powershell
+$node="D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe"
+Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
+& $node --test tests/round3-fixes.test.mjs   # T1 应绿：取消后下一请求选别的 app
+```
+
+### 注意
+冷容器（`not_created`）部署窗口仍可能让个别请求慢（⑮ 的 8s/150s 退避覆盖）；这是上游容器就绪延迟，与回合锁悬挂是两回事。账号常驻 5 个热 app 后正常对话不受影响。
