@@ -1,5 +1,5 @@
 import { DEFAULT_REGION, MAX_CONCURRENCY, PROVIDER, PROVIDER_ICON, PROVIDER_NAME, PROVIDER_WEBSITE } from "./context.mjs"
-import { credentialKind, decodeJwt, jwtExpiry, newerWebToken, verifyWebToken } from "./auth.mjs"
+import { credentialKind, jwtExpiry, jwtSubject, newerWebToken, verifyWebToken } from "./auth.mjs"
 import { str } from "./http.mjs"
 import { createLoader, fetchCatalog } from "./llm.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
@@ -92,11 +92,13 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           // 与 store/llm/usage 同序取首个非空。
           const topKey = str(stored?.key).trim() || str(stored?.access).trim() || str(stored?.apiKey).trim()
           // 1.3.14：两枚皆 web 时按 exp 择优（与 store/llm/usage 四读取器同源）。
-          const metaWeb = str(metadata.vibexToken)
+          // 1.3.16：对齐 store/llm/usage 四读取器——vibexToken 未 trim 时空格令牌绕过空守卫，
+          // newerWebToken 拿带空格的 JWT 解 exp 必失败，且 verifyWebToken 发出无效请求。
+          const metaWeb = str(metadata.vibexToken).trim()
           const topWeb = credentialKind(topKey) === "web" ? topKey : ""
           const webToken = metaWeb && topWeb ? (newerWebToken(metaWeb, topWeb) || metaWeb) : (metaWeb || topWeb)
           if (!webToken) return undefined
-          const userId = str(metadata.userId) || str(decodeJwt(webToken)?.sub ?? "")
+          const userId = str(metadata.userId).trim() || jwtSubject(webToken)
           const { fingerprint: fp, session } = accountSession(options.directory, { webToken, userId })
           const scoped = str(session.webToken)
           // 自动续期（1.3.0/1.3.1）：宿主调度续期时走 ensureFreshWeb(force)——服务端 /uc/token/refresh

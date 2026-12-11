@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## 1.3.16 — 2026-12-12
+
+**第十六轮全面自检版**：三路并行审计（传输流式与免费通道 / 站点客户端与工具面 / 凭据存储与装配层）+ lead 主线程复核装配层（plugin/methods/models/vibex/rh-key/json-cache/context/index）与同族残留收口，修掉 17 处真实缺陷（凭据 7 / 工具 4 / lead 6）。426/426 单测绿（新增 `tests/round18-{cred,tools,stream,lead}-1316.test.mjs` 共 85 条回归：cred 44 / tools 6 / stream 19 / lead 16）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。stream 路逐契约 19 探针全绿判定 PASS 无缺陷；cred 路与 lead 路均以 HEAD 快照跑同一夹具取修前红/修后绿对照（rh-key 修前 16 中 7 红 → 修后 16 绿；local-import 修前误导入错账号 → 修后正确账号）。
+
+- **修（凭据 P1）：`renew.isAuthReject` 裸 `Number(code)` 把畸形码判终局 auth，健康账号被标死**。`{code:[403]}`/`[412]` 经 `Number([403])=403` 强转成鉴权码 → `reason:"auth"` → `failInfo.reason="auth"` → `plugin.refresh` 抛 `signIn:"expired"` 把健康账号标死（sticky）。与 1.3.14 `numericCode` 守卫漂移。现走共享 `bizCodeOf`（fail-closed），畸形码归 `http`。实测修前 `array403/array412 → reason:"auth"` → 修后 `"http"`。
+- **修（凭据 P2）：`renew.serverRefresh` 成功闸 fail-open 收养畸形信封的 access**。`Number(json.code)!==0` 让 `{code:[0]}`/`{code:" "}` 强转成 0 → 当成续期成功并收养其 `access_token`。现 `bizCodeOf(json.code)!==0`，畸形码不认成功；缺码仍不算成功（语义保留）。实测修前 `code=[0]/" " → ok:true hasAccess:true` → 修后 `ok:false`。
+- **修（凭据 P2）：`usage.fetchPointSummary` 同型 fail-open 画出假额度窗**。`{code:[0],data:{balancePoint:4242}}` 旧版画出 `balance:4242` 的伪造额度窗。现 `bizCodeOf` 守卫，畸形信封时 points 窗缺席、Lite 窗不受影响。
+- **修（凭据 P2）：`auth.fetchUserProfile` 同型 fail-open 返回伪造 profile**。`[0]`/`" "`/`false` 三种畸形码旧版全返回 profile。现 `bizCodeOf` 守卫全部返回 null；`code:0` 仍正常返回。
+- **修（凭据 P2）：`local-import` host 强度合并只补空 host，rank1(vibex) 永不升级 rank2(www)**。旧守卫 `(hit.host && !existing.host)` 让 vibex 域令牌永不升级到 www 域，文档承诺的「www 优先」排序失效，`pickBrowserToken()` 导入错账号。现按 `hostRank` 比较、只升不降。实测修前 `first=222222`（错账号）→ 修后 `first=111111`（真账号），mtime 取新不回退与 weak 单调性保留。
+- **修（凭据 P2）：`renew`/`auth` 收养闸把畸形 sub 当身份**。`str(false)="false"`、`str({})="[object Object]"` 都是 truthy，绕过「无 sub 不可归属」的收养闸，把 `userId:"[object Object]"` 写进真账号 111111 的分会话（归属闸失效 + 不同畸形令牌碰撞同一 userId）。现共享 `subjectOf`/`jwtSubject` 只认 string/number，`tenantOf` 复用 `jwtSubject` 单一来源。实测修前 `adopted=true`×3 → 修后 `adopted=false`×3、`userId=undefined`，已轮换 refresh 仍保留（链完整）。
+- **修（凭据 P3）：`usage` metaWeb 未 trim，空格令牌绕过未登录早退**。`vibexToken:"   "` truthy 绕过空守卫，plan 报 VibeX 且白打 2 次上游（与 store/llm 已 trim 口径漂移）。现补 `.trim()`，修后 `plan:"RunningHub API Key" windows:0 upstreamCalls:0`。
+- **修（工具 P2）：`activities` gallery 共享腿 auth 丢 `authRejected`**。`galleryItems` 的 `!ok` 分支重建对象丢掉 `result.authRejected`，作品流腿 auth 时 `fail(loaded)` 因缺标记无法自愈（stats/revenue/surface 腿都有，唯 gallery 腿漂移）。现透传 `authRejected:true`。
+- **修（工具 P2）：`activities` gallery 自备令牌重发腿同样丢 `authRejected`**。跨账号共享 inflight 为 auth 时加入方用自己 token 重发，`own.gallery()` 的 auth 结果同样须带标记，否则契约「多腿任一 auth 即整条 fail」仍不成立。现透传。
+- **修（工具 P3）：`app_detail` checkpoints 非数组静默空表**。`data.checkpoints` 为对象/字符串时旧版静默 `[]`、`checkpointTotal:0` 无 degraded/errors（R15-G 只修了 code_models/apps/favorites/comments，漏此读取器）。现 `!Array.isArray` 进 errors[] 触发 degraded；真数组空集不误标。
+- **修（工具 P3）：`app_source` entries 非数组静默空表**。旧只判 `entries===undefined`，`entries:{}` 被当空表且无 degraded。现改 `!Array.isArray(entries)`，与其余读取器同源。
+- **修（lead P2）：`rh-key` 五处裸 `Number(code)` fail-open（同族残留收口）**。`apiKeyStatus`/`authTagged`/`createConsumerKey`/`resetOpenapiKey` 用 `Number(json.code)` 判成功/exists/auth，`Number([0])/" "/false=0` 把畸形信封当成功收养 key、`[412]` 误判 auth。现全部走 `bizCodeOf`（fail-closed）。实测修前 16 条 lead 回归中 7 红 → 修后 16 绿。
+- **修（lead P2）：`llm` 网关错误信封 `bizCode` 裸 `Number(json.code)`**。`normalizeGatewayResponse` 的 200 业务信封判定用 `Number(json.code)`，畸形码强转。现走 `bizCodeOf`，与 rh-key/renew/usage/vibex.call 全库同源。
+- **修（lead P2）：`methods`/`plugin`/`llm` 三处 JWT sub 身份闸裸 `str(decodeJwt(...)?.sub ?? "")`**。与 cred 路同族——畸形 sub（`{}`/`false`）经 `str()` 变 truthy 冒充身份。现三处一律 `jwtSubject()`（只认 string/number），并移除不再使用的 `decodeJwt` import。
+- **修（lead P3）：`plugin.refresh` metaWeb 未 trim**。`metadata.vibexToken` 未 trim 时空格令牌绕过空守卫，`newerWebToken` 拿带空格 JWT 解 exp 必失败、`verifyWebToken` 发无效请求（四读取器口径漂移的最后一处）。现补 `.trim()`，四读取器（store/llm/usage/plugin）全部对齐。
+- **记录不改（接受项）**：stream 路逐契约 19 探针全绿，1.3.15 已修的 request stopped 竞速 / DONE 残帧 / 交回后 abort / reasoning-only 保持；`ws-bridge.accountKeyOf` 的 `decodeJwt(...)?.sub` 用于哈希指纹（非收养身份），保留。
+
 ## 1.3.15 — 2026-12-12
 
 **第十五轮全面自检版**：三路并行审计（传输流式与免费通道 / 站点客户端与工具面 / 凭据存储与装配层）+ lead 全量复核，修掉 16 处真实缺陷（P1×1、P2×9、P3×6），并纠正 1.3.14 条目里三处虚报（详见其勘误块）。341/341 单测绿（新增 `tests/round17-{cred,tools,stream}-1315.test.mjs` 共 30 条回归：cred 8 / tools 15 / stream 7）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。三路均以 HEAD 快照跑同一测试文件取修前红/修后绿对照。

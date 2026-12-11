@@ -2,7 +2,7 @@
 
 一句话：一个 magpie 插件封装 VibeX（RunningHub 出品的 AI 应用构建器，https://vibex.runninghub.cn/）的站点主要功能（17 个工具，覆盖 93 个非管理端契约操作里的 35 个）+ RunningHub LLM 网关对话模型 + 免费编码对话通道（free-*，吃每日免费额度）+ RunningHub OpenAPI 全任务通道（submit/query/upload/price-preview，借上传解锁 271 个需媒体的 endpoint）——登录一次，卡片里就能免费聊天、选模型、管项目、逛广场、跑生图生视频。
 
-- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.3.15）
+- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.3.16）
 - 开发反哺：本插件实战补出的 6 条 dsh-plugin-dev 技能原没有的模式（应用池并发/异步激活/role 宽限帧/多账号指纹隔离等）见 [docs/SKILL-LESSONS.md](docs/SKILL-LESSONS.md)，已合入技能 `battle-tested.md` N 章。
 - 前置条件：Node ≥ 20；同一账号在 VibeX 网页登录过一次最方便
 

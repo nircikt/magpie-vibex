@@ -1,5 +1,5 @@
 import { API_KEY_PAGE, SSO_LOGIN, VIBEX_HOME } from "./context.mjs"
-import { accountLabel, credentialKind, decodeJwt, isExpired, jwtExpiry, newerWebToken, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
+import { accountLabel, credentialKind, isExpired, jwtExpiry, jwtSubject, newerWebToken, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
 import { pickFetch, request, str } from "./http.mjs"
 import { LOCAL_IMPORT_HINT, pickBrowserToken, scanLocalApiKey, scanLocalTokens } from "./local-import.mjs"
 import { seedRefreshToken } from "./renew.mjs"
@@ -424,7 +424,9 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
         // 秒回：本机 API Key 扫描与自动创建 key 都放后台（结果写会话缓存，loader/usage 随后拾取）。
         // 1.3.5：verifyFast 超时回落没有 userId —— 必须本地解 JWT 的 sub（decodeJwt 从 auth 导入），
         // 原来这里直接调用未导入的 decodeJwt 会 ReferenceError，粘贴登录当场失败。
-        const userId = str(verified.userId) || str(decodeJwt(raw)?.sub ?? "")
+        // 1.3.16：sub 只认 string/number（jwtSubject）——str({})="[object Object]"、str(false)="false"
+        // 都是 truthy，会让畸形 sub 冒充身份写进分会话（与 renew/auth 收养闸同族）。
+        const userId = str(verified.userId) || jwtSubject(raw)
         const fp = credentialFingerprint({ webToken: raw, userId }) || undefined
         const base = chatKeyFor({ webToken: raw, options, localApiKey: null })
         Promise.resolve()

@@ -217,8 +217,12 @@ export function scanLocalTokens({ env = process.env, platform = process.platform
             // 同 token 先以裸 JWT weak 碎片出现时，旧版丢掉旧文件里的 host+key 强证据，
             // 多账号排序选错（一键导入取首个验真通过项可能导入错账号）。
             const existing = found.find((f) => f.token === token)
-            if (existing && ((hit.host && !existing.host) || (existing.weak && hit.weak !== true))) {
-              existing.host = hit.host || existing.host
+            // 1.3.16：host 强度按 hostRank 比较，不只看「有没有」——旧版只在 existing.host 为空时升级，
+            // 同一枚令牌先以 vibex 域（rank1）出现、之后在旧文件里带 www 域（rank2）时强证据被整个丢弃，
+            // 排序把真登录态排到别的账号之后（pickBrowserToken 导入错账号）。只升不降。
+            const strongerHost = Boolean(hit.host) && hostRank(hit.host) > hostRank(existing?.host)
+            if (existing && (strongerHost || (existing.weak && hit.weak !== true))) {
+              if (strongerHost) existing.host = hit.host
               existing.weak = existing.weak && hit.weak === true
             }
             if (existing) {

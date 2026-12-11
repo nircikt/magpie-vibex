@@ -102,7 +102,9 @@ async function galleryItems(client, { signal, fetchImpl } = {}) {
       try {
         const result = await sharedClient.gallery(undefined, { timeout: 40_000 })
         // 1.3.9：gallery 不走 fail()，429 的 status/retryAfter 旧版在此丢失——补透传。
-        if (!result.ok) return { ok: false, error: result.error, reason: result.reason, status: result.status, ...(result.retryAfter ? { retryAfter: result.retryAfter } : {}) }
+        // 1.3.16：gallery 共享腿 auth 结果必须透传 authRejected——否则 activities 作品流腿 auth
+        // 虽 ok:false reason:auth，却缺 authRejected，与 stats/revenue/surface 腿口径漂移（契约4）。
+        if (!result.ok) return { ok: false, error: result.error, reason: result.reason, status: result.status, ...(result.authRejected === true ? { authRejected: true } : {}), ...(result.retryAfter ? { retryAfter: result.retryAfter } : {}) }
         const items = Array.isArray(result.data?.items) ? result.data.items : []
         // 1.3.2：正常广场是 3700+ 条，空数组只可能是上游异常/字段改名。原来无条件写缓存，
         // 于是一次坏响应把「广场为空」钉死 5 分钟（后续 gallery/activities 全空且 ok:true）。
@@ -131,7 +133,8 @@ async function galleryItems(client, { signal, fetchImpl } = {}) {
     const ownClient = createVibexClient({ token: client.token, fetchImpl, signal })
     const own = await ownClient.gallery(undefined, { timeout: 40_000 })
     if (!own.ok) {
-      return { ok: false, error: own.error, reason: own.reason === "aborted" ? "cancelled" : own.reason, status: own.status, ...(own.retryAfter ? { retryAfter: own.retryAfter } : {}) }
+      // 1.3.16：同 R15-A 共享腿 auth 分支，自备令牌重发失败也要透传 authRejected（契约4）。
+      return { ok: false, error: own.error, reason: own.reason === "aborted" ? "cancelled" : own.reason, ...(own.authRejected === true ? { authRejected: true } : {}), status: own.status, ...(own.retryAfter ? { retryAfter: own.retryAfter } : {}) }
     }
     const items = Array.isArray(own.data?.items) ? own.data.items : []
     if (items.length === 0) {
@@ -867,6 +870,9 @@ async function toolAppDetail(ctx, args = {}) {
   const errors = []
   if (!capability.ok) errors.push(`capabilities：${str(capability.error)}`)
   if (!checkpoints.ok) errors.push(`checkpoints：${str(checkpoints.error)}`)
+  // 1.3.16（R16）：checkpoints 非数组（对象/字符串等形状漂移）≠ 真实无检查点——R15-G 漏了 app_detail
+  // 这条读取器集合：旧版静默变成 [] 且 checkpointTotal:0，无 degraded/errors。与 code_models/apps 同口径标注。
+  if (checkpoints.ok && !Array.isArray(checkpoints.data?.checkpoints)) errors.push("检查点：上游未返回 checkpoints 数组（形状漂移），0 不代表真实无检查点")
   return {
     ok: true,
     ...(errors.length > 0 ? { degraded: true, errors, hint: "部分子资源不可用，下面为能取到的部分" } : {}),
@@ -919,8 +925,9 @@ async function toolAppSource(ctx, args = {}) {
       ...(tree.data?.truncated === true
         ? { truncated: true, hint: "上游源码树已截断，列表不完整；用 query 过滤或按路径直读文件，别断言文件不存在。" }
         : {}),
-      // 1.3.13：键缺失（undefined）≠ 空数组——形状漂移如实标 degraded。
-      ...(tree.data?.entries === undefined ? { degraded: true, note: "上游未返回 entries 键（形状漂移），0 不代表真实为空。" } : {}),
+      // 1.3.13 + 1.3.16（R16）：非数组（对象/字符串/键缺失）≠ 真实空数组——R15-G 漏了 app_source 这条
+      // 读取器：旧版只判 undefined，entries:{} 被静默当空表且无 degraded。与 code_models/apps 同口径。
+      ...(!Array.isArray(tree.data?.entries) ? { degraded: true, note: "上游未返回 entries 数组（键缺失或形状漂移），0 不代表真实为空。" } : {}),
       files: list.slice(0, Math.min(Math.max(num(args.limit, 120) || 120, 1), 400)).map((item) => ({
         path: str(item.path),
         // 1.3.13：未报省略（旧版 num 填 0，把「未报大小」编造成「0 字节」）。

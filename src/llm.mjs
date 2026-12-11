@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs"
 import { BALANCE_HINT, DEFAULT_REGION, FALLBACK_MODELS, FREE_QUOTA_HINT, LLM_REGIONS, TEXT_ONLY } from "./context.mjs"
-import { credentialKind, decodeJwt, newerWebToken, verifyWebToken } from "./auth.mjs"
+import { bizCodeOf, credentialKind, jwtSubject, newerWebToken, verifyWebToken } from "./auth.mjs"
 import { num, numMs, pickFetch, request, str } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { FREE_CODING_MODELS, isFreeCodingModel } from "./models.mjs"
@@ -431,7 +431,7 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs, si
         : typeof json.error === "string" && json.error.trim()
           ? { message: json.error.trim() }
           : null
-    const bizCode = Number(json.code)
+    const bizCode = bizCodeOf(json.code)
     const bizFail =
       Boolean(err) ||
       (json.code !== undefined && json.code !== null && bizCode !== 0 && bizCode !== 200 && !Array.isArray(json.choices))
@@ -713,7 +713,7 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
       if (apiKey) keyCache.set(fp, apiKey)
       return { webToken, apiKey, fp, userId: str(stored?.userId ?? "") }
     }
-    const userId = str(metadata.userId ?? "").trim() || str(decodeJwt(recordWeb)?.sub ?? "")
+    const userId = str(metadata.userId ?? "").trim() || jwtSubject(recordWeb)
     // 只读请求方账号自己的分会话（旧全局文件仅在 userId/指纹一致时收养）
     const { fingerprint: fp, session } = accountSession(directory, { webToken: recordWeb, apiKey: recordApi, userId })
     // 同账号分会话里的轮换令牌优先（RH 按 epoch 轮换，记录可能滞后），其次账号记录本体。

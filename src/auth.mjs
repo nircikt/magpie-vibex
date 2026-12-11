@@ -63,6 +63,26 @@ export function decodeJwt(key) {
   return decodeJwtShape(key)
 }
 
+// 1.3.16：业务码定型的单一来源（与 http.isVibexAuthFailure 的 asCode、vibex.call 的 numericCode 同口径）。
+// 只认有限数字与非空白数字串；[]/false/{}/" " 一律 NaN，绝不强转成 0（成功）或 403/412（鉴权拒绝）。
+// 缺失（undefined/null）同样是 NaN —— 调用方判 `!== 0` 时保持「无码不算成功」的既有语义。
+export function bizCodeOf(value) {
+  const numeric =
+    (typeof value === "number" || (typeof value === "string" && value.trim() !== "")) && Number.isFinite(Number(value))
+  return numeric ? Number(value) : Number.NaN
+}
+
+// 1.3.16：账号主体只认 string/number。str(false)="false"、str({})="[object Object]" 都是 truthy，
+// 会让「无 sub 不可归属」的收养闸放行不可辨识的令牌，并把不同畸形令牌折叠成同一个 userId。
+export function subjectOf(value) {
+  return typeof value === "string" || typeof value === "number" ? str(value).trim() : ""
+}
+
+/** JWT 的账号主体（sub）；判不了归属就返回空串，由调用方拒绝收养。 */
+export function jwtSubject(key) {
+  return subjectOf(decodeJwt(str(key))?.sub)
+}
+
 // Rh-Accesstoken 的 JWT 载荷是 {sub, epoch, exp, created, username, userRegion}（实测）
 export function jwtExpiry(key) {
   const claims = decodeJwt(key)
@@ -109,9 +129,8 @@ export function credentialKind(key) {
 // 每次轮换换一个租户 id，埋点把同一账号拆成多个租户；无 sub 再回落令牌哈希。
 export function tenantOf(key) {
   // 1.3.14：sub 只认 string/number——false→"false"、object→"[object Object]" 会让不同畸形令牌
-  // 折叠成同一常量串（跨账号租户碰撞）；判不了就回落令牌哈希。
-  const rawSub = decodeJwt(str(key))?.sub
-  const sub = typeof rawSub === "string" || typeof rawSub === "number" ? str(rawSub).trim() : ""
+  // 折叠成同一常量串（跨账号租户碰撞）；判不了就回落令牌哈希。1.3.16：改走 jwtSubject 单一来源。
+  const sub = jwtSubject(key)
   const source = sub || str(key)
   let hash = 0x811c9dc5
   for (let index = 0; index < source.length; index += 1) {
@@ -164,7 +183,9 @@ export async function verifyWebToken(token, { fetchImpl, signal, timeoutMs = 15_
     return { ok: false, reason: "auth", error: "令牌无效或已过期，请重新登录 VibeX" }
   }
   const claims = decodeJwt(token)
-  const userId = str(claims?.sub) || str(claims?.userId)
+  // 1.3.16：sub/userId 走 subjectOf 定型——畸形 sub（false/{}/[]）不得伪装成合法账号身份，
+  // 否则 plugin/llm 的归属闸会拿 "[object Object]" 当 userId 相等而收养他人令牌。
+  const userId = jwtSubject(token) || subjectOf(claims?.userId)
   const name =
     str(claims?.nickName) || str(claims?.user_name) || str(claims?.username) || (userId ? `RH·${userId.slice(-6)}` : "VibeX")
   if (light) {
@@ -214,7 +235,9 @@ export async function fetchUserProfile({ token, userId, fetchImpl, signal, timeo
     fetchImpl,
     signal
   })
-  if (!result.ok || !result.json || Number(result.json.code) !== 0) return null
+  // 1.3.16：成功码走 bizCodeOf——旧版 Number(json.code) 把 [0]/false/" " 强转成 0，
+  // 畸形信封被当成功返回 profile（账号标签取自不可信信封）。缺失码仍不算成功（NaN !== 0）。
+  if (!result.ok || !result.json || bizCodeOf(result.json.code) !== 0) return null
   return result.json.data ?? null
 }
 

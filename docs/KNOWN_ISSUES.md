@@ -387,3 +387,32 @@ Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
 验证：341/341 单测绿（新增 `tests/round17-{cred,tools,stream}-1315.test.mjs` 共 30 条：8/15/7）+ check.mjs 离线通过（35 模型/17 工具/4 登录）+ 全库零 FFFD。三路均以 HEAD `0430052` 快照跑同一测试取修前红/修后绿对照。
 
 **记录不改（接受项）**：gateway SSE 空闲看门狗只认 `data:` 行（keepalive 不续期，与技能 C4 一致）；ws-bridge busy 硬定时器 5403ms 属并行负载时序（探针未稳定复现慢启动误杀）；ws-bridge `appsEpoch` >64 账号全在途短暂超容；`releaseFreeGate` gate 不存在时静默（TTL/成功删除兜底）。
+
+## BUG #356 / 1.3.16：第十六轮全面自检修复 17 处（P1×1、P2×12、P3×4）
+
+三路并行审计（传输流式与免费通道 / 站点客户端与工具面 / 凭据存储与装配层）+ lead 主线程复核装配层与同族残留收口。stream 路逐契约 19 探针全绿判 PASS 无缺陷；cred 路 7 处、tools 路 4 处、lead 路 6 处（含 cred 路标记的界外同族残留）。工作区 KNOWN_ISSUES.md BUG #426。
+
+**P1（1 处）**：
+- **`renew.isAuthReject` 裸 `Number(code)` 把畸形码判终局 auth，健康账号被标死**：`{code:[403]}`/`[412]` 强转成鉴权码 → `plugin.refresh` 抛 `signIn:"expired"`（sticky）。现走共享 `bizCodeOf`（fail-closed），畸形码归 `http`。修前探针 `array403/array412 → reason:"auth"` → 修后 `"http"`。
+
+**P2（12 处）**：
+- **`renew.serverRefresh` 成功闸 fail-open**：`{code:[0]}`/`{code:" "}` 强转 0 → 收养畸形信封的 access_token。现 `bizCodeOf` 守卫；缺码仍不算成功。修前 `ok:true hasAccess:true` → 修后 `ok:false`。
+- **`usage.fetchPointSummary` 同型 fail-open**：`{code:[0],data:{balancePoint:4242}}` 画出假额度窗 balance:4242。现畸形信封 points 窗缺席、Lite 窗不受影响。
+- **`auth.fetchUserProfile` 同型 fail-open**：`[0]`/`" "`/`false` 全返回伪造 profile。现全部 null；`code:0` 仍正常。
+- **`local-import` host 强度合并只补空 host**：rank1(vibex) 永不升级 rank2(www)，「www 优先」失效，`pickBrowserToken()` 导入错账号。现按 hostRank 只升不降。修前 `first=222222`（错）→ 修后 `first=111111`（真）；mtime 不回退与 weak 单调保留。
+- **`renew`/`auth` 收养闸把畸形 sub 当身份**：`str({})="[object Object]"`、`str(false)="false"` truthy 绕过归属闸，`userId:"[object Object]"` 写进真账号分会话（身份碰撞）。现共享 `subjectOf`/`jwtSubject` 只认 string/number，`tenantOf` 复用同源。修前 `adopted=true`×3 → 修后 `false`×3，已轮换 refresh 保留。
+- **`activities` gallery 共享腿 auth 丢 `authRejected`**：`!ok` 分支重建对象丢标记，作品流腿无法自愈。现透传。
+- **`activities` gallery 自备令牌重发腿同丢 `authRejected`**：跨账号加入方重发腿 auth 也须带标记。现透传。
+- **`rh-key` 五处裸 `Number(code)` fail-open**：apiKeyStatus/authTagged/createConsumerKey/resetOpenapiKey 畸形码当成功收养 key、`[412]` 误判 auth。现全走 `bizCodeOf`。修前 lead 回归 16 中 7 红 → 修后 16 绿。
+- **`llm` 网关错误信封 `bizCode` 裸 `Number(json.code)`**：normalizeGatewayResponse 畸形码强转。现 `bizCodeOf` 全库同源。
+- **`methods`/`plugin`/`llm` 三处 JWT sub 身份闸裸 `str(decodeJwt(...)?.sub ?? "")`**（3 处）：畸形 sub 经 str() 变 truthy 冒充身份。现三处一律 `jwtSubject()`，移除不再使用的 decodeJwt import。
+
+**P3（4 处）**：
+- `usage` metaWeb 未 trim：`vibexToken:"   "` 绕过未登录早退，plan 报 VibeX 且白打 2 次上游。现补 trim。
+- `app_detail` checkpoints 非数组静默空表（R15-G 漏此读取器）→ `!Array.isArray` 进 errors[] 触发 degraded；真数组空集不误标。
+- `app_source` entries 非数组静默空表（只判 undefined）→ 同上。
+- `plugin.refresh` metaWeb 未 trim（四读取器口径漂移最后一处）→ 补 trim，store/llm/usage/plugin 全对齐。
+
+验证：426/426 单测绿（新增 `tests/round18-{cred,tools,stream,lead}-1316.test.mjs` 共 85 条：44/6/19/16）+ check.mjs 离线通过（35 模型/17 工具/4 登录）+ 全库零 FFFD。cred/lead 路以 HEAD `2c3c836` 快照跑同一夹具取修前红/修后绿对照（rh-key 7 红→16 绿；local-import 错账号→真账号）。
+
+**记录不改（接受项）**：stream 路 19 探针全绿，1.3.15 已修项保持；`ws-bridge.accountKeyOf` 的 `decodeJwt(...)?.sub` 用于哈希指纹（非收养身份），保留。

@@ -1,4 +1,5 @@
 import { UC, UC_HOST, API_KEY_PAGE } from "./context.mjs"
+import { bizCodeOf } from "./auth.mjs"
 import { isVibexAuthFailure, request, str } from "./http.mjs"
 
 // RunningHub 用户中心的 API Key 接口（2026-12-10 从主站 bundle C-9yHf_B.js 逐字取出并实测）：
@@ -42,10 +43,12 @@ export async function apiKeyStatus(token, { fetchImpl, signal, timeoutMs = 15_00
     signal
   })
   const json = result.json ?? {}
-  if (!result.ok || Number(json.code) !== 0) {
+  // 1.3.16：业务码走 bizCodeOf（fail-closed）——旧版 Number([0])/" "/false 强转成 0，把畸形信封当成功。
+  const code = bizCodeOf(json.code)
+  if (!result.ok || code !== 0) {
     // 1.3.7：HTTP 403 只有带鉴权信封才算 auth（对齐 renew.isAuthReject）——WAF/限流的裸 403 不是令牌失效。
     const auth =
-      Number(json.code) === 412 || Number(json.code) === 403 || Number(json.code) === 401 ||
+      code === 412 || code === 403 || code === 401 ||
       result.status === 401 || (result.status === 403 && isVibexAuthFailure(json))
     return {
       ok: false,
@@ -79,7 +82,7 @@ export async function apiKeyStatus(token, { fetchImpl, signal, timeoutMs = 15_00
  * 包装层的「鉴权失败 → 自动续期 → 重跑一次」永远不触发（412 轮换后用户只能手动重登）。
  */
 function authTagged(result, json, error) {
-  const code = Number(json?.code)
+  const code = bizCodeOf(json?.code)
   // 1.3.7：HTTP 403 须带鉴权信封才算 auth（裸 403/无鉴权字段的 JSON 403 是 WAF/限流，不是令牌失效）。
   const rejected =
     code === 401 || code === 403 || code === 412 || result?.status === 401 ||
@@ -112,8 +115,8 @@ export async function createConsumerKey(token, { fetchImpl, signal, timeoutMs = 
   const json = result.json ?? {}
   // data 可能是字符串（完整 key）或对象（{apiKey}）：str(对象) 得 "[object Object]" 会压掉对象兜底。
   const key = typeof json.data === "string" ? json.data.trim() : str(json.data?.apiKey)
-  if (Number(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "create" }
-  if (Number(json.code) === 301) return { ok: false, exists: true, error: "个人 API Key 已存在（接口只返回掩码）；要拿完整 key 需重置（action=reset，旧 key 会失效）" }
+  if (bizCodeOf(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "create" }
+  if (bizCodeOf(json.code) === 301) return { ok: false, exists: true, error: "个人 API Key 已存在（接口只返回掩码）；要拿完整 key 需重置（action=reset，旧 key 会失效）" }
   return authTagged(result, json, str(json.msg) || "创建 API Key 失败")
 }
 
@@ -129,7 +132,7 @@ export async function resetOpenapiKey(token, { fetchImpl, signal, timeoutMs = 20
   })
   const json = result.json ?? {}
   const key = typeof json.data === "string" ? json.data.trim() : str(json.data?.apiKey)
-  if (Number(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "reset" }
+  if (bizCodeOf(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "reset" }
   // 重置是破坏性写操作：这里只标 reason:"auth"（让上层提示重新登录），**不**标 authRejected ——
   // 自动重跑会在用户拿到 key 之后再轮换一次，把刚给出的 key 当场作废。
   const tagged = authTagged(result, json, str(json.msg) || "重置 API Key 失败")

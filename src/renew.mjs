@@ -1,4 +1,4 @@
-import { decodeJwt, jwtExpiry } from "./auth.mjs"
+import { bizCodeOf, jwtExpiry, jwtSubject } from "./auth.mjs"
 import { UC, WEB_ORIGIN } from "./context.mjs"
 import { request, numMs, str, isVibexAuthFailure } from "./http.mjs"
 import { writeSession } from "./session.mjs"
@@ -45,7 +45,10 @@ function keepaliveRegistry() {
 
 /** 明确表示「这把 seed 不被接受」的业务码：同域鉴权层共享，换域没有意义。 */
 function isAuthReject(result) {
-  const code = Number(result?.json?.code)
+  // 1.3.16：与 http.isVibexAuthFailure / vibex.call 的 numericCode 同源——旧版裸 Number(code)
+  // 把 {code:[403]} / {code:[412]} 强转成鉴权码，JSON 形 WAF/限流信封被判终局 auth，
+  // 上层 failInfo.reason="auth" → plugin.refresh 抛 signIn:expired，把健康账号标死（粘性）。
+  const code = bizCodeOf(result?.json?.code)
   const msg = str(result?.json?.msg)
   if (code === 401 || code === 403 || code === 412) return true
   // 1.3.3：HTTP 401/412 是鉴权层的明确拒绝，换域无意义；HTTP 403 不是——
@@ -82,7 +85,9 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
       signal
     })
     const json = result.json
-    if (!result.ok || !json || Number(json.code) !== 0) {
+    // 1.3.16：成功码走 bizCodeOf（fail-closed）——旧版 Number(json.code) 让 {code:[0]} / {code:" "} /
+    // {code:false} 强转成 0，畸形信封被当续期成功并收养其中的 access_token。缺失码仍不算成功。
+    if (!result.ok || !json || bizCodeOf(json.code) !== 0) {
       // 1.3.7：非鉴权失败保留传输层真因（http/timeout/network/aborted），不再一律压成 auth——
       // 否则上层按 reason 判终局时会把断网/5xx 误判成「令牌已废」标 expired。
       const rejected = isAuthReject(result)
@@ -182,7 +187,9 @@ function adoptable(candidate, current, expected) {
   const next = str(candidate).trim()
   if (!next) return false
   if (next === current) return false
-  const got = str(decodeJwt(next)?.sub ?? "")
+  // 1.3.16：sub 走 jwtSubject 定型——旧版 str(sub ?? "") 让 sub:false → "false"、sub:{} → "[object Object]"
+  // 都是 truthy，不可归属的令牌被当成合法身份收养（并把假 userId 写进分会话）。
+  const got = jwtSubject(next)
   if (!got) return false
   if (expected && expected !== got) return false
   const nextExp = jwtExpiry(next)
@@ -216,7 +223,7 @@ export async function ensureFreshWeb(
 ) {
   const current = str(webToken).trim()
   const scope = str(fp).trim()
-  const expected = str(userId).trim() || str(decodeJwt(current)?.sub ?? "").trim()
+  const expected = str(userId).trim() || jwtSubject(current)
   const refresh = rotatedRefreshOf(scope, directory, expected) || str(refreshToken).trim()
   const expiry = jwtExpiry(current)
   const remaining = expiry === null ? null : expiry - Date.now()
@@ -298,7 +305,7 @@ export async function ensureFreshWeb(
       if (failInfo) failInfo.reason = slot.reason
       return current
     }
-    const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
+    const got = jwtSubject(renewed.accessToken)
     // 归属闸：新令牌必须带 sub；有账号作用域时 sub 必须相等。任一方缺失一律拒绝收养
     // （令牌无 sub 无法归属，收养它等于把不可辨识的凭据写进别的账号会话）。
     if (!got) {
@@ -350,7 +357,7 @@ export async function seedRefreshToken(
   const current = str(webToken).trim()
   if (!current) return current
   const scope = str(fp).trim()
-  const expected = str(userId).trim() || str(decodeJwt(current)?.sub ?? "").trim()
+  const expected = str(userId).trim() || jwtSubject(current)
   const refresh = rotatedRefreshOf(scope, directory, expected) || str(refreshToken).trim()
   // 1.3.7：与保活/请求路径共享 60s 复用槽——登录回调与保活 tick 同秒并发时，同一 access seed
   // 被轮换两次服务端只留最后一次，另一次当场 412。刚续过且新令牌仍够用就直接复用，不再打网络。
@@ -378,7 +385,7 @@ export async function seedRefreshToken(
     slot.reason = renewed.reason || "auth"
     return current
   }
-  const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
+  const got = jwtSubject(renewed.accessToken)
   if (!got) {
     persistRotatedRefresh(renewed, directory, scope, expected)
     return current

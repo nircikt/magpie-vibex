@@ -1,6 +1,6 @@
 import { API, UC } from "./context.mjs"
 import { isVibexAuthFailure, num, request, str } from "./http.mjs"
-import { credentialKind, vibexHeaders, newerWebToken } from "./auth.mjs"
+import { bizCodeOf, credentialKind, vibexHeaders, newerWebToken } from "./auth.mjs"
 import { accountSession } from "./store.mjs"
 
 // 额度卡片：只有拿到 VibeX 网页令牌才有数据（RunningHub API Key 本身查不到配额）。
@@ -64,7 +64,9 @@ async function fetchPointSummary({ token, fetchImpl, signal }) {
     signal
   })
   if (result.status === 401 || isVibexAuthFailure(result.json)) return { authFail: true }
-  if (!result.ok || !result.json || Number(result.json.code) !== 0) return null
+  // 1.3.16：成功码走 bizCodeOf（fail-closed）——旧版 Number(code) 把 [0]/false/" " 强转成 0，
+  // 畸形信封的 data 被当真实积分余额画进额度窗（编造读数）。缺失码仍不算成功。
+  if (!result.ok || !result.json || bizCodeOf(result.json.code) !== 0) return null
   return result.json.data ?? null
 }
 
@@ -184,7 +186,9 @@ export function usageHook({ fetchImpl, directory } = {}) {
     const metadata = record?.metadata && typeof record.metadata === "object" ? record.metadata : {}
     // 1.3.14：metadata 与顶层两枚皆 web 时按 exp 择优（与 store/llm/plugin 四读取器同源）。
     const topKey = str(record?.key).trim() || str(record?.access).trim() || str(record?.apiKey).trim()
-    const metaWeb = str(metadata.vibexToken ?? record?.vibexToken)
+    // 1.3.16：与 store.readCredential / llm.credentials 同口径 trim——旧版 str() 不 trim，
+    // vibexToken:"   " 是 truthy，绕过「无网页令牌」早退，拿空白 Bearer 白打两次上游并把 plan 报成 VibeX。
+    const metaWeb = str(metadata.vibexToken ?? record?.vibexToken).trim()
     const topWeb = credentialKind(topKey) === "web" ? topKey : ""
     let token = metaWeb && topWeb ? (newerWebToken(metaWeb, topWeb) || metaWeb) : (metaWeb || topWeb)
     if (!token) {
