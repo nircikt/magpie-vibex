@@ -188,6 +188,9 @@ export function scanLocalTokens({ env = process.env, platform = process.platform
             profile: profileDir.split(/[\\/]/u).pop(),
             file: file.path,
             mtime: file.mtime,
+            // 1.3.5：weak 必须原样带过来——tokensInFile 标了它，排序也读它，中间这层漏掉就永远
+            // 退化为「只比 host/exp/mtime」，兜底 JWT 凭更晚的 exp 挤掉真令牌（KNOWN_ISSUES ⑨）。
+            weak: hit.weak === true,
             userId: String(claims?.sub ?? ""),
             expiresAt: Number(claims?.exp ?? 0) * 1000 || null
           })

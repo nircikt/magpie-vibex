@@ -129,6 +129,8 @@ export async function resetOpenapiKey(token, { fetchImpl, signal, timeoutMs = 20
 export async function resolveChatKey(token, { fetchImpl, signal, timeoutMs } = {}) {
   const created = await createConsumerKey(token, { fetchImpl, signal, timeoutMs })
   if (created.ok) return { ok: true, key: created.key, source: "auto:create" }
-  if (created.exists) return { ok: false, needsReset: true, error: created.error }
-  return { ok: false, error: created.error }
+  // 1.3.5：失败必须透传 reason/authRejected/status——旧版重建对象把 authTagged 打好的标记剥掉，
+  // 令牌轮换后 create 永远不触发「刷新后重跑」（create 是幂等的，重跑安全），与 status 行为不一致。
+  if (created.exists) return { ...created, needsReset: true }
+  return created
 }

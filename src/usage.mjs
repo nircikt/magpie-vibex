@@ -93,7 +93,9 @@ function buildWindows({ lite, points }) {
     // 铁律：厂商没报 used（tokens_weighted 缺失）就绝不写 used=0（0=已用尽会误路由）
     const hasUsed = reported(liteData?.tokens_weighted)
     const hasLimit = limit > 0
-    const pct = hasUsed && hasLimit ? Number(((used / limit) * 100).toFixed(2)) : undefined
+    // 1.3.5：超额（used>limit）时 pct 会 >100，windowOf 的 0–100 门槛把 used 整个丢掉，
+    // 恰好在最需要进度指示的超额告警时刻消失。钳到 [0,100] 再给 used；amount/limit 保留原值。
+    const pct = hasUsed && hasLimit ? Math.min(100, Math.max(0, Number(((used / limit) * 100).toFixed(2)))) : undefined
     windows.push(
       windowOf({
         id: "vibex-lite-daily",

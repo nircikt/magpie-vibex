@@ -83,7 +83,36 @@ export async function fetchCatalog({ region = DEFAULT_REGION, fetchImpl, force =
     models[FELL_BACK] = true
     return models
   }
-  if (!force && inflight.has(base)) return inflight.get(base)
+  if (!force && inflight.has(base)) {
+    // 1.3.5（P1）：共享 inflight 不能继承任何调用方的预算/取消。旧版直接 await 别人的任务，
+    // 第一个调用方用默认 20s 发起后，provider.models 带着 6s 预算进来会等满 20s → 宿主 out.late；
+    // 已取消的调用方也要等到别人完成。现在本调用者独立计时/取消，到点即回带 fellBack 的兜底目录，
+    // 不 abort 共享请求（别人还在等真实目录）。
+    const shared = inflight.get(base)
+    let settled = false
+    const fallback = () => {
+      if (settled) return null
+      settled = true
+      const models = cached?.models?.length ? cached.models.slice() : fallbackCatalog(region)
+      models[FELL_BACK] = true
+      return models
+    }
+    return await Promise.race([
+      shared,
+      new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(fallback()), numMs(timeoutMs, 20_000))
+        if (timer.unref) timer.unref()
+        const onAbort = () => resolve(fallback())
+        if (signal?.aborted) onAbort()
+        else signal?.addEventListener?.("abort", onAbort, { once: true })
+        const clear = () => {
+          clearTimeout(timer)
+          signal?.removeEventListener?.("abort", onAbort)
+        }
+        shared.then(clear, clear)
+      })
+    ])
+  }
 
   const task = (async () => {
     // 1.3.2：① budgetMs 可传（provider.models 钩子的剩余预算只有几秒，原来写死 20s 必超时 →
@@ -126,11 +155,78 @@ function jsonResponse(status, payload, extraHeaders = {}) {
   })
 }
 
+// 读响应体必须有上限：401/429 的错误信封和 200 的 JSON 完成体都在 watchdog 之外，
+// 上游回个永不结束的 body 就能把整次请求挂死。到点取消底层 body，避免连接/计费继续跑。
+async function readCappedText(response, ms) {
+  const body = response.body
+  // 用 reader 而不是 response.text()：text() 会锁住流，超时后再 body.cancel() 会因「已锁定」抛错，
+  // 底层流根本取消不掉（连接/计费继续跑）。reader.cancel() 才能真正关掉上游。
+  if (!body || typeof body.getReader !== "function") {
+    let timer = null
+    const guard = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), ms)
+      if (timer.unref) timer.unref()
+    })
+    try {
+      return await Promise.race([response.text().catch(() => ""), guard])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let out = ""
+  let timer = null
+  let timedOut = false
+  const guard = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      resolve(null)
+    }, ms)
+    if (timer.unref) timer.unref()
+  })
+  try {
+    for (;;) {
+      const chunk = await Promise.race([reader.read(), guard])
+      if (chunk === null) {
+        try {
+          await reader.cancel()
+        } catch {
+          // 已关流就算了
+        }
+        return null
+      }
+      if (chunk.done) break
+      out += decoder.decode(chunk.value, { stream: true })
+    }
+    out += decoder.decode()
+    return out
+  } catch {
+    return timedOut ? null : ""
+  } finally {
+    if (timer) clearTimeout(timer)
+    try {
+      reader.releaseLock()
+    } catch {
+      // cancel 后已释放
+    }
+  }
+}
+
 // 网关错误映射：401 → 指引自动创建/重置 API Key；429+insufficient → 余额不足（免费额度不覆盖按量计费）。
 // 只动 401/429 的错误信封，其余响应（含 SSE 流）原样透传。
-async function mapGatewayError(response) {
+async function mapGatewayError(response, idleTimeoutMs) {
   if (response.status !== 401 && response.status !== 429) return response
-  const text = await response.text().catch(() => "")
+  const retryAfter = response.headers?.get?.("retry-after")
+  const extra = retryAfter ? { "Retry-After": retryAfter } : {}
+  const text = await readCappedText(response, numMs(idleTimeoutMs, 10_000))
+  if (text === null) {
+    return jsonResponse(
+      response.status,
+      { error: { message: response.status === 401 ? "API Key 校验超时，请稍后重试" : "网关限流响应读取超时，请稍后重试" } },
+      { ...extra, "X-Magpie-Sign-In": "kept" }
+    )
+  }
   let payload = null
   try {
     payload = JSON.parse(text)
@@ -156,10 +252,6 @@ async function mapGatewayError(response) {
   const error = body.error && typeof body.error === "object" ? body.error : { message: String(body.error ?? "") }
   error.message = `${str(error.message)}（${hint}）`
   body.error = error
-  // 重建信封时保留上游 Retry-After（P3：加 hint 不得丢退避提示）。
-  const extra = {}
-  const retryAfter = response.headers?.get?.("retry-after")
-  if (retryAfter) extra["Retry-After"] = retryAfter
   return jsonResponse(response.status, body, extra)
 }
 
@@ -204,20 +296,15 @@ async function gatewayFetch(doFetch, input, init, { timeoutMs } = {}) {
 // 网关 200 响应归一（A1/C1）：SSE 套空闲看门狗；200+JSON 业务错误信封解 body 归一真实状态码；
 // stream:true 收到合法 JSON 完成体折成 SSE（否则 AI SDK 等不到 data: 帧空回复）。
 async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs) {
-  const mapped = await mapGatewayError(response)
+  const mapped = await mapGatewayError(response, idleTimeoutMs)
   if (mapped.status !== 200) return mapped
   const contentType = str(mapped.headers?.get?.("content-type")).toLowerCase()
   if (contentType.includes("text/event-stream")) return wrapGatewaySseIdle(mapped, numMs(idleTimeoutMs, 60_000))
   // 1.3.2：200 但响应体涓流/挂死时 text() 会一直等下去（SSE 分支早有看门狗，这条非流式路径没有）。
   // 用同一个 idleTimeoutMs 兜底：到点 504+kept（瞬时，不标账号坏，可 failover）。
   const bodyIdleMs = numMs(idleTimeoutMs, 60_000)
-  let bodyTimer = null
-  const bodyGuard = new Promise((resolve) => {
-    bodyTimer = setTimeout(() => resolve(null), bodyIdleMs)
-    if (bodyTimer.unref) bodyTimer.unref()
-  })
-  const text = await Promise.race([mapped.text().catch(() => ""), bodyGuard])
-  if (bodyTimer) clearTimeout(bodyTimer)
+  // 1.3.5：到点时 readCappedText 会 cancel 底层 body（旧版只是 resolve 504，上游继续生成/计费）。
+  const text = await readCappedText(mapped, bodyIdleMs)
   if (text === null) {
     return jsonResponse(
       504,
@@ -244,7 +331,7 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs) {
       const message = str(err?.message || json.msg || json.message || text.slice(0, 300))
       let status = Number(err?.status ?? err?.code ?? json.code)
       if (!Number.isFinite(status) || status < 400 || status > 599) status = 502
-      if (status === 502 && /insufficient|quota|余额|额度/u.test(message)) status = 429
+      if (status === 502 && /insufficient|quota|余额|额度/u.test(`${message} ${str(err?.code)} ${str(json.code)}`)) status = 429
       const extra = {}
       if (status >= 500) extra["X-Magpie-Sign-In"] = "kept"
       if (status === 429) extra["Retry-After"] = "60"
@@ -718,6 +805,11 @@ function freeErrorResult(result) {
   }
   if (result.reason === "closed" || result.reason === "network" || result.reason === "timeout" || /DEPLOY_ERROR|code 1002|SOURCE_TURN_RUNNING|SOURCE_SESSION_ACTIVE|超时|连接已关闭/u.test(msg)) {
     return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" }) // 瞬时：不标账号坏
+  }
+  // 1.3.5：上游 error 帧 / result.is_error 常带非常规 code（如「服务端错误 (WHATEVER)」），
+  // 旧版掉到 502 → 宿主把模型判坏并指数重试，与「容器/服务端瞬时故障用 503+kept」的约定相悖。
+  if (["server", "result", "meta", "switch"].includes(str(result.reason))) {
+    return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" })
   }
   return jsonResponse(502, body)
 }

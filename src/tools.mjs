@@ -377,9 +377,10 @@ async function toolApiKey(ctx, args = {}) {
   if (action === "create") {
     const resolved = await resolveChatKey(credential.webToken, opts)
     if (!resolved.ok) {
+      // 1.3.5：走 fail() 保留 reason/authRejected（create 幂等，鉴权拒绝可安全重跑），
+      // 不再手拼对象把标记剥掉；needsReset 提示照旧。
       return {
-        ok: false,
-        error: resolved.error,
+        ...fail(resolved),
         ...(resolved.needsReset
           ? { needsReset: true, hint: "个人 API Key 已存在但插件没存过完整值：确认要换新 key 时用 action=reset + confirm:true（旧 key 立即失效）。" }
           : {})
@@ -1349,12 +1350,16 @@ export const TOOL_DEFINITIONS = {
     execute: toolActivities
   },
   favorites: {
-    description: "我收藏的 VibeX 作品列表；传 appId + action=add/remove 收藏或取消收藏（add 走上游实证的 PUT + source:gallery）。",
+    description: "我收藏的 VibeX 作品列表（action=list 支持 limit/offset 翻页，默认前 50 条）；传 appId + action=add/remove 收藏或取消收藏（add 走上游实证的 PUT + source:gallery）。",
     args: {
       type: "object",
       properties: {
         appId: { type: "string", description: "作品 id（app-…）" },
         action: { type: "string", enum: ["list", "add", "remove"], description: "默认 list" },
+        // 1.3.5：execute 早已支持 limit/offset，但 schema 没声明且 additionalProperties:false，
+        // 宿主按 schema 生成/校验调用时根本传不进来——翻页修复在生产不可达。补上接线。
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "action=list 返回条数，默认 50" },
+        offset: { type: "integer", minimum: 0, description: "action=list 起始偏移，默认 0；配合 hasMore 翻页" },
         account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false

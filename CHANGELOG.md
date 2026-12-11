@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## 1.3.5 — 2026-12-11
+
+**第五轮自检版**：三条并行审计线（网关登录 / 存储导入 / 工具与额度）重新过一遍 1.3.4，修掉 10 个真实缺陷，其中 3 个 P1 会让登录/自愈/翻页在生产实际失效。179/179 单测绿（新增 `tests/round7-fixes-135.test.mjs` 11 条）+ `scripts/check.mjs` 离线通过。
+
+- **修 P1 粘贴网页令牌 `decodeJwt` 未导入**：`verifyFast` 超时回落（`unverified:true`、无 userId）时，登录路径调用未导入的 `decodeJwt` 直接 `ReferenceError`，粘贴登录当场崩溃。现从 `auth.mjs` 导入；本地解 JWT 的 `sub` 不再依赖网络。
+- **修 P1 自动铸的 API Key 写错会话文件**：`autoChatKey` 不带指纹写**全局** `vibex-session.json`，而 `successOf`/loader 只读**分账号**文件 —— 命中非空分会话后全局文件永不被收养，自动创建的 key 读不到，第二次登录 `createConsumer` 命中 301 → 401 `vibex_web_token_is_not_api_key`。现 `fp` 一次算定并贯穿 `upgradeChat`/`autoChatKey`/`successOf`，令牌轮换也不漂移。
+- **修 P1 `api_key create` 鉴权失败丢 `reason`/`authRejected`**：`resolveChatKey` 与 create 分支重建对象把 `authTagged` 打好的标记剥掉，令牌轮换后 create 永不触发「刷新后重跑」（create 幂等、重跑安全），与 status 行为不一致。现透传标记并走 `fail()`。
+- **修 P1 共享目录 inflight 拖垮短预算调用方**：`fetchCatalog` 第二个调用方直接 await 第一个任务，继承其默认 20s 预算与取消 —— 宿主带 6s 预算进来会等满 20s（`out.late`），已取消者也要等别人完成。现本调用者独立计时/取消，到点回带 `fellBack` 的兜底目录，不 abort 共享请求。
+- **修 P2 401/429 与 200 JSON 完成体读取无上限**：错误信封/完成体在 watchdog 之外，上游回个永不结束的 body 就把整次请求挂死。现 `readCappedText` 用 reader 限时读取，到点 `reader.cancel()` 真正关掉底层流（旧 `response.text()` 锁流后 `body.cancel()` 会因已锁定抛错、取消不掉）。
+- **修 P2 本机令牌扫描 weak 降级失效**：`tokensInFile` 标了 `weak`、排序也读它，但 `scanLocalTokens` 的 `found.push` 漏传该字段 → 排序恒退化，兜底 JWT 凭更晚 exp 挤掉真令牌。现原样带 `weak`。
+- **修 P2 `favorites` 翻页 schema 未接线**：execute 早已支持 `limit`/`offset`，但 schema 没声明且 `additionalProperties:false`，宿主按 schema 生成/校验调用时根本传不进来 —— 1.3.3 的翻页修复在生产不可达。现补 `limit`/`offset` 属性。
+- **修 P2 200 业务错误额度判定只看 message**：`insufficient_quota` 在 `error.code` 里、message 是通用文案时漏判 429。现把 `code` 一并纳入匹配。
+- **修 P2 免费通道非常规服务端错误掉 502**：`reason ∈ {server,result,meta,switch}` 的非常规 code 旧版落 502 → 宿主把模型判坏并指数重试，与「容器/服务端瞬时故障用 503+kept」相悖。现归 503+kept。
+- **修 P3 超额用量 `used` 被整体丢弃**：`tokens_weighted > limit` 时 pct>100，`windowOf` 的 0–100 门槛把 `used` 清空，恰好在超额告警最关键时看不到进度。现钳到 [0,100]，`amount`/`limit` 保留原值。
+- **修 P3 监听器/定时器泄漏**：`sleep` 与 `verifyFast` 在宿主长寿命 signal 上挂匿名监听器、8s 预算定时器不清理，SSO 轮询/多次粘贴会一路累积。现具名监听器摘除 + 定时器收口。
+
+**已知遗留（仍在清单上）**：① `capabilities action=set` 仍无 `confirm` 门；② `budgetMs` 仍只有 `publish` 消费；③ Host 刷新路径的 `metadata` 改写仍可能触发一次指纹漂移认领写入（可自愈，多一次写盘）。
+
 ## 1.3.4 — 2026-12-11
 
 **第四轮自检版**：清掉 1.3.3 遗留清单里的 4 个真实缺陷（WS 总预算 / close 真因 / 二进制帧 / 凭据缓存污染），外加会话指纹漂移认领与保活告警。168/168 单测绿（新增 `tests/round6-fixes-134.test.mjs` 7 条）+ `scripts/check.mjs` 离线通过。

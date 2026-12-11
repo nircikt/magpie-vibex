@@ -1,5 +1,5 @@
 import { API_KEY_PAGE, SSO_LOGIN, VIBEX_HOME } from "./context.mjs"
-import { accountLabel, credentialKind, isExpired, jwtExpiry, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
+import { accountLabel, credentialKind, decodeJwt, isExpired, jwtExpiry, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
 import { pickFetch, request, str } from "./http.mjs"
 import { LOCAL_IMPORT_HINT, pickBrowserToken, scanLocalApiKey, scanLocalTokens } from "./local-import.mjs"
 import { seedRefreshToken } from "./renew.mjs"
@@ -13,16 +13,20 @@ const POLL_BUDGET_MS = 180_000
 
 function sleep(ms, signal) {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      // 1.3.5：具名监听器必须摘除——SSO 轮询 3 分钟 ≈90 次，挂在宿主长寿命 signal 上会一路累积。
+      signal?.removeEventListener?.("abort", onAbort)
+      resolve()
+    }
+    const onAbort = () => done()
+    const timer = setTimeout(done, ms)
     if (timer.unref) timer.unref()
-    signal?.addEventListener?.(
-      "abort",
-      () => {
-        clearTimeout(timer)
-        resolve()
-      },
-      { once: true }
-    )
+    if (signal?.aborted) done()
+    else signal?.addEventListener?.("abort", onAbort, { once: true })
   })
 }
 
@@ -46,12 +50,16 @@ function chatKeyFor({ webToken, options, localApiKey }) {
 
 // 登录成功后顺手把对话 key 备好：只做非破坏的 create（已存在返回 needsReset，不动现有 key）。
 // 成功时完整 key 只写进插件自有会话缓存（vibex-session.json），不碰 magpie 的 plugin-auth.json。
-async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory } = {}) {
+// 1.3.5（P1）：必须带 fp 写进**分账号**会话。旧版写全局文件，而 successOf 写分账号文件；
+// loader 只读分账号文件，一旦命中非空分会话就不再收养全局文件 → 自动铸的 key 永远读不到，
+// 第二次登录 createConsumer 命中 301 needsReset → 401 vibex_web_token_is_not_api_key。
+async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory, fp } = {}) {
   if (!webToken) return { chat: null, needsReset: false }
   try {
     const resolved = await resolveChatKey(webToken, { fetchImpl, signal, timeoutMs })
     if (resolved.ok) {
-      writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source })
+      const saved = writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp || undefined)
+      if (!saved.ok) return { chat: null, needsReset: false }
       return { chat: { key: resolved.key, source: resolved.source }, needsReset: false }
     }
     return { chat: null, needsReset: resolved.needsReset === true }
@@ -61,9 +69,9 @@ async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory }
 }
 
 // 没有现成 API Key（chat.source=web-token）时才去自动创建；created 后 chat 换成真 key。
-async function upgradeChat(chat, webToken, { fetchImpl, signal, timeoutMs, directory } = {}) {
+async function upgradeChat(chat, webToken, { fetchImpl, signal, timeoutMs, directory, fp } = {}) {
   if (chat.source !== "web-token") return { chat, needsReset: false }
-  const auto = await autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory })
+  const auto = await autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory, fp })
   return { chat: auto.chat ?? chat, needsReset: auto.needsReset }
 }
 
@@ -184,16 +192,24 @@ async function verifyFast(token, { fetchImpl, signal } = {}) {
   if (!token) return { ok: false, error: "空令牌" }
   if (isExpired(token)) return { ok: false, error: "这份令牌已过期（JWT exp 已过），请重新获取" }
   const controller = new AbortController()
+  const onAbort = () => controller.abort()
   if (signal?.aborted) controller.abort()
-  else signal?.addEventListener?.("abort", () => controller.abort(), { once: true })
+  else signal?.addEventListener?.("abort", onAbort, { once: true })
+  let timer = null
   const budget = new Promise((resolve) => {
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       controller.abort()
       resolve({ ok: true, unverified: true })
     }, 8_000)
     if (timer.unref) timer.unref()
   })
-  return Promise.race([verifyCandidate(token, { fetchImpl, signal: controller.signal }), budget])
+  try {
+    return await Promise.race([verifyCandidate(token, { fetchImpl, signal: controller.signal }), budget])
+  } finally {
+    // 1.3.5：胜出的那一路不许留下 8s 定时器与宿主 signal 上的监听器（长会话里按粘贴次数累积）。
+    if (timer) clearTimeout(timer)
+    signal?.removeEventListener?.("abort", onAbort)
+  }
 }
 
 export function methodsHook({ options = {}, fetchImpl } = {}) {
@@ -217,10 +233,15 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           let sawAuth = false
           const succeed = async (candidate, verified, source) => {
             const base = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
-            const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory })
+            const userId = str(verified.userId) || str(candidate.userId)
+            // 1.3.5：fp 一次算定，upgradeChat 与 successOf 共用；seedRefreshToken 轮换令牌后也不会
+            // 把自动铸好的 key 写进另一个分会话文件。
+            const fp = credentialFingerprint({ webToken: candidate.token, userId }) || undefined
+            const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory, fp })
             return successOf({
               webToken: candidate.token,
-              userId: verified.userId || candidate.userId,
+              userId,
+              fp,
               name: verified.name,
               plan: verified.wallet?.billing_version,
               chatKey: chat.key,
@@ -287,10 +308,13 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                   continue
                 }
                 const base = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
-                const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory })
+                const userId = str(verified.userId) || str(candidate.userId)
+                const fp = credentialFingerprint({ webToken: candidate.token, userId }) || undefined
+                const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory, fp })
                 return successOf({
                   webToken: candidate.token,
-                  userId: verified.userId || candidate.userId,
+                  userId,
+                  fp,
                   name: verified.name,
                   plan: verified.wallet?.billing_version,
                   chatKey: chat.key,
@@ -348,20 +372,22 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
         const verified = await verifyFast(raw, { fetchImpl: doFetch })
         if (!verified.ok) return { type: "failed", error: verified.error || "令牌验证失败" }
         // 秒回：本机 API Key 扫描与自动创建 key 都放后台（结果写会话缓存，loader/usage 随后拾取）。
+        // 1.3.5：verifyFast 超时回落没有 userId —— 必须本地解 JWT 的 sub（decodeJwt 从 auth 导入），
+        // 原来这里直接调用未导入的 decodeJwt 会 ReferenceError，粘贴登录当场失败。
+        const userId = str(verified.userId) || str(decodeJwt(raw)?.sub ?? "")
+        const fp = credentialFingerprint({ webToken: raw, userId }) || undefined
         const base = chatKeyFor({ webToken: raw, options, localApiKey: null })
         Promise.resolve()
           .then(async () => {
             const localApiKey = scanLocalApiKey()
             const withLocal = localApiKey?.key ? { key: localApiKey.key, source: localApiKey.source } : base
-            await upgradeChat(withLocal, raw, { fetchImpl: doFetch, timeoutMs: 8_000, directory })
+            await upgradeChat(withLocal, raw, { fetchImpl: doFetch, timeoutMs: 8_000, directory, fp })
           })
           .catch(() => {})
         return successOf({
           webToken: raw,
-          // 1.3.2：verifyFast 超时返回 {ok:true, unverified:true} 且**没有 userId**。userId 缺失会让
-          // 账号指纹退化成 sha256(令牌) —— 令牌轮换后指纹跟着变，refresh_token 落点漂移、分会话碎片化。
-          // JWT 里的 sub 本地就能解，不需要网络。
-          userId: str(verified.userId) || str(decodeJwt(raw)?.sub ?? ""),
+          userId,
+          fp,
           name: verified.name,
           plan: verified.wallet?.billing_version,
           chatKey: base.key,
