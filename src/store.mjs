@@ -18,7 +18,7 @@ export function storePath(directory) {
 }
 
 export function readStore(directory) {
-  // M12：进程内缓存（命中 30s / 未命中 5s，mtime+size 失效），不再每请求读盘解析
+  // M12：进程内缓存（命中 2s / 未命中 2s，mtime+size+ctime+ino 失效，见 json-cache），不再每请求读盘解析
   const parsed = readJsonCached(storePath(directory))
   return parsed && typeof parsed === "object" ? parsed : {}
 }

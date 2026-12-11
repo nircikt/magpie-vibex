@@ -1,5 +1,25 @@
 # CHANGELOG
 
+## 1.3.12 — 2026-12-11
+
+**第十二轮全面自检版**：三路并行审计（传输层 / 工具层 / 凭据登录续期层）+ 真实目录数据核对，修掉 14 处真实缺陷。281/281 单测绿（新增 `tests/round14-fixes-1312.test.mjs` 14 条回归，round13 缓存判据测试同步收紧）+ `scripts/check.mjs` 离线通过（新增工具 schema 静态闸）+ 全库零 FFFD。
+
+- **修 P1：并发 401 自愈互踩抹掉新 key（llm.mjs）**。1.3.11 的吊销自愈在声明并发 2 下可复现：晚到的 401 无条件清缓存/会话，把刚重建好的唯一完整新 key 抹掉，此后 create 撞 301 只回掩码 → 账号永久卡死只能破坏性 reset。现 compare-and-clear：清之前先看缓存/会话是否已是别人重建的新 key（有则直接用它重发）；只清「等于本请求死 key」的值；宣判 revoked 前再查一次并发写回。实测：修前 `{A:200,B:401,C:401,creates:3}` → 修后 `{A:200,B:200,C:200,creates:2}`。
+- **修 P2：纯 API Key 账号 401 缺 kept**。无 webToken 的账号不进自愈分支，旧版裸 401 被宿主标 `signIn:expired` 短路后续请求，reset 指引只出现一次。现 `mapGatewayError` 的 401 恒带 `X-Magpie-Sign-In: kept`（与 web 账号同口径），账号保留、指引可达。
+- **修 P2：rate 读错层级**。真实目录 29/30 模型的折扣率在 `pricing.discountRate`，旧版只读顶层 `discountRate` → 全网关模型 rate 缺失。现 pricing 优先、顶层兜底；`null`/空串不编造。
+- **修 P2：权威 input_modalities 三层同源**。glm-5.4 的 `file` 模态旧版在拍平时丢失 → document 标志 false → PDF 附件被静默关掉。现 `toModelEntry` 先从权威模态数组派生全部扁平标志（file/pdf→document），`modelEntries`/静态表优先透传权威数组（实测三层 `input.pdf:true`、`attachment:true`）。
+- **修 P2：apps 单飞继承首调用方 signal/预算**。共享 GET 任务旧版带第一个调用方的 signal 与超时：A 取消 → 未取消的 B 也拿 aborted；A 预算 30ms → B 的 5s 预算同样 30ms 超时。现共享任务不带任何调用方 signal（30s 共享上限），每个调用方独立 race 自己的预算/取消。
+- **修 P2：price-preview 形状守卫**。200 但缺任何价格信息旧版报 ok:true（假成功）；业务错分支漏 note/action/endpoint；未报字段被写死（currency:"CNY"、freeLimit:false）。现缺价如实 ok:false + note；业务错带全上下文；未报字段一律省略。
+- **修 P3：invalidate 后 memo 复活**。在途 GET 的写回可把刚作废的旧快照写回 memo。现 epoch 计数守卫写回；`invalidateAppsCache` 连 metaCache 一起清；APP_DELETING 走同一作废路径；`app_action delete` / `app_create` 成功后主动作废 apps 缓存。
+- **修 P3：截断提示头被腰斩**。system 长度落在 59894–59923 窄窗口时第二遍兜底把「已丢弃最早的 N 字符」提示头切成残片（30 个长度全复现）。现提示头按原子处理：要么完整保留要么整个丢弃，绝不留残片。
+- **修 P3：generate query 超时语义**。查询超时旧版与任务失败同形，模型易当永久失败重新 submit。现 `timed_out:true` + 「稍后用同一 taskId 再 query（不要重新 submit）」指引；业务错分支补 taskId。
+- **修 P3：SSO 轮询 sleep 未夹 deadline**。最后一轮可在 deadline-ε 开始再睡 8s（实际 ~188s 才返回，文案称 3 分钟），末段 sleep 期间写入的令牌永不被扫到。现 sleep 夹到剩余预算 + 退出前补扫一次。
+- **修 P3：FILE_SCAN_CACHE 判据与淘汰**。失效判据收紧为 mtime+size+ctime+ino（对齐本仓库 json-cache.sameFile，NTFS 同毫秒等长覆盖不再误复用）；满 512 时按插入序淘汰最旧一条而非全清（多浏览器×多 profile 机器 memo 不再 thrashing）。
+- **修 P3：seedRefreshToken 双消费**。登录回调铸 seed 与请求/保活续期同时在途时同一枚一次性 refresh_token 被轮换两次（败者 412）。现与 ensureFreshWeb 共用同一把按账号单飞锁（同 taskKey 公式）。
+- **修 P3：degraded 空集标注**。目录拉取失败时按新能力位（vision/video/document/webSearch/structuredOutputs/contextCache/reasoning）过滤得到的空集，warning 明确「这些位均为未知、按 false 处理，空集不代表真实无支持」。
+- **清理**：删除死代码 `conservativeTable`（无调用方）；store.mjs 注释漂移修正（缓存实为 2s/2s，非 30s/5s）。
+- **check.mjs 新增工具 schema 静态闸**：顶层 args 必须 `additionalProperties:false`；嵌套对象 schema 必须显式声明 additionalProperties；enum 必须非空字符串数组。防「schema 与 execute 漂移」类缺陷复发。
+
 ## 1.3.11 — 2026-12-11
 
 **第十一轮「能力位 + 效率 + 自愈」版**：三路并行审计（能力位契约 / 效率热路径 / 凭据自愈）重过 1.3.10，修掉 12 处真实缺陷并补齐两项 backlog 功能。267/267 单测绿（新增 `tests/round13-fixes-1311.test.mjs` 20 条）+ `scripts/check.mjs` 离线通过 + 全库零 FFFD。

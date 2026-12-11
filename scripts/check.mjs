@@ -176,6 +176,32 @@ try {
     check(sawSignal, "buildTools 的 execute 包装必须把宿主 ctx（abort/directory）传进去")
   }
 
+  // 1.3.12：工具 schema 静态闸——顶层 args 必须 additionalProperties:false（宿主按声明裁剪入参，
+  // 漏声明的字段会被静默丢掉）；嵌套对象 schema 必须显式声明 additionalProperties（布尔）；
+  // enum 必须是非空字符串数组。防「schema 与 execute 漂移」类缺陷（1.3.5 limit/offset 同款）复发。
+  {
+    const { TOOL_DEFINITIONS } = await import(url4(join(ROOT, "src/tools.mjs")))
+    const problems = []
+    const walkSchema = (node, path) => {
+      if (!node || typeof node !== "object") return
+      if (node.type === "object" || node.properties) {
+        if (typeof node.additionalProperties !== "boolean") problems.push(`${path} 缺显式 additionalProperties`)
+        for (const [key, sub] of Object.entries(node.properties ?? {})) walkSchema(sub, `${path}.${key}`)
+      }
+      if (node.enum !== undefined) {
+        if (!Array.isArray(node.enum) || node.enum.length === 0 || node.enum.some((x) => typeof x !== "string")) {
+          problems.push(`${path}.enum 必须是非空字符串数组`)
+        }
+      }
+      if (node.items) walkSchema(node.items, `${path}[]`)
+    }
+    for (const [name, def] of Object.entries(TOOL_DEFINITIONS)) {
+      if (def.args?.additionalProperties !== false) problems.push(`${name}.args 必须 additionalProperties:false`)
+      walkSchema(def.args, name)
+    }
+    check(problems.length === 0, `工具 schema 闸：${problems.slice(0, 6).join("；")}`)
+  }
+
   // 零真实网络断言：整个自检期间 globalThis.fetch 已被 stub 替换，
   // 所有网络意图都只进 networkLog；这里如实列出供人工复核。
   check(networkLog.every((entry) => typeof entry.url === "string"), "networkLog 形状异常")

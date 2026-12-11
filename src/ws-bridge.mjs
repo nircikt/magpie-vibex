@@ -57,30 +57,64 @@ const appPoolCache = (globalThis.__magpieVibexAppPool ??= new Map())
 const APPS_MEMO_TTL_MS = 2_000
 const appsMemo = (globalThis.__magpieVibexAppsMemo ??= new Map())
 const appsInflight = (globalThis.__magpieVibexAppsInflight ??= new Map())
+// 1.3.12：代际计数——invalidate 时 +1；在途 GET 回写前比对代际，不一致就丢弃，
+// 否则「作废后旧快照复活 memo」，2s 内并发请求再次选中已删 app（审计探针 resurrected:true）。
+const appsEpoch = (globalThis.__magpieVibexAppsEpoch ??= new Map())
+function bumpAppsEpoch(key) {
+  appsEpoch.set(key, (appsEpoch.get(key) ?? 0) + 1)
+  capMap(appsEpoch)
+}
 export function invalidateAppsCache(token) {
   const key = accountKeyOf(token)
+  bumpAppsEpoch(key)
   appsMemo.delete(key)
   appPoolCache.delete(key)
+  // 1.3.12：metaCache（5min）也要清——它指向被删 app 时下一轮免费请求仍白跑一轮 APP_DELETING。
+  metaCache.delete(key)
 }
 
+// 1.3.12：共享单飞任务不继承任何调用方的 signal/预算（fetchCatalog 1.3.5 / createAppOnce 同款铁律）——
+// 旧版首个调用方的 signal/timeoutMs 原样进共享任务：A 取消 → 未取消的 B 也拿 aborted；
+// A 只剩 30ms → 5s 预算的 B 同样 30ms 超时。现在共享任务固定宽超时、无 signal，
+// 每个调用方按自己的预算/取消独立竞速。
+const APPS_SHARED_TIMEOUT_MS = 30_000
 export async function fetchAppMetas(options = {}) {
   const key = accountKeyOf(options.token)
   const cached = appsMemo.get(key)
   if (cached && Date.now() - cached.at < APPS_MEMO_TTL_MS) return cached.value
-  const running = appsInflight.get(key)
-  if (running) return running
-  const job = fetchAppMetasUncached(options)
-    .then((value) => {
-      // 只缓存成功结果；失败（auth/busy）不缓存，避免把瞬时错误粘住 2s。
-      if (value.ok) {
-        appsMemo.set(key, { value, at: Date.now() })
-        capMap(appsMemo)
-      }
-      return value
-    })
-    .finally(() => appsInflight.delete(key))
-  appsInflight.set(key, job)
-  return job
+  if (options.signal?.aborted) return { ok: false, error: "已取消", reason: "aborted" }
+  let job = appsInflight.get(key)
+  if (!job) {
+    const epoch = appsEpoch.get(key) ?? 0
+    job = fetchAppMetasUncached({ token: options.token, fetchImpl: options.fetchImpl, timeoutMs: APPS_SHARED_TIMEOUT_MS })
+      .then((value) => {
+        // 只缓存成功结果；失败（auth/busy）不缓存，避免把瞬时错误粘住 2s。
+        // 任务启动后发生过作废（代际变了）就不回写，防旧快照复活。
+        if (value.ok && (appsEpoch.get(key) ?? 0) === epoch) {
+          appsMemo.set(key, { value, at: Date.now() })
+          capMap(appsMemo)
+        }
+        return value
+      })
+      .finally(() => appsInflight.delete(key))
+    appsInflight.set(key, job)
+  }
+  const waitMs = Math.max(1, num(options.timeoutMs, APPS_SHARED_TIMEOUT_MS))
+  return await new Promise((resolve) => {
+    const timer = setTimeout(
+      () => resolve({ ok: false, error: "获取项目列表超出本调用预算（共享任务仍在后台进行）", reason: "timeout" }),
+      waitMs
+    )
+    if (timer.unref) timer.unref()
+    const onAbort = () => resolve({ ok: false, error: "已取消", reason: "aborted" })
+    options.signal?.addEventListener("abort", onAbort, { once: true })
+    const settle = (value) => {
+      clearTimeout(timer)
+      options.signal?.removeEventListener("abort", onAbort)
+      resolve(value)
+    }
+    job.then(settle, (err) => settle({ ok: false, error: str(err?.message || err) || "获取项目列表失败", reason: "network" }))
+  })
 }
 
 async function fetchAppMetasUncached({ token, fetchImpl, signal, timeoutMs } = {}) {
@@ -357,7 +391,8 @@ export function flattenMessagesWithMeta(messages) {
   }
   // 1.3.11：截断必须可观测——旧版静默丢最旧历史，宿主按 limit.context=1M 永不压缩，
   // 模型答非所问且没有任何提示。把丢失字数写进 prompt 头，并让调用方能读到 truncatedChars。
-  if (truncatedChars > 0) historyPart = `[提示：对话历史超出本通道上限，已丢弃最早的 ${truncatedChars} 字符]\n${historyPart}`
+  const truncMarker = (n) => `[提示：对话历史超出本通道上限，已丢弃最早的 ${n} 字符]\n`
+  if (truncatedChars > 0) historyPart = truncMarker(truncatedChars) + historyPart
   // 上游是「AI 写代码」智能体：不加指令会对寒暄类问题生成超长回答/拒绝回答（实测 "hi" 142 秒）
   let out = [PROMPT_STYLE, systemPart, historyPart, lastPart].filter(Boolean).join("\n\n")
   if (out.length > MAX_PROMPT_CHARS) {
@@ -365,7 +400,20 @@ export function flattenMessagesWithMeta(messages) {
     // 模型于是答的是上一轮（system 很大时必现）。正确优先级：先丢历史，再压 system，本轮问题永远留。
     const tail = [systemPart, lastPart].filter(Boolean).join("\n\n")
     const room = MAX_PROMPT_CHARS - PROMPT_STYLE.length - tail.length - 4
-    const keepHistory = room > 0 && historyPart ? historyPart.slice(Math.max(0, historyPart.length - room)) : ""
+    let keepHistory = ""
+    if (room > 0 && historyPart) {
+      if (truncatedChars > 0) {
+        // 1.3.12：提示头是原子单元——窄窗口（system 恰 59894–59923 字符）里第二遍兜底
+        // 旧版从尾截取会把提示头腰斩成无头残片。放不下整个提示就整个丢（truncatedChars 元数据仍可观测）。
+        const marker = truncMarker(truncatedChars)
+        if (room >= marker.length) {
+          const body = historyPart.slice(marker.length)
+          keepHistory = marker + body.slice(Math.max(0, body.length - (room - marker.length)))
+        }
+      } else {
+        keepHistory = historyPart.slice(Math.max(0, historyPart.length - room))
+      }
+    }
     out = [PROMPT_STYLE, keepHistory, tail].filter(Boolean).join("\n\n")
     // 连 prompt 风格 + system + 问题都放不下时，从尾部保留（问题 > 风格）
     if (out.length > MAX_PROMPT_CHARS) out = out.slice(out.length - MAX_PROMPT_CHARS)
@@ -1434,7 +1482,8 @@ export async function codingChat({
       if (remaining() <= 1_000) return result
       metaCache.delete(key)
       capMap(metaCache)
-      // 2s apps memo 里也可能还留着已删 app，一并作废。
+      // 2s apps memo 里也可能还留着已删 app，一并作废（代际 +1 拦住在途 GET 的旧快照回写）。
+      bumpAppsEpoch(key)
       appsMemo.delete(key)
       // 1.3.2：既要清 metaCache，也要清**并发池候选表**——appPoolCache 里还留着这个已删除的 app，
       // 下次挑 app 又会选中它（freeGates 冷却一过就中招），表现为「修好了又开始红 APP_DELETING」。
@@ -1544,6 +1593,7 @@ export const poolInternals = {
   metaCache,
   appsMemo,
   appsInflight,
+  appPoolCache,
   lastSwitch,
   freeGates,
   appCooldowns,

@@ -295,8 +295,25 @@ export async function seedRefreshToken(
   if (recent?.access && Date.now() - recent.at < RECENT_MS && adoptable(recent.access, current, str(userId).trim())) {
     return recent.access
   }
-  const renewed = await serverRefresh(str(refreshToken).trim() || current, { fetchImpl, signal, timeoutMs, oneTime: Boolean(str(refreshToken).trim()) })
-  if (!renewed.ok) return current
+  // 1.3.12：与请求/保活路径共用同一把按账号单飞锁（同 taskKey 公式）——旧版只查「完成后」的
+  // 复用槽，登录回调铸 seed 与 ensureFreshWeb 同时在途时同一枚一次性 refresh_token 被双消费，
+  // 服务端只留最后一次轮换，败者 412 拿回旧 access（可能已 epoch 作废）。
+  const seed = str(refreshToken).trim() || current
+  const tasks = taskMap()
+  const taskKey = `${str(directory)}|${scope}|${scope ? "" : seed}`
+  const inflight = tasks.get(taskKey)
+  if (inflight) {
+    const shared = await inflight.promise
+    if (!inflight.reason && adoptable(shared, current, str(userId).trim())) return shared
+    return current
+  }
+  const slot = { promise: null, reason: "" }
+  const task = (async () => {
+  const renewed = await serverRefresh(seed, { fetchImpl, signal, timeoutMs, oneTime: Boolean(str(refreshToken).trim()) })
+  if (!renewed.ok) {
+    slot.reason = renewed.reason || "auth"
+    return current
+  }
   const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
   const expected = str(userId).trim()
   if (!got) return current
@@ -319,6 +336,10 @@ export async function seedRefreshToken(
     ...(saved?.ok ? {} : { unsaved: true })
   })
   return renewed.accessToken
+  })().finally(() => tasks.delete(taskKey))
+  slot.promise = task
+  tasks.set(taskKey, slot)
+  return task
 }
 
 // 1.3.4：保活失败原来是两处裸 catch 全静默——令牌过期后表现成「突然未登录」，

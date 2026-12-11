@@ -51,18 +51,6 @@ function fallbackCatalog(region) {
 
 export function toModelEntry(item, region) {
   const capabilities = item?.capabilities ?? {}
-  const vision = capabilities.vision === true
-  const audioInput = capabilities.audioInput === true
-  const video = capabilities.video === true
-  const document = capabilities.document === true
-  const audioOutput = capabilities.audioOutput === true
-  const tools = capabilities.tools === true
-  const reasoning = capabilities.reasoning === true || capabilities.thinking === true
-  const context = Number(item?.context_length) || 131_072
-  const webSearch = capabilities.webSearch === true ||
-    (capabilities.webSearch && typeof capabilities.webSearch === "object" && capabilities.webSearch.enabled === true) ||
-    (capabilities.web_search && typeof capabilities.web_search === "object" && capabilities.web_search.enabled === true) ||
-    capabilities.web_search === true
   // 1.3.11：上游 input_modalities/output_modalities 是权威模态位；没有时才退回各布尔标志。
   const inputModalities = Array.isArray(capabilities.input_modalities)
     ? capabilities.input_modalities
@@ -76,10 +64,31 @@ export function toModelEntry(item, region) {
       : null
   const hasInput = (name, flag) => inputModalities ? inputModalities.includes(name) : flag === true
   const hasOutput = (name, flag) => outputModalities ? outputModalities.includes(name) : flag === true
+  // 1.3.12：扁平标志也从权威模态派生——旧版 vision/document 等只读 capabilities 布尔，
+  // glm-5.4 的 input_modalities 含 "file" 但 document 标志 false，下游 modelEntries/staticTable/
+  // models 工具三层全从扁平标志重建 → PDF/文件能力被静默关掉（宿主不发附件）。
+  const vision = hasInput("image", capabilities.vision === true)
+  const audioInput = hasInput("audio", capabilities.audioInput === true)
+  const video = hasInput("video", capabilities.video === true)
+  const document =
+    hasInput("document", capabilities.document === true) ||
+    hasInput("file", capabilities.document === true) ||
+    hasInput("pdf", capabilities.document === true)
+  const audioOutput = hasOutput("audio", capabilities.audioOutput === true)
+  const tools = capabilities.tools === true
+  const reasoning = capabilities.reasoning === true || capabilities.thinking === true
+  const context = Number(item?.context_length) || 131_072
+  const webSearch = capabilities.webSearch === true ||
+    (capabilities.webSearch && typeof capabilities.webSearch === "object" && capabilities.webSearch.enabled === true) ||
+    (capabilities.web_search && typeof capabilities.web_search === "object" && capabilities.web_search.enabled === true) ||
+    capabilities.web_search === true
   // 上游目录带 discountRate（实测 vibex-re/data/llm-models.json）：透传倍率供 GUI 画「Nx」。
   // 1.3.8：null/空串视为「厂商未报」——Number(null)=0、Number("")=0 均有限，旧版填 rate:0
   // 被 GUI 画「0×」误读为免费（与工具层 optNum 铁律同类）。
-  const rate = item?.discountRate == null || item.discountRate === "" ? Number.NaN : Number(item.discountRate)
+  // 1.3.12：真实目录里 discountRate 在 pricing.discountRate（29/30 条），旧版只读顶层 →
+  // 30 个网关模型 rate 全缺失，「GUI 画 Nx」从未生效。pricing 优先、顶层兜底（合成形状兼容）。
+  const rawRate = item?.pricing?.discountRate ?? item?.discountRate
+  const rate = rawRate == null || rawRate === "" ? Number.NaN : Number(rawRate)
   return {
     id: str(item?.id),
     name: modelName(item?.id),
@@ -304,6 +313,10 @@ async function mapGatewayError(response, idleTimeoutMs, signal) {
   const retryAfter = response.headers?.get?.("retry-after")
   // 1.3.11：契约铁律——429 恒带 Retry-After。上游没给就补 60s，别让宿主在限流窗口里立刻重试放大 429。
   const extra = retryAfter ? { "Retry-After": retryAfter } : response.status === 429 ? { "Retry-After": "60" } : {}
+  // 1.3.12：401 恒带 kept——纯 API Key 账号（无 webToken、不进自愈分支）旧版裸 401，
+  // 宿主默认标 signIn:expired 短路后续请求，reset 指引只出现一次；与 web 账号同场景口径不一致。
+  // 账号保留、指引可达，真死 key 由用户决定重贴/重置，不做粘性 expired。
+  if (response.status === 401) extra["X-Magpie-Sign-In"] = "kept"
   const text = await readCappedText(response, numMs(idleTimeoutMs, 10_000), signal)
   if (text === null) {
     return jsonResponse(
@@ -799,27 +812,45 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
         if (response.status === 401 && webToken) {
           const peek = await readCappedText(response.clone(), 3_000, init?.signal).catch(() => null)
           if (peek && /APIKEY_USER_NOT_FOUND|API ?Key ?无效|invalid.{0,12}api.?key/iu.test(peek)) {
-            keyCache.delete(fp ?? "")
-            writeSession(directory, { apiKey: "" }, fp)
-            const rebuilt = await ensureApiKey(webToken, fp)
-            if (rebuilt && rebuilt !== key) {
-              keyCache.set(fp ?? "", rebuilt)
+            // 1.3.12：并发重建守卫。旧版无条件 delete+清盘：B 的 401 晚到时会把 A 刚重建的新 key
+            // 从内存/会话里抹掉，随后 create 只撞 301（掩码）→ 账号永久卡死（实测 A=200 B=401 C=401 creates=3）。
+            const retryWith = async (freshKey) => {
+              keyCache.set(fp ?? "", freshKey)
               const retryHeaders = new Headers(headers)
-              retryHeaders.set("authorization", `Bearer ${rebuilt}`)
-              response = await gatewayFetch(doFetch, input, { ...init, headers: retryHeaders }, { timeoutMs })
+              retryHeaders.set("authorization", `Bearer ${freshKey}`)
+              return await gatewayFetch(doFetch, input, { ...init, headers: retryHeaders }, { timeoutMs })
+            }
+            const cachedNow = cleanApi(keyCache.get(fp ?? ""))
+            if (cachedNow && cachedNow !== key) {
+              // 别的请求已重建：直接拿新 key 重发，不再 create。
+              response = await retryWith(cachedNow)
             } else {
-              return jsonResponse(
-                401,
-                {
-                  error: {
-                    message:
-                      "API Key 已被上游吊销且无法自动重建（上游只回掩码）：跑 vibex_api_key action=reset confirm:true 重置（旧 key 立即失效），或改用免费编码模型 free-*。",
-                    type: "invalid_request_error",
-                    code: "vibex_api_key_revoked"
-                  }
-                },
-                { "X-Magpie-Sign-In": "kept" }
-              )
+              if (cachedNow === key) keyCache.delete(fp ?? "")
+              // 只清盘上的死 key：会话里已是别人重建的新 key 时绝不抹掉。
+              const sessKey = cleanApi(readSession(directory, fp).apiKey)
+              if (!sessKey || sessKey === key) writeSession(directory, { apiKey: "" }, fp)
+              let rebuilt = await ensureApiKey(webToken, fp)
+              if (!rebuilt || rebuilt === key) {
+                // create 撞 301 期间并发任务可能刚把新 key 写回——宣判 revoked 前再查一次。
+                const late = cleanApi(keyCache.get(fp ?? "")) || cleanApi(readSession(directory, fp).apiKey)
+                if (late && late !== key) rebuilt = late
+              }
+              if (rebuilt && rebuilt !== key) {
+                response = await retryWith(rebuilt)
+              } else {
+                return jsonResponse(
+                  401,
+                  {
+                    error: {
+                      message:
+                        "API Key 已被上游吊销且无法自动重建（上游只回掩码）：跑 vibex_api_key action=reset confirm:true 重置（旧 key 立即失效），或改用免费编码模型 free-*。",
+                      type: "invalid_request_error",
+                      code: "vibex_api_key_revoked"
+                    }
+                  },
+                  { "X-Magpie-Sign-In": "kept" }
+                )
+              }
             }
           }
         }

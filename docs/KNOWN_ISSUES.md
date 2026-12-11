@@ -1,4 +1,4 @@
-# KNOWN_ISSUES — magpie-vibex 已知限制（1.3.11）
+# KNOWN_ISSUES — magpie-vibex 已知限制（1.3.12）
 
 如实记录，按影响排序。每条注明验证方式与绕行办法。历史条目保留原文，已解决的在条目内标注。
 
@@ -276,3 +276,27 @@ Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
 
 - **`json-cache` 同毫秒等长覆盖发现不了**：命中判定已加 `ctimeMs`/`ino` 并把 TTL 收到 2s，但 NTFS 的 mtime/ctime 粒度就是 1ms，任何 stat-only 方案都无解。影响仅限「同一毫秒内把文件改成等长内容」，实际场景（配置外部编辑）不会发生。
 - **Windows 上 `mode: 0o600` 是 no-op**：会话文件实际 ACL 是 `Authenticated Users:(M)` / `Users:(RX)`。已改为 chmod + 一次性 `VIBEX_LOOSE_PERMS` 警告；真加固需 `icacls`（会与宿主备份/迁移脚本互相干扰，暂不做）。
+
+---
+
+## 1.3.12 第十二轮全面自检修复记录（2026-12-11）
+
+三路并行审计（传输层 / 工具层 / 凭据登录续期层）+ 真实目录数据核对，14 处缺陷全部修复并有回归测试（tests/round14-fixes-1312.test.mjs，14 条）。要点与证据：
+
+- **P1 并发 401 自愈互踩**（llm.mjs）：晚到 401 无条件清盘抹掉刚重建的唯一完整新 key → 账号永久卡死。修前探针 `{A:200,B:401,C:401,creates:3}`，修后 `{A:200,B:200,C:200,creates:2}`。compare-and-clear + revoked 宣判前二次核对。
+- **P2 纯 key 账号 401 缺 kept**：mapGatewayError 401 恒带 X-Magpie-Sign-In: kept。
+- **P2 rate 层级**：真实目录 29/30 在 pricing.discountRate；修前全网关 rate 缺失，修后 29/30 产出。
+- **P2 权威模态三层同源**：glm-5.4 的 file 模态修前 document:false（PDF 静默关），修后 toModelEntry/modelEntries/静态表三层 input.pdf:true、attachment:true。
+- **P2 apps 单飞继承首调用方 signal/预算**：修前 A 取消→B aborted、A 30ms→B 30ms 超时；修后共享任务无 signal、各调用方独立 race。
+- **P2 price-preview 假成功/编造字段**：200 缺价如实 ok:false；业务错带 note/action/endpoint；未报字段省略。
+- **P3 memo 复活/metaCache 残留**：epoch 守卫写回；invalidate 清 metaCache；delete/create 主动作废。
+- **P3 截断提示头腰斩**：system 59894–59923 窄窗口 30 个长度全复现残片；修后提示头原子（完整或整个不在）。
+- **P3 query 超时语义**：timed_out:true + 同一 taskId 再 query 指引。
+- **P3 SSO sleep 夹 deadline + 退出补扫**：旧版实际 ~188s 返回、末段令牌漏扫。
+- **P3 FILE_SCAN_CACHE**：判据收紧 mtime+size+ctime+ino；满 512 淘汰最旧一条。
+- **P3 seedRefreshToken 单飞**：与请求/保活共用按账号锁，一次性 refresh_token 不再双消费。
+- **P3 degraded 空集标注**：新能力位未知按 false，空集不代表真实无支持。
+- **清理**：死代码 conservativeTable 删除；store.mjs 注释对齐 2s/2s。
+- **check.mjs 新增 schema 静态闸**：顶层 args additionalProperties:false / 嵌套显式声明 / enum 非空字符串数组。
+
+验证：281/281 单测绿 + check.mjs 离线通过 + 全库零 FFFD。

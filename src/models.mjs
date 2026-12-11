@@ -94,7 +94,11 @@ function staticTable(models) {
   const table = {}
   for (const model of models) {
     const fallbackModalities = {
-      input: ["text", ...(model.vision === true ? ["image"] : []), ...(model.audioInput === true ? ["audio"] : []), ...(model.video === true ? ["video"] : []), ...(model.document === true ? ["document"] : [])],
+      // 1.3.12：输入侧镜像输出侧——权威 inputModalities 数组优先（旧版只从布尔标志重建，
+      // toModelEntry 的 modalities 是布尔映射不是数组，modalityOf 永远落 fallback → 权威位丢失）。
+      input: Array.isArray(model.inputModalities)
+        ? model.inputModalities.slice()
+        : ["text", ...(model.vision === true ? ["image"] : []), ...(model.audioInput === true ? ["audio"] : []), ...(model.video === true ? ["video"] : []), ...(model.document === true ? ["document"] : [])],
       output: [...(Array.isArray(model.outputModalities) ? model.outputModalities : ["text"])]
     }
     const modalities = modalityOf(model, fallbackModalities)
@@ -111,21 +115,8 @@ function staticTable(models) {
   return table
 }
 
-export function conservativeTable(ids) {
-  const table = {}
-  for (const id of ids) {
-    table[id] = {
-      name: id,
-      limit: { context: 131_072 },
-      modalities: { input: ["text"], output: ["text"] },
-      attachment: false,
-      reasoning: false,
-      // 1.3.11：未知目录也要保守——原先无条件 true 与「宁可保守」注释相矛盾。
-      tool_call: false
-    }
-  }
-  return table
-}
+// 1.3.12：删除 conservativeTable——全库无调用方（死代码），1.3.11 的「未知目录 tool_call:false」
+// 修在无人调用的函数里无生产效果；真实兜底路径是 fallbackCatalog（llm.mjs）→ staticTable。
 
 /**
  * 写 provider 配置。用 ??= 只补缺，绝不覆盖用户在 magpie 里手改过的 provider 段。
@@ -166,7 +157,10 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
   const entries = {}
   for (const model of models) {
     const baseModalities = {
-      input: ["text", ...(model.vision === true ? ["image"] : []), ...(model.audioInput === true ? ["audio"] : []), ...(model.video === true ? ["video"] : []), ...(model.document === true ? ["document"] : [])],
+      // 1.3.12：权威 inputModalities 数组优先（与 staticTable 同源，三层一致）。
+      input: Array.isArray(model.inputModalities)
+        ? model.inputModalities.slice()
+        : ["text", ...(model.vision === true ? ["image"] : []), ...(model.audioInput === true ? ["audio"] : []), ...(model.video === true ? ["video"] : []), ...(model.document === true ? ["document"] : [])],
       output: [...(Array.isArray(model.outputModalities) ? model.outputModalities : ["text"])]
     }
     const modalities = modalityOf(model, baseModalities)

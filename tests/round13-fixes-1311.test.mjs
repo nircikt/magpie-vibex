@@ -15,7 +15,7 @@ import { modelEntries, freeCodingEntries } from "../src/models.mjs"
 import { codingChat, fetchAppMetas, flattenMessages, flattenMessagesWithMeta, poolInternals } from "../src/ws-bridge.mjs"
 import { buildTools, TOOL_DEFINITIONS } from "../src/tools.mjs"
 import { createVibexPlugin } from "../src/plugin.mjs"
-import { scanLocalTokens } from "../src/local-import.mjs"
+import { scanLocalTokens, fileScanInternals } from "../src/local-import.mjs"
 
 const b64url = (obj) => Buffer.from(JSON.stringify(obj), "utf8").toString("base64url")
 const fakeJwt = (payload) => `${b64url({ alg: "HS256", typ: "JWT" })}.${b64url(payload)}.synthetic-signature`
@@ -406,7 +406,7 @@ test("provider.models：纯 API Key 账号不展开 free-*；有网页令牌/无
 
 // ---------------------------------------------------------------- LevelDB mtime 复用
 
-test("scanLocalTokens：mtime+size 未变复用上次命中；文件真变了（mtime 前进）立刻重读", () => {
+test("scanLocalTokens：文件未变复用上次命中；内容改写（ctime 变）立刻重读（1.3.12 判据收紧）", () => {
   const root = tempDir("vibex-r13-leveldb-")
   try {
     const leveldb = join(root, "Default", "Local Storage", "leveldb")
@@ -423,18 +423,26 @@ test("scanLocalTokens：mtime+size 未变复用上次命中；文件真变了（
     const roots = [["FakeBrowser", root]]
     const first = scanLocalTokens({ roots })
     assert.ok(first.some((hit) => hit.token === tokenA))
-    // 同 mtime+size 改写：memo 命中，仍回旧结果（证明没有重读文件）
+    const entryAfterFirst = fileScanInternals.FILE_SCAN_CACHE.get(file)
+    assert.ok(entryAfterFirst, "首扫必须写入 memo")
+    // 文件未变：再扫一轮，memo 条目必须是同一个对象（证明没有重读重建）。
+    const again = scanLocalTokens({ roots })
+    assert.ok(again.some((hit) => hit.token === tokenA))
+    assert.strictEqual(fileScanInternals.FILE_SCAN_CACHE.get(file), entryAfterFirst, "未变文件必须复用 memo 条目")
+    // 1.3.12：同 mtime+size 改写但 ctime 变（内核每次写必更新）——旧判据会误复用旧令牌，
+    // 新判据（对齐 json-cache.sameFile：mtime+size+ctime+ino）必须重读拿到新令牌。
     writeFileSync(file, content(tokenB), "latin1")
     utimesSync(file, fixed, fixed)
-    const cached = scanLocalTokens({ roots })
-    assert.ok(cached.some((hit) => hit.token === tokenA), "mtime/size 未变必须复用缓存")
-    assert.ok(!cached.some((hit) => hit.token === tokenB))
-    // mtime 前进：立刻重读拿到新令牌
+    const rewritten = scanLocalTokens({ roots })
+    assert.ok(rewritten.some((hit) => hit.token === tokenB), "ctime 变化必须重读（同 mtime+size 不够）")
+    assert.ok(!rewritten.some((hit) => hit.token === tokenA))
+    // mtime 前进：同样立刻重读。
     const later = new Date(fixed.getTime() + 5_000)
     utimesSync(file, later, later)
     const fresh = scanLocalTokens({ roots })
     assert.ok(fresh.some((hit) => hit.token === tokenB), "文件变了必须重读")
   } finally {
+    fileScanInternals.FILE_SCAN_CACHE.clear()
     rmSync(root, { recursive: true, force: true })
   }
 })

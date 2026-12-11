@@ -332,9 +332,8 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
             const startedAt = Date.now()
             const deadline = startedAt + POLL_BUDGET_MS
             let lastError = ""
-            while (Date.now() < deadline) {
-              if (signal?.aborted) return { type: "failed", error: "已取消" }
-              const fresh = scanLocalTokens().filter((item) => !baseline.has(item.token))
+            // 1.3.12：候选验真+登录成功项构造抽成闭包——循环内与退出前补扫共用同一条成功路径。
+            const attempt = async (fresh) => {
               for (const candidate of fresh) {
                 const verified = await verifyCandidate(candidate.token, { fetchImpl: doFetch, signal })
                 if (!verified.ok) {
@@ -360,11 +359,24 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                   extra: { chatKeySource: chat.source, ...(needsReset ? { apiKeyNeedsReset: true } : {}), ...(warning ? { apiKeyWarning: warning } : {}) }
                 })
               }
+              return null
+            }
+            while (Date.now() < deadline) {
+              if (signal?.aborted) return { type: "failed", error: "已取消" }
+              const hit = await attempt(scanLocalTokens().filter((item) => !baseline.has(item.token)))
+              if (hit) return hit
               // 1.3.11（效率）：登录通常 10-30s 内完成——前 30s 保持 2s 轮询，之后退避 4s→8s。
               // 配合 local-import 的 mtime 复用缓存，90 轮全量同步重扫降为「只读真正变过的文件」。
               const elapsed = Date.now() - startedAt
               const interval = elapsed < 30_000 ? POLL_INTERVAL_MS : elapsed < 60_000 ? POLL_INTERVAL_MS * 2 : POLL_INTERVAL_MS * 4
-              await sleep(interval, signal)
+              // 1.3.12：sleep 夹到剩余预算——旧版最后一轮可在 deadline-ε 开始再睡 8s，
+              // 实际 ~188s 才返回（文案称 3 分钟），且末段 sleep 期间写入的令牌永不被扫到。
+              await sleep(Math.min(interval, Math.max(0, deadline - Date.now())), signal)
+            }
+            // 1.3.12：退出前补扫一次——最后一次 sleep 窗口内完成登录的用户不该被告知超时。
+            if (!signal?.aborted) {
+              const hit = await attempt(scanLocalTokens().filter((item) => !baseline.has(item.token)))
+              if (hit) return hit
             }
             return {
               type: "failed",

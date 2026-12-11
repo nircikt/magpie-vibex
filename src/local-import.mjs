@@ -138,9 +138,13 @@ const MAX_LEVELDB_BYTES = 8 * 1024 * 1024
 
 // 1.3.11（效率）：SSO 轮询每 2s 全量重扫 LevelDB（180s 预算最多 90 轮），文件没变也整份
 // readFileSync + 3 个全局正则——实测 36MB 夹具单轮 39ms，90 轮同步读 3.17GB、阻塞主线程 3.9s。
-// 按「mtimeMs+size 未变」复用上一轮命中结果（与 json-cache 同款判据）；文件变了才重读。
+// 按「mtimeMs+size+ctimeMs+ino 未变」复用上一轮命中结果；文件变了才重读。
+// 1.3.12：判据对齐 json-cache.sameFile——旧版只看 mtime+size，弱于本仓库 1.3.2 收紧的标准
+// （NTFS 同毫秒等长覆盖 mtime 完全相同；ctime 每次写必更新、ino 识别删除重建）。
 const FILE_SCAN_CACHE = new Map()
 const FILE_SCAN_CACHE_MAX = 512
+// 测试钩子：验证 memo 复用/失效判据（生产不用）。
+export const fileScanInternals = { FILE_SCAN_CACHE }
 
 function tokensInFile(path) {
   let stat
@@ -152,7 +156,15 @@ function tokensInFile(path) {
   }
   if (stat.size > MAX_LEVELDB_BYTES) return []
   const cached = FILE_SCAN_CACHE.get(path)
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.hits
+  if (
+    cached &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.size === stat.size &&
+    cached.ctimeMs === stat.ctimeMs &&
+    cached.ino === stat.ino
+  ) {
+    return cached.hits
+  }
   let buffer
   try {
     buffer = readFileSync(path)
@@ -177,8 +189,13 @@ function tokensInFile(path) {
     // 否则同 profile 里任何「sub 是数字 + 有 username」的别站 JWT 都可能凭更晚的 exp 抢到第一位。
     for (const match of text.matchAll(JWT)) push(match[0], "", true)
   }
-  if (FILE_SCAN_CACHE.size >= FILE_SCAN_CACHE_MAX) FILE_SCAN_CACHE.clear()
-  FILE_SCAN_CACHE.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, hits })
+  // 1.3.12：满时按插入序淘汰最旧一条——旧版全清，文件总数 >512 的机器（多浏览器×多 profile）
+  // 每轮互相清掉，memo 永不命中，效率目标落空。
+  if (FILE_SCAN_CACHE.size >= FILE_SCAN_CACHE_MAX) {
+    const oldest = FILE_SCAN_CACHE.keys().next().value
+    if (oldest !== undefined) FILE_SCAN_CACHE.delete(oldest)
+  }
+  FILE_SCAN_CACHE.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, ctimeMs: stat.ctimeMs, ino: stat.ino, hits })
   return hits
 }
 

@@ -10,6 +10,7 @@ import { ensureFreshWeb } from "./renew.mjs"
 import { readSession, writeSession } from "./session.mjs"
 import { currentCredential } from "./store.mjs"
 import { createVibexClient } from "./vibex.mjs"
+import { invalidateAppsCache } from "./ws-bridge.mjs"
 
 const NOT_LOGGED_IN = {
   ok: false,
@@ -494,7 +495,7 @@ async function toolModels(ctx, args = {}) {
     ...(degraded
       ? {
           degraded: true,
-          warning: "这是插件内置的静态兜底目录（拉动态目录失败，已缓存 30s）：模型 id 可能已下架，context/tools/vision 是估计值，别据此下结论；稍后重试或到 RunningHub 控制台核对。"
+          warning: "这是插件内置的静态兜底目录（拉动态目录失败，已缓存 30s）：模型 id 可能已下架，context/tools 是估计值；除 tools 外的能力位（vision/video/document/webSearch/structuredOutputs/contextCache/reasoning）均为未知、按 false 处理——按这些能力过滤得到的空集不代表真实无支持。稍后重试或到 RunningHub 控制台核对。"
         }
       : {}),
     // 1.3.11：这些是网关对话 id，不是站内编码 llmProviderId——两个 id 空间不同，明确指引防误填。
@@ -641,7 +642,7 @@ async function toolApps(ctx, args = {}) {
 }
 
 async function toolAppCreate(ctx, args = {}) {
-  const { client, error } = clientFor(ctx, args)
+  const { client, credential, error } = clientFor(ctx, args)
   if (error) return error
   const name = str(args.name).trim() || "magpie 新项目"
   const appType = str(args.appType || args.app_type || "web")
@@ -676,6 +677,8 @@ async function toolAppCreate(ctx, args = {}) {
     return { ...fail(result), ...(extra ?? {}), ...ambiguousFields(result) }
   }
   const app = result.data?.app ?? result.data ?? {}
+  // 1.3.12：新建项目同步作废 apps memo/池缓存，免费通道立刻可见（不必等 2s/60s TTL）。
+  invalidateAppsCache(credential.webToken)
   return {
     ok: true,
     app: appBrief(app),
@@ -684,7 +687,7 @@ async function toolAppCreate(ctx, args = {}) {
 }
 
 async function toolAppAction(ctx, args = {}) {
-  const { client, error } = clientFor(ctx, args)
+  const { client, credential, error } = clientFor(ctx, args)
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
   const action = str(args.action).toLowerCase()
@@ -712,6 +715,8 @@ async function toolAppAction(ctx, args = {}) {
       const DONE_STATES = new Set(["deleted", "done", "succeeded", "success", "completed", "complete", "gone", "removed", "ok"])
       const BUSY_STATES = new Set(["pending", "running", "deleting", "deletion_pending", "deletion_in_progress", "queued", "in_progress", "progress", "busy", "processing"])
       if (probe.ok && DONE_STATES.has(state)) {
+        // 1.3.12：删除已证实——同步作废免费通道的 apps memo/池缓存，别让 60s 池 TTL 内继续选中已删 app。
+        invalidateAppsCache(credential.webToken)
         return { ok: true, action, appId, verified: true, deletionState: state, ...(jobId ? { jobId } : {}), note: "初次 DELETE 响应丢失，但 deletion-status 证实删除已执行（不要重试）" }
       }
       if (probe.ok && BUSY_STATES.has(state)) {
@@ -724,6 +729,9 @@ async function toolAppAction(ctx, args = {}) {
         ...(probe.ok ? {} : { deletionProbeError: str(probe.error).slice(0, 200) || "deletion-status 查询失败" })
       }
     }
+    // 1.3.12：删除成功即作废免费通道 apps memo/池缓存（旧版池 TTL 60s 内仍列已删 app，
+    // codingChat 选中它白跑一轮 APP_DELETING 才自愈）。
+    invalidateAppsCache(credential.webToken)
     return { ok: true, action, appId }
   }
   if (action === "llm-provider") {
@@ -1240,17 +1248,20 @@ async function toolGenerate(ctx, args = {}) {
       signal: ctx.signal
     })
     if (!result.ok) {
+      // 1.3.12：查询超时≠任务失败——上游任务可能仍在跑。补 timed_out + 「再查一次」指引
+      // （契约 §P5 两段式；publish 同场景早有 timed_out，query 旧版漏了，模型易当永久失败）。
+      const timedOut = result.reason === "timeout"
       return {
         ok: false,
         status: result.status,
         reason: result.reason,
         error: errText(result),
-        hint: quotaHint(errText(result)),
+        ...(timedOut ? { timed_out: true, hint: "查询超时，任务可能仍在运行：稍后用同一 taskId 再 query（不要重新 submit）" } : { hint: quotaHint(errText(result)) }),
         ...retryAfterOf(result)
       }
     }
     const biz = openApiBizError(result.json)
-    if (biz) return biz
+    if (biz) return { ...biz, taskId }
     // 1.3.2：上游信封两种形状都认（顶层 / 嵌在 data 里）——同一函数给 results 兼容了 data，
     // status 却只读顶层，末页会得到 ok:false + "unknown" 却同时带着 results。
     const status = str(result.json?.status ?? result.json?.data?.status)
@@ -1409,18 +1420,35 @@ async function toolGenerate(ctx, args = {}) {
       }
     }
     const biz = openApiBizError(result.json)
-    if (biz) return biz
+    // 1.3.12：业务码失败也要带「不阻塞 submit」note + action/endpoint——旧版只有传输层失败带，
+    // 200 信封业务错（如参数不全）裸返回会让调用方误以为预览失败=不能提交。
+    if (biz) return { ...biz, action, endpoint, note: "报价预览失败不影响 submit；可继续提交任务（以控制台实际扣费为准）。" }
     const data = result.json?.data && typeof result.json.data === "object" ? result.json.data : result.json ?? {}
+    // 1.3.12：厂商未报一律省略、绝不编造（optNum 铁律）——旧版缺价仍 ok:true、
+    // currency 未报写死 "CNY"、freeLimit 未报写死 false，模型把「未报」读成确定值。
+    const price = optNum(data.estimatedPrice)
+    const point = optNum(data.estimatedPoint)
+    const priceText = str(data.priceText).trim()
+    const currency = str(data.currency).trim()
+    if (price === undefined && point === undefined && !priceText) {
+      return {
+        ok: false,
+        action,
+        endpoint,
+        error: "上游未返回任何价格信息（预览响应缺 estimatedPrice/estimatedPoint/priceText）",
+        note: "报价预览失败不影响 submit；可继续提交任务（以控制台实际扣费为准）。"
+      }
+    }
     return {
       ok: true,
       action,
       endpoint,
-      estimatedPrice: data.estimatedPrice,
-      estimatedPoint: data.estimatedPoint ?? null,
-      currency: data.currency || "CNY",
-      priceText: str(data.priceText),
-      freeLimit: data.freeLimit === true,
-      isFreeThisCall: data.isFreeThisCall === true,
+      ...(price !== undefined ? { estimatedPrice: price } : {}),
+      ...(point !== undefined ? { estimatedPoint: point } : {}),
+      ...(currency ? { currency } : {}),
+      ...(priceText ? { priceText } : {}),
+      ...(typeof data.freeLimit === "boolean" ? { freeLimit: data.freeLimit } : {}),
+      ...(typeof data.isFreeThisCall === "boolean" ? { isFreeThisCall: data.isFreeThisCall } : {}),
       note: "只读预览，不会创建任务或扣费；实际扣费以提交后的控制台记录为准。"
     }
   }
