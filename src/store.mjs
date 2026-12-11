@@ -174,7 +174,8 @@ export function currentCredential(directory, accountKey) {
   if (apiKey) {
     base.apiKey = apiKey
     base.chatReady = true
-    base.chatKeySource = String(session.chatKeySource ?? base.chatKeySource ?? "session")
+    // 1.3.8：`??` 不跳空串——会话 chatKeySource:"" 会抹掉记录里的真实来源，取首个非空。
+    base.chatKeySource = String(session.chatKeySource ?? "").trim() || String(base.chatKeySource ?? "").trim() || "session"
   }
   // 1.3.6：纯 apiKey 认领（候选无 webToken）不许把别人的 userId/name 串进本账号。
   // 1.3.7：删掉 `!base.userId` 逃逸口——无网页令牌佐证的会话身份一律不收养（共享 key 下

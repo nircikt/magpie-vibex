@@ -102,7 +102,9 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
     setAppLlmProvider: (appId, providerId) =>
       call(`/apps/${encodeURIComponent(appId)}/llm-provider`, {
         method: "PATCH",
-        body: { provider_id: providerId }
+        // 1.3.8：对齐 CONTRACT.md §2 body {provider_id, llm_test}——旧版只发 provider_id，
+        // 上游若必填 llm_test 会 422。false=跳过前端模型测试步骤（激活路由由免费通道 switchCodingModel 负责）。
+        body: { provider_id: providerId, llm_test: false }
       }),
     // 回滚到检查点：CONTRACT.md §2.2 / CA@312510 `jh`（POST {commit}，上游逐字证据）
     rollback: (appId, commit) => call(`/apps/${encodeURIComponent(appId)}/rollback`, { method: "POST", body: { commit } }),

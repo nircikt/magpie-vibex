@@ -1,5 +1,38 @@
 # CHANGELOG
 
+## 1.3.8 — 2026-12-11
+
+**第八轮自检版**：四条并行审计线重过 1.3.7，修掉 26 处真实缺陷，重点在「注入剥离不再丢真问题」「续期/用量令牌择优与 15s 宿主闸」「WS 预算地板与旧回合直播隔离」「并发建 app 单飞」「写操作结果未知/Retry-After 补齐」。229/229 单测绿（新增 `tests/round10-fixes-138.test.mjs` 18 条）+ `scripts/check.mjs` 离线通过。
+
+- **修 P1 `flattenMessages` 整条丢弃含注入的真问题**：本轮 user 消息 = 真问题 + 追加 `<system-reminder>` 时旧版整条跳过 → 免费通道答上一轮或空转。现 `stripHarnessInjection` 只剥离注入块（闭合/未闭合/采样行），剥离后非空即保留；纯注入消息仍跳过。
+- **修 P2 usage 会话旧令牌压过记录新令牌**：`usageHook` 旧版无条件用 `session.webToken` 覆盖记录令牌，会话落后即拿旧令牌探针 → 401 误标 `expired`。现 `newerWebToken` 择优。
+- **修 P2 usage 积分源 auth 失败误报瞬态**：`fetchPointSummary` 401/业务 412 旧版与网络失败同文案「稍后自动重试」。现返回 `authFail` 标记，文案明示「不支持积分查询或已轮换」，缓存/窗口守卫区分。
+- **修 P2 renew JSON-WAF 403 误判终局 auth**：`isAuthReject` 旧版裸 403 即 auth，WAF JSON 403（无鉴权信封）会让 oneTime refresh 误标账号失效。现 403 须 `isVibexAuthFailure` 信封（对齐 vibex/rh-key/auth）；顺手删掉被覆盖的首域证据死代码。
+- **修 P2 renew 单飞加入方 failInfo 不落值**：并发 force 续期时加入方共享任务但 `failInfo` 不回填，宿主晚一轮才知终局。现单飞槽带 `reason`，加入方不可收养时回填。
+- **修 P2 renew 复用路径抹盘上 refreshToken**：60s 复用槽命中写盘旧版无条件写 `refreshToken:""`，把盘上仍有效的 refresh 抹掉。现仅在本次真拿到新 refresh 时才写该字段。
+- **修 P2 `plugin.refresh` 空串 key 陷阱**：`{key:"", access:<JWT>}` 老记录旧版 `??` 不跳空串 → webToken 取 "" → 续期静默空转。现 `||` 链取 key/access/apiKey 首个非空。
+- **修 P2 `plugin.refresh` 总耗时可超宿主 15s 闸**：ensureFreshWeb 双域+access 回落与 verifyWebToken 串联最坏 >15s（实测 16s），迟到结果被宿主丢弃且一次性 refresh 白烧。现整体 13s deadline race（到点 undefined 保留账号），verify 超时钳到剩余预算。
+- **修 P2 WS 部署退避循环预算击穿**：sleep 恰落在 deadline（left=0）旧版仍开连接；热池连接在 0<left<1000ms 时被 runOnce 地板抬高照样真发 prompt（白扣额度+90s 冷却）。现入口（热池 <1s 即拒，注入假 WS 的冷连接小预算仍由 runOnce 自身超时收口）、循环醒来后、回退前全部预算守卫。
+- **修 P2 busyWaiting 旧回合直播 delta 漏进本轮**：旧版只在 result/error 帧挡 busy，`stream_event`/`assistant` 增量照常转发 → 上一轮回答混入本轮。现 `handleEvent` 顶部 busyWaiting 早退。
+- **修 P2 `resolveAppMeta` 自动建 app 无单飞**：GUI 并发探测多模型且账号无 app 时各建一个（最多 5 个）。现与池路径共用 `createAppOnce` 单飞（按账号键），并发首请求 POST /apps 仅一次（回归实测）。
+- **修 P2 `api_key create` 唯一缺 ambiguous 的写操作**：502/503/504/超时/断网时 key 可能已建且完整值随未读响应丢失，旧版当普通失败引导重试 → 301 → 破坏性 reset。现 `ambiguousFields` + 「先 status 核对再决定 reset」文案。
+- **修 P2 `fail()` 丢 retryAfter**：1.3.7 给 `vibex.call` 接了 429 Retry-After，但 13 个站点工具的 `fail()` 不透传 → 死接线。现透传 `retryAfter`。
+- **修 P2 delete 业务码未映射 ambiguous**：`APP_DELETE_RESULT_UNKNOWN`/`APP_DELETING`/`APP_DELETE_PENDING`（CONTRACT.md）旧版当普通失败可重提 delete。现纳入 `ambiguousOf`。
+- **修 P3 `seedingTasks` 删除竞态**：并发同 fp 登录旧版无条件 delete 会互删对方登记。现只删自己登记的 promise。
+- **修 P3 llm `freshWebToken` 候选只判不等不判更新**：scoped 旧令牌 ≠ token 即被采纳，挡住浏览器新令牌兜底。现 `newerWebToken` 严格更新才采纳。
+- **修 P3 llm 412 裸子串误触发**：`code:4123` 等业务码含 "412" 子串旧版触发假刷新烧一次性 refresh。现 `reason:"auth"` 优先 + 词边界正则。
+- **修 P3 `numMs` 吞 0**：`busyBudget`/`gateBudget`/`deployBudget` 旧版 `numMs(0)` 回落默认（busyWaitMs:0 仍等 30s）。现 `num` + `max(0)`；`enterBusy` 阈值 `>` 改 `>=`，busyWaitMs:0 立即 busy（回归实测 <2.5s → 即时）。
+- **修 P3 codingChat meta 链超时穿透**：串行 meta 请求共用整段 timeoutMs 最坏 2.5× 预算。现 `deadlineAt` 每请求重算剩余。
+- **修 P3 `appPoolCache` 引用污染**：缓存 metas 数组被调用方 `unshift` 原地改。现存副本。
+- **修 P3 `store.chatKeySource` 空串抹来源**：会话 `chatKeySource:""` 旧版 `??` 覆盖记录真实来源。现取首个非空。
+- **修 P3 `toModelEntry` rate 缺数填 0**：`discountRate` null/空串旧版 `Number("")=0` → rate:0（显示成免费）。现缺数省略 rate。
+- **修 P3 `loadModels` 缓存区域盲**：单值 lastCatalog 让 HK 预算超时回 CN 目录。现按 region 分键（回归实测）。
+- **修 P3 `setAppLlmProvider` body 缺 `llm_test`**：对齐 CONTRACT.md §2 `{provider_id, llm_test}`，补 `llm_test:false`。
+- **修 P3 gallery/favorites 条目缺 `appId` 别名**：`trimmed()` 补 appId（下游参数全叫 appId，只回 id 会传错键）。
+- **修 P3 `retryPromptSoon` 取消宽限期重发**：cancelling 期间旧版仍重置 promptSent 重发 prompt。现 cancelling 早退。
+
+**遗留（未修，均已评估）**：clearSession 无宿主 logout 钩子（契约无此口）；comments/favorites offset 上游分页语义未实证；WS result 帧 session_id 校验存疑；`newerWebToken` 等 exp 偏向前者（同秒写盘分叉窄触发，recentMap 自愈）；vibex 200 非信封假 ok（apps/favorites 空表形态，无活体证据不动全局 call()）；会话 apiKey 401 回落记录 key（P3 待接线）。
+
 ## 1.3.7 — 2026-12-11
 
 **第七轮自检版**：四条并行审计线（接缝/契约 · WS 桥 · HTTP/鉴权/续期 · 工具层）重过 1.3.6，修掉约 45 处真实缺陷，重点在「200+412 业务信封全链路自愈」「续期写盘失败/同秒轮换不丢新令牌」「破坏性写确认门」「结果未知覆盖面」「跨账号两步串号后门」。211/211 单测绿（新增 `tests/round9-fixes-137.test.mjs` 18 条）+ `scripts/check.mjs` 离线通过。

@@ -1,6 +1,6 @@
 import { decodeJwt, jwtExpiry } from "./auth.mjs"
 import { UC, WEB_ORIGIN } from "./context.mjs"
-import { request, numMs, str } from "./http.mjs"
+import { request, numMs, str, isVibexAuthFailure } from "./http.mjs"
 import { writeSession } from "./session.mjs"
 import { accountKeys, accountSession, currentCredential, readStore } from "./store.mjs"
 
@@ -49,7 +49,10 @@ function isAuthReject(result) {
   // CDN/WAF/限流也会回 403（响应体是 HTML，json 为 null）。只有能解析出 JSON 信封时才当鉴权拒绝，
   // 否则继续走第二域兜底，避免把「一次 WAF 拦截」误判成「令牌已废」白丢一个续期窗口。
   if (result?.status === 401 || result?.status === 412) return true
-  if (result?.status === 403 && result?.json && typeof result.json === "object") return true
+  // 1.3.8：对齐 vibex/rh-key/auth 本轮收紧——403 须带鉴权信封（code/msg/detail），
+  // JSON 形 WAF/限流 403（{"error":"throttled"}）不是鉴权拒绝，旧版「任意 JSON 即 auth」
+  // 会把有效账号标死（failInfo.reason=auth → plugin.refresh 抛 signIn:expired）。
+  if (result?.status === 403 && isVibexAuthFailure(result.json)) return true
   return msg === "TOKEN_INVALID" || msg === "TOKEN_MISSION"
 }
 
@@ -89,7 +92,8 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
       if (oneTime) {
         return { ok: false, reason: str(result.reason) || "network", host: base, status: result.status, json }
       }
-      last = failure
+      // 1.3.8：首域证据已由上面 `if (!last.host && !last.json)` 保留——旧版这里再无条件
+      // `last = failure`，第二域失败照样覆盖首域证据，注释承诺落空（诊断失真）。
       continue
     }
     const data = json.data ?? {}
@@ -187,10 +191,15 @@ export async function ensureFreshWeb(
   if (inflight) {
     // 同键即同 seed，结果按理可用；仍过一遍收养闸——否则「同 seed 但手上已有更新令牌」的调用方
     // 会把别人那次续期的旧结果当成自己的续期结果（令牌降级）。
-    const shared = await inflight
-    return adoptable(shared, current, expected) ? shared : current
+    const shared = await inflight.promise
+    if (adoptable(shared, current, expected)) return shared
+    // 1.3.8：共享任务终局失败时把真因回填给加入方——旧版加入方 failInfo 不落值，
+    // plugin.refresh 当瞬态退避，本该本轮标 expired 却延迟一轮（下轮独飞才补判）。
+    if (failInfo && inflight.reason) failInfo.reason = inflight.reason
+    return current
   }
 
+  const slot = { promise: null, reason: "" }
   const task = (async () => {
     // 三条触发点（请求前 / 保活 / 宿主 refresh）× 多实例可能同时续同一个账号：
     // 60s 内刚续过且新令牌仍够用就复用，避免拿同一个 refresh_token 二次轮换被 412。
@@ -203,7 +212,13 @@ export async function ensureFreshWeb(
       if (live === null || live - Date.now() > ahead) {
         const saved = writeSession(
           directory,
-          { webToken: recent.access, refreshToken: recent.refresh || refresh, userId: recent.userId },
+          {
+            webToken: recent.access,
+            // 1.3.8：与主路径/seedRefreshToken 一致条件展开——复用槽 refresh 空 + 调用方 refresh 空时
+            // 旧版无条件写 refreshToken:"" 会抹掉盘上已有的 48h refresh_token（跨实例陈旧读），提前掉线。
+            ...(recent.refresh || refresh ? { refreshToken: recent.refresh || refresh } : {}),
+            userId: recent.userId
+          },
           scope || undefined
         )
         // 1.3.7：写盘失败也返回槽里的新令牌（与主路径一致）——旧版回落网络用的是调用方旧 seed
@@ -219,7 +234,8 @@ export async function ensureFreshWeb(
       renewed = await serverRefresh(current, { fetchImpl, signal, timeoutMs, oneTime: false })
     }
     if (!renewed.ok) {
-      if (failInfo) failInfo.reason = renewed.reason || "auth"
+      slot.reason = renewed.reason || "auth"
+      if (failInfo) failInfo.reason = slot.reason
       return current
     }
     const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
@@ -252,7 +268,8 @@ export async function ensureFreshWeb(
     return renewed.accessToken
   })().finally(() => tasks.delete(taskKey))
 
-  tasks.set(taskKey, task)
+  slot.promise = task
+  tasks.set(taskKey, slot)
   return task
 }
 

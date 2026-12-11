@@ -46,7 +46,9 @@ export function toModelEntry(item, region) {
   const reasoning = capabilities.reasoning === true
   const context = Number(item?.context_length) || 131_072
   // 上游目录带 discountRate（实测 vibex-re/data/llm-models.json）：透传倍率供 GUI 画「Nx」。
-  const rate = Number(item?.discountRate)
+  // 1.3.8：null/空串视为「厂商未报」——Number(null)=0、Number("")=0 均有限，旧版填 rate:0
+  // 被 GUI 画「0×」误读为免费（与工具层 optNum 铁律同类）。
+  const rate = item?.discountRate == null || item.discountRate === "" ? Number.NaN : Number(item.discountRate)
   return {
     id: str(item?.id),
     name: modelName(item?.id),
@@ -625,8 +627,11 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
       webCache.set(fp ?? "", renewed)
       return renewed
     }
+    // 1.3.8：仅当分会话令牌严格更新时才用它——credentials 已 newerWebToken 取到最大，
+    // scoped ≠ token 通常意味着 scoped 更旧（写盘失败的死令牌），旧版只判 ≠ 不判更新，
+    // 选旧 scoped 验真必败 → 返回 null，本机浏览器里的新令牌永不被尝试。
     const candidate =
-      scoped.webToken && scoped.webToken !== token ? { token: scoped.webToken } : pickBrowserToken()
+      scoped.webToken && newerWebToken(scoped.webToken, token) !== token ? { token: scoped.webToken } : pickBrowserToken()
     if (!candidate?.token || candidate.token === token) return null
     const verified = await verifyWebToken(candidate.token, { fetchImpl, timeoutMs: 12_000 })
     if (!verified.ok) return null
@@ -869,7 +874,9 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
     let result = await runOnce(token, onDelta, onPromptSent, signal, onUpstreamError)
     // 1.3.2：`promptSent` 也要拦——prompt 已经发给 app 之后再「重试」会把同一轮问题再跑一遍
     // （重复扣额度、会话里出现两条相同提问），而且必然与第一轮的结果拼接。
-    if (!result.ok && !result.deltasEmitted && !result.promptSent && /412|TOKEN_INVALID|令牌|TOKEN_MISSION/iu.test(String(result.error))) {
+    // 1.3.8：优先认桥已归一的 reason:"auth"；子串兜底加词边界——旧版裸 /412/ 会把瞬时断连
+    // close code 4123/1412 误判鉴权，假刷新烧掉唯一一枚一次性 refresh_token，真 412 来时反无法自愈。
+    if (!result.ok && !result.deltasEmitted && !result.promptSent && (result.reason === "auth" || /\b412\b|TOKEN_INVALID|TOKEN_MISSION|令牌无效/u.test(String(result.error)))) {
       const refreshed = await freshWebToken?.(token)
       // 1.3.7：重试只拿首轮失败后的剩余预算（旧版重新授予全额 180s，首轮耗 100s 时总计 280s 拖穿宿主）；
       // 剩余不足一次有意义的请求（5s）就不再重试。

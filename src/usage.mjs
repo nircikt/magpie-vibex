@@ -1,6 +1,6 @@
 import { API, UC } from "./context.mjs"
 import { isVibexAuthFailure, num, request, str } from "./http.mjs"
-import { credentialKind, vibexHeaders } from "./auth.mjs"
+import { credentialKind, vibexHeaders, newerWebToken } from "./auth.mjs"
 import { accountSession } from "./store.mjs"
 
 // 额度卡片：只有拿到 VibeX 网页令牌才有数据（RunningHub API Key 本身查不到配额）。
@@ -63,6 +63,7 @@ async function fetchPointSummary({ token, fetchImpl, signal }) {
     fetchImpl,
     signal
   })
+  if (result.status === 401 || isVibexAuthFailure(result.json)) return { authFail: true }
   if (!result.ok || !result.json || Number(result.json.code) !== 0) return null
   return result.json.data ?? null
 }
@@ -118,7 +119,7 @@ function buildWindows({ lite, points }) {
       })
     )
   }
-  if (points) {
+  if (points && !points.authFail) {
     // 厂商没报余额就不画「0 point」（缺数省略，不编造）。
     const hasBalance = reported(points.balancePoint)
     const balance = num(points.balancePoint)
@@ -191,7 +192,10 @@ export function usageHook({ fetchImpl, directory } = {}) {
     }
     const userId = str(metadata.userId)
     const { session } = accountSession(directory, { webToken: token, userId })
-    if (str(session.webToken)) token = str(session.webToken)
+    // 1.3.8：与 store/llm 一致择优——会话旧令牌不得无条件压过宿主记录新令牌。
+    // ensureFreshWeb 写盘失败仍返回新令牌（1.3.7）→ refresh 写进记录、会话停在旧 token，
+    // 旧版 usage 拿旧 token 探针 401 → 粘性 signIn:expired 红卡，而对话通道（择优）正常。
+    if (str(session.webToken)) token = newerWebToken(str(session.webToken).trim(), token) || token
     if (signal?.aborted) return { plan: "VibeX", windows: [], error: "已取消" }
     const now = Date.now()
     const cached = cache.get(token)
@@ -222,15 +226,28 @@ export function usageHook({ fetchImpl, directory } = {}) {
       cache.set(token, { value, expiresAt: now + 5_000 })
       return value
     }
+    // 1.3.8：积分源的鉴权失败（vibex 域令牌在 UC 恒 412 / 已轮换）与真瞬态区分——
+    // 旧版一律归 null 并宣称「网络/上游瞬时失败，稍后自动重试」，该类账号每个 TTL 永久打一次
+    // 无效请求 + 永久误导文案。现 fetchPointSummary 对 auth 失败返 {authFail:true}，据此改文案。
+    const pointsAuthFail = Boolean(points?.authFail)
+    const pointsData = pointsAuthFail ? null : points
     const value = {
-      plan: str(metadata.plan) || (points?.billingVersion ? `RH ${str(points.billingVersion)}` : "VibeX"),
-      windows: buildWindows({ lite, points })
+      plan: str(metadata.plan) || (pointsData?.billingVersion ? `RH ${str(pointsData.billingVersion)}` : "VibeX"),
+      windows: buildWindows({ lite, points: pointsData })
     }
     // 1.3.7：部分源失败要明示「没取到」而非「没有」——旧版静默缺窗，GUI/路由无从分辨。
-    if (!lite && !points) value.error = "额度本次没取到（网络/上游瞬时失败），稍后自动重试"
-    else if (!lite) value.error = "Lite 每日额度本次没取到（网络/上游瞬时失败），积分窗口照常；稍后自动重试"
-    else if (!points) value.error = "RunningHub 积分本次没取到（网络/上游瞬时失败），Lite 额度窗口照常；稍后自动重试"
-    cache.set(token, { value, expiresAt: now + (lite || points ? CACHE_TTL : 5_000) })
+    if (!lite && !pointsData) {
+      value.error = pointsAuthFail
+        ? "Lite 额度本次没取到；此令牌不支持积分查询或已轮换（积分窗口省略）"
+        : "额度本次没取到（网络/上游瞬时失败），稍后自动重试"
+    } else if (!lite) {
+      value.error = "Lite 每日额度本次没取到（网络/上游瞬时失败），积分窗口照常；稍后自动重试"
+    } else if (!pointsData) {
+      value.error = pointsAuthFail
+        ? "此令牌不支持积分查询或已轮换，积分窗口省略（Lite 额度窗口照常）"
+        : "RunningHub 积分本次没取到（网络/上游瞬时失败），Lite 额度窗口照常；稍后自动重试"
+    }
+    cache.set(token, { value, expiresAt: now + (lite || pointsData ? CACHE_TTL : 5_000) })
     while (cache.size > 64) {
       const oldest = cache.keys().next().value
       cache.delete(oldest)

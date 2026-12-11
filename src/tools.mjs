@@ -42,6 +42,9 @@ function capPayload(value, maxChars = 8_000) {
 function trimmed(item) {
   return {
     id: str(item.app_id),
+    // 1.3.8：与 appBrief 一致补 appId 别名——gallery/favorites 条目下游参数（favorites add/remove、
+    // comments、remix）全叫 appId，只回 id 会让模型转述时传错键。
+    appId: str(item.app_id),
     title: str(item.title || item.app_name),
     summary: str(item.summary || item.publish_summary).replace(/\s+/gu, " ").slice(0, 140),
     type: str(item.app_type),
@@ -227,6 +230,9 @@ function ambiguousOf(result) {
   const reason = str(result?.reason)
   // 1.3.7：502/503/504 经代理回包时上游可能已执行（旧 key 已失效/任务已建），同样「结果未知」。
   if (reason === "http" && [502, 503, 504].includes(Number(result?.status))) return true
+  // 1.3.8：DELETE 上游显式「删除结果未知/进行中」业务码（CONTRACT.md APP_DELETE_RESULT_UNKNOWN 等）——
+  // 旧版只认传输层，200 信封带这些码被当普通失败重提 delete（可能产生第二个删除 job）。
+  if (/APP_DELETE_RESULT_UNKNOWN|APP_DELETING|APP_DELETE_PENDING/u.test(str(result?.error))) return true
   return reason === "timeout" || reason === "network" || reason === "aborted"
 }
 
@@ -258,6 +264,9 @@ function fail(result) {
     error: result.error,
     // M7：写操作只有「鉴权层拒了、可证明未执行」才允许重试
     ...(result.authRejected === true ? { authRejected: true } : {}),
+    // 1.3.8：透传 429 Retry-After——vibex.call 已产出 retryAfter，旧版 fail() 丢弃，
+    // 13 个站点工具拿不到等待指引 → 立即重试 → 更多 429（1.3.7 透传对工具层是死接线）。
+    ...(result.retryAfter ? { retryAfter: result.retryAfter } : {}),
     ...(result.reason === "auth" ? { hint: NOT_LOGGED_IN.hint } : {})
   }
 }
@@ -394,11 +403,17 @@ async function toolApiKey(ctx, args = {}) {
     if (!resolved.ok) {
       // 1.3.5：走 fail() 保留 reason/authRejected（create 幂等，鉴权拒绝可安全重跑），
       // 不再手拼对象把标记剥掉；needsReset 提示照旧。
+      // 1.3.8：create 是唯一缺 ambiguous 的写操作——超时/断网/502-504 上游可能已建 key，
+      // 完整 key 只回一次随未读响应永久丢失；盲重试 create 命中 301 会诱导破坏性 reset。
+      const amb = ambiguousFields(resolved)
       return {
         ...fail(resolved),
+        ...amb,
         ...(resolved.needsReset
           ? { needsReset: true, hint: "个人 API Key 已存在但插件没存过完整值：确认要换新 key 时用 action=reset + confirm:true（旧 key 立即失效）。" }
-          : {})
+          : amb.ambiguous
+            ? { hint: "API Key 可能已在上游创建且完整值已随未读响应丢失：先 action=status 核对，再决定是否 reset（reset 会让旧 key 立即失效）。" }
+            : {})
       }
     }
     const saved = writeSession(ctx?.directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp)

@@ -146,7 +146,10 @@ export async function switchCodingModel({ token, appId, providerId, llmTest = fa
  * 账号下没有 app 时自动建一个默认 web 项目（免费通道的载体）。
  * 实测 POST /vc/api/apps {name, app_type:"web"} 即返回完整 app（含 host_ip/host_ports）。
  */
-export async function createDefaultApp({ token, fetchImpl, signal, timeoutMs } = {}) {
+export async function createDefaultApp({ token, fetchImpl, signal, timeoutMs, deadlineAt } = {}) {
+  // 1.3.8：POST 与 start 串行共用同一 timeoutMs 会把预算累加穿（2×）——有绝对 deadline 时
+  // 每个请求前重算剩余，整条链总耗时夹在 deadline 内。
+  const tl = () => (num(deadlineAt, 0) > 0 ? Math.max(1_000, deadlineAt - Date.now()) : timeoutMs)
   const result = await request({
     url: `${API}/apps`,
     method: "POST",
@@ -154,7 +157,7 @@ export async function createDefaultApp({ token, fetchImpl, signal, timeoutMs } =
     body: { name: "magpie-vibex", app_type: "web" },
     fetchImpl,
     signal,
-    timeoutMs
+    timeoutMs: tl()
   })
   if (!result.ok) return { ok: false, error: describeError(result), reason: result.reason, status: result.status }
   // 1.3.6：同 fetchAppMetas——200+412 信封必须归一 reason:auth，否则「自动创建项目失败：没有 app_id」
@@ -173,7 +176,7 @@ export async function createDefaultApp({ token, fetchImpl, signal, timeoutMs } =
     body: {},
     fetchImpl,
     signal,
-    timeoutMs
+    timeoutMs: tl()
   })
   if (isVibexAuthFailure(started.json)) {
     return { ok: false, error: "VibeX 登录态无效或已过期（业务码 412）", reason: "auth", status: started.status }
@@ -218,17 +221,23 @@ function contentText(content) {
   return ""
 }
 
-// harness 往 messages 里塞的注入消息（时间采样 / 系统提醒 / 耗时），不是用户真问题。
-// 挑「本轮问题」和拼历史时都必须跳过，否则会把注入文本当用户问题发给编码智能体。
-const HARNESS_INJECTION = [
-  /^Time sampled while preparing turn/iu,
-  /^Elapsed since/iu,
-  /<system-reminder/iu
-]
+// harness 往 messages 里塞的注入内容（时间采样 / 系统提醒 / 耗时），不是用户真问题。
+// 1.3.8：旧版用「整条消息命中即丢」——`/<system-reminder/` 无锚点，真问题 + 追加 reminder
+// （DSH/magpie 系宿主常见形态）会被整条丢弃，本轮问题消失 → 模型答上一轮或回 input 错（502）。
+// 现改为「剥离注入内容、保留真问题」：删 system-reminder 块与行首 Time sampled/Elapsed 行，
+// 仅当剥离后为空才跳过该消息。
+const INJECTION_LINE = /^(?:Time sampled while preparing turn|Elapsed since)[^\n]*$/gimu
+function stripHarnessInjection(text) {
+  let value = str(text)
+  if (!value) return ""
+  value = value.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/giu, "")
+  value = value.replace(/<system-reminder>[\s\S]*$/iu, "") // 未闭合的尾部 reminder 块
+  value = value.replace(INJECTION_LINE, "")
+  return value.replace(/\n{3,}/gu, "\n\n").trim()
+}
 
 function isHarnessInjection(text) {
-  const value = str(text)
-  return value !== "" && HARNESS_INJECTION.some((pattern) => pattern.test(value))
+  return stripHarnessInjection(text) === "" && str(text).trim() !== ""
 }
 
 // 上游编码智能体对 prompt 总长有硬限（超长直接断连/报错），拍平时留出截断预算。
@@ -263,8 +272,10 @@ export function flattenMessages(messages) {
     if (role === "system" || role === "developer") systems.push(text)
     else if (role === "assistant") turns.push({ role: "assistant", text })
     else if (role === "user") {
-      if (isHarnessInjection(text)) continue // 注入消息既不进历史也不当本轮问题
-      turns.push({ role: "user", text })
+      // 1.3.8：剥离注入内容后保留真问题（旧版整条丢弃会吞掉「真问题 + 追加 reminder」）。
+      const cleaned = stripHarnessInjection(text)
+      if (!cleaned) continue // 纯注入消息既不进历史也不当本轮问题
+      turns.push({ role: "user", text: cleaned })
       // 只有原始最后一条 user 真的进来了，才算「本轮问题」；否则宁可不猜。
       if (index === lastUserRaw) lastUser = turns.length - 1
     }
@@ -311,9 +322,12 @@ export async function runCodingPrompt(options = {}) {
   const left = () => Math.max(0, hardDeadline - Date.now())
   const callTimeout = () => Math.max(1_000, Math.min(numMs(options.timeoutMs, 180_000), left()))
   const deadline = Math.min(Date.now() + deployWaitMs, hardDeadline)
-  // 1.3.7：预算已耗尽就不开连接——callTimeout 的 1000ms 地板会让热池连接在几百毫秒内
-  // 真发出 prompt（白扣免费额度 + 90s 冷却），随后才被超时取消。
-  if (left() <= 0) return { ok: false, error: "免费通道总预算已耗尽（未发起连接）", reason: "timeout" }
+  // 1.3.7/1.3.8：预算已耗尽就不开连接。热池连接（未注入 WebSocketImpl）在剩余不足 runOnce 的
+  // 1000ms 地板时仍会在几百毫秒内真发 prompt（白扣额度+90s 冷却）——一并守卫；注入假 WS 的
+  // 冷连接小预算仍照常跑 runOnce 由其自身超时收口（不预empt）。
+  if (left() <= 0 || (left() < 1_000 && typeof options.WebSocketImpl !== "function")) {
+    return { ok: false, error: "免费通道总预算已耗尽（未发起连接）", reason: "timeout" }
+  }
   let first = await runOnce({ ...options, timeoutMs: callTimeout() })
   // 新建 app 的容器要几分钟才部署好：这段窗口里 init_root 会被拒 DEPLOY_ERROR / WS 直接 1002。
   // 官方客户端就是不断重连等容器起来，这里退避重试直到容器就绪或超时。
@@ -330,6 +344,8 @@ export async function runCodingPrompt(options = {}) {
     /DEPLOY_ERROR|code 1002/iu.test(str(first.error))
   ) {
     await sleep(Math.min(num(options.deployBackoffMs, 8000), Math.max(0, deadline - Date.now())))
+    // 1.3.8：sleep 可能恰好落在 hardDeadline——复查剩余预算，不足地板就停，不再开连接发 prompt。
+    if (left() < 1_000) break
     first = await runOnce({ ...options, timeoutMs: callTimeout() })
   }
   // 连接复用被服务端掐掉（closed/network）时，整条回退到全新连接再试一次；
@@ -339,7 +355,7 @@ export async function runCodingPrompt(options = {}) {
     !first.ok &&
     !first.deltasEmitted &&
     !first.promptSent &&
-    left() > 0 &&
+    left() >= 1_000 &&
     !(options.signal?.aborted) &&
     (first.reason === "closed" || first.reason === "network") &&
     options.reuse !== false &&
@@ -727,7 +743,9 @@ async function runOnce({
     function enterBusy() {
       if (settled || cancelling) return
       if (!busySince) busySince = Date.now()
-      if (Date.now() - busySince > busyCapMs) {
+      // 1.3.8：`>=` 而非 `>`——busyWaitMs:0（不许再等）时 elapsed 0 >= 0 立即 busy，
+      // 旧版 `>` 让 0 阈值先排一轮 2.5s 重试才判 busy。
+      if (Date.now() - busySince >= busyCapMs) {
         // 1.3.3：秒数按真实阈值拼（busyWaitMs 可被调用方改），并且不再挂额度 hint——
         // 「忙」被贴成「额度用完」会把用户引到完全错误的动作上。
         finish({
@@ -747,6 +765,9 @@ async function runOnce({
       busyTimer = setTimeout(() => {
         busyTimer = null
         if (settled) return
+        // 1.3.8：取消宽限期内不再重置 promptSent/重发——旧版把 promptSent 抹成 false，
+        // finish 据此跳过 90s 冷却与 notifyUpstreamError（取消/超时恰落在 busy 重试窗口时）。
+        if (cancelling) return
         busyWaiting = false
         promptSent = false
         sendPrompt()
@@ -757,6 +778,9 @@ async function runOnce({
     function handleEvent(event) {
       // 历史回放阶段也可能带 claude_event，prompt 发出前一律不收，防历史混进输出。
       if (!promptSent) return
+      // 1.3.8：busy 排队期间旧回合可能继续直播 framing/delta——与 result/error 守卫对称，
+      // 一律不收，否则旧回合 delta 漏进本轮 onDelta（前缀对账随之失真：重复或污染）。
+      if (busyWaiting) return
       const type = str(event?.type)
       if (type === "stream_event") {
         const inner = event.event
@@ -1094,32 +1118,38 @@ function releaseFreeGate(gateKey) {
 }
 
 // 取 app meta；账号下没有 app 时自动建一个再取（免费通道必须有载体 app）。
-async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs }) {
-  let fetched = await fetchAppMeta({ token, fetchImpl, signal, timeoutMs })
+async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs, deadlineAt }) {
+  const tl = () => (num(deadlineAt, 0) > 0 ? Math.max(1_000, deadlineAt - Date.now()) : timeoutMs)
+  let fetched = await fetchAppMeta({ token, fetchImpl, signal, timeoutMs: tl() })
   // 1.3.7：按结构化 reason 触发建 app（中文子串只作旧形状兜底）——文案改动不再静默断掉新账号自动建 app。
   if (!fetched.ok && (fetched.reason === "no_apps" || str(fetched.error).includes("没有 VibeX 项目"))) {
-    const created = await createDefaultApp({ token, fetchImpl, signal, timeoutMs })
+    // 1.3.8：复用按需建 app 的单飞锁——新账号 GUI 并发探测多个 free-* 模型时，各调用 metaCache 均 miss
+    // → 各自 fetchAppMeta 得 no_apps → 各自 POST /apps，在用户账号里留下多余容器 app。
+    const created = await createAppOnce({ token, fetchImpl, timeoutMs: tl(), deadlineAt, key: accountKeyOf(token) })
     if (!created.ok) return created
-    fetched = await fetchAppMeta({ token, fetchImpl, signal, timeoutMs })
+    fetched = await fetchAppMeta({ token, fetchImpl, signal, timeoutMs: tl() })
   }
   return fetched
 }
 // 按需建 app 的单飞锁（跨模块实例共享）：并发探测全忙时只建一个，绝不 check-then-act 各建各的超上限。
 // 共享任务不继承首个调用者的 signal——A 取消不连带 B；创建本身有 request 内部超时兜底。
 const appCreateInflight = (globalThis.__magpieVibexAppCreate ??= new Map())
-async function createPooledApp({ token, fetchImpl, key }) {
+// 1.3.8：meta 路径与池路径共用同一把单飞锁、同一返回形状（createDefaultApp 的 {ok,appId,meta}），
+// 避免两条路径各存形状不同的任务互相污染。
+function createAppOnce({ token, fetchImpl, timeoutMs, deadlineAt, key }) {
   let task = appCreateInflight.get(key)
   if (!task) {
-    task = (async () => {
-      const created = await createDefaultApp({ token, fetchImpl })
-      if (!created.ok) return null
-      const listed = await fetchAppMetas({ token, fetchImpl })
-      const fresh = listed.ok ? listed.metas.find((m) => str(m.app_id) === created.appId) : null
-      return fresh || (str(created.meta?.host_ip) ? created.meta : null)
-    })().finally(() => appCreateInflight.delete(key))
+    task = createDefaultApp({ token, fetchImpl, timeoutMs, deadlineAt }).finally(() => appCreateInflight.delete(key))
     appCreateInflight.set(key, task)
   }
-  return await task
+  return task
+}
+async function createPooledApp({ token, fetchImpl, key }) {
+  const created = await createAppOnce({ token, fetchImpl, key })
+  if (!created.ok) return null
+  const listed = await fetchAppMetas({ token, fetchImpl })
+  const fresh = listed.ok ? listed.metas.find((m) => str(m.app_id) === created.appId) : null
+  return fresh || (str(created.meta?.host_ip) ? created.meta : null)
 }
 
 export async function codingChat({
@@ -1151,9 +1181,11 @@ export async function codingChat({
   const startedAt = Date.now()
   const remaining = () => Math.max(0, budgetMs - (Date.now() - startedAt))
   const perCallTimeout = () => Math.max(1_000, Math.min(numMs(timeoutMs, 180_000), remaining()))
-  const gateBudget = () => Math.min(numMs(gateWaitMs, 120_000), remaining())
-  const deployBudget = () => Math.min(numMs(deployWaitMs, 150_000), remaining())
-  const busyBudget = () => Math.min(numMs(busyWaitMs, BUSY_WAIT_CAP_MS), remaining())
+  // 1.3.8：numMs 把 0 当缺省——调用方传 busyWaitMs:0（不许再等 busy）会被回落 30s。
+  // 与 runOnce 的 num(0 合法) 契约对齐：0 就是 0。
+  const gateBudget = () => Math.min(Math.max(0, num(gateWaitMs, 120_000)), remaining())
+  const deployBudget = () => Math.min(Math.max(0, num(deployWaitMs, 150_000)), remaining())
+  const busyBudget = () => Math.min(Math.max(0, num(busyWaitMs, BUSY_WAIT_CAP_MS)), remaining())
   // 1.3.7：meta 阶段每个 HTTP 都吃剩余预算（旧版各挂默认 30s，串起来 90s+ 外层早已 504）。
   const metaTimeout = () => Math.max(1_000, remaining())
   const budgetExhausted = () => ({ ok: false, error: `免费通道总预算（${Math.round(budgetMs / 1000)} 秒）在准备阶段已耗尽`, reason: "timeout" })
@@ -1180,7 +1212,7 @@ export async function codingChat({
       appMeta = hit.meta
     } else {
       if (remaining() <= 0) return budgetExhausted()
-      const fetched = await resolveAppMeta({ token, fetchImpl, signal, timeoutMs: metaTimeout() })
+      const fetched = await resolveAppMeta({ token, fetchImpl, signal, timeoutMs: metaTimeout(), deadlineAt: startedAt + budgetMs })
       if (!fetched.ok) return { ok: false, error: fetched.error, reason: fetched.reason || "meta" }
       appMeta = fetched.meta
       metaCache.set(key, { meta: appMeta, at: Date.now() })
@@ -1206,7 +1238,9 @@ export async function codingChat({
     if (!listed.ok && listed.reason === "auth") return { ok: false, error: listed.error, reason: "auth" }
     metas = listed.ok ? listed.metas.slice() : []
     // ③：失败回落短 TTL（30s），不让一次拉取失败把并发池锁死整整 60s。
-    appPoolCache.set(key, { metas, at: listed.ok ? Date.now() : Date.now() - APP_POOL_TTL_MS + 30_000 })
+    // 1.3.8：缓存存副本——下面 metas.unshift(appMeta) 会原地改数组，旧版把 metaCache 的旧 app
+    // （可落后上游 5 分钟、已删/已停）注入共享池，TTL 内被并发请求当「上游在列」候选选中。
+    appPoolCache.set(key, { metas: metas.slice(), at: listed.ok ? Date.now() : Date.now() - APP_POOL_TTL_MS + 30_000 })
     capMap(appPoolCache)
   }
   if (!metas.some((m) => str(m.app_id) === str(appMeta.app_id))) metas.unshift(appMeta)

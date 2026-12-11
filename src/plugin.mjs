@@ -79,11 +79,18 @@ export function createVibexPlugin(options = {}, fetchImpl) {
       // ——入参是账号记录对象，不是 usage 那种 getAuth 回调。1.3.0 按 getAuth 写（`await getAuth?.()`），
       // 调用时抛 TypeError 又被下面 catch 吞掉，宿主续期对 vibex 从未生效且不留日志。两种形态都接受。
       async refresh(record) {
+        // 1.3.8：整体 13s deadline（宿主 refresh 等待上限 15s）。ensureFreshWeb 双域 + access 回落
+        // 与 verifyWebToken 两段串起来最坏可超 15s（探针 16s）——迟到结果被宿主丢弃（out.late）、
+        // 一次性 refresh_token 已被服务端轮换作废却合并写回丢失，反复迟到续期空烧轮换。到点返 undefined 保留账号。
+        const deadline = Date.now() + 13_000
+        const work = (async () => {
         try {
           const stored = typeof record === "function" ? ((await record()) ?? {}) : record ?? {}
           const metadata = stored?.metadata && typeof stored.metadata === "object" ? stored.metadata : {}
           // metadata.vibexToken 优先；纯 web 型记录（metadata 缺该字段）时顶层 key/access 就是网页令牌。
-          const topKey = str(stored?.key ?? stored?.access ?? "")
+          // 1.3.8：`??` 不跳空串——{key:"", access:<JWT>} 老记录会取到 ""，续期钩子静默空转退避。
+          // 与 store/llm/usage 同序取首个非空。
+          const topKey = str(stored?.key).trim() || str(stored?.access).trim() || str(stored?.apiKey).trim()
           const webToken = str(metadata.vibexToken) || (credentialKind(topKey) === "web" ? topKey : "")
           if (!webToken) return undefined
           const userId = str(metadata.userId) || str(decodeJwt(webToken)?.sub ?? "")
@@ -136,7 +143,7 @@ export function createVibexPlugin(options = {}, fetchImpl) {
             }
             return undefined
           }
-          const verified = await verifyWebToken(candidate, { fetchImpl: doFetch, timeoutMs: 12_000 })
+          const verified = await verifyWebToken(candidate, { fetchImpl: doFetch, timeoutMs: Math.max(1_000, deadline - Date.now()) })
           if (!verified?.ok) return undefined
           // R2/N4：归属闸对齐 llm.freshWebToken——双方 userId 必须已知且相等，任一方未知即拒绝收养
           // （否则 userId 缺失时可把浏览器里 B 的令牌续进 A）。
@@ -159,6 +166,17 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           // 1.3.7：终局 expired 必须抛给宿主（标记账号停止重试）；其余瞬态错误吞成 undefined 保留旧 token。
           if (error?.signIn === "expired") throw error
           return undefined
+        }
+        })()
+        let timer
+        const timeout = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(undefined), Math.max(0, deadline - Date.now()))
+          if (timer.unref) timer.unref()
+        })
+        try {
+          return await Promise.race([work, timeout])
+        } finally {
+          clearTimeout(timer)
         }
       }
     },

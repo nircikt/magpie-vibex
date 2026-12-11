@@ -159,19 +159,21 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
   return entries
 }
 
-let lastCatalog = null
+// 1.3.8：按 region 分键——旧版单值 lastCatalog 区域盲，先拉 CN 成功后请求 HK 预算超时
+// 会回 CN 目录（region:"cn"），跨区域污染。
+const lastCatalogByRegion = new Map()
 export async function loadModels({ region = DEFAULT_REGION, fetchImpl, budgetMs = 4_000, signal, timeoutMs = 15_000 } = {}) {
   // 1.3.7：底层 fetchCatalog 透传取消信号并夹一个上限（旧版默认 20s 满超时、不接取消）；
   // 仍保留「预算超时后后台继续拉、拉到填缓存供下次用」的语义（timeoutMs > budgetMs）。
   const task = fetchCatalog({ region, fetchImpl, signal, timeoutMs }).catch(() => [])
   // 后台刷新：预算超时后目录仍继续拉，拉到就填缓存供下次用（不阻塞 config init）。
-  task.then((m) => { if (m && m.length) lastCatalog = m })
+  task.then((m) => { if (m && m.length) lastCatalogByRegion.set(region, m) })
   const budget = new Promise((resolve) => {
     const timer = setTimeout(() => resolve(null), budgetMs)
     if (timer.unref) timer.unref()
   })
   const models = await Promise.race([task, budget])
-  if (models && models.length) { lastCatalog = models; return models }
+  if (models && models.length) { lastCatalogByRegion.set(region, models); return models }
   // 预算赢了：返回同步缓存（绝不返回未 settle 的 Promise，否则外层 await 继续等满 fetch 超时）。
-  return lastCatalog ?? []
+  return lastCatalogByRegion.get(region) ?? []
 }

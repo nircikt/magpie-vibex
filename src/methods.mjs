@@ -135,7 +135,11 @@ async function successOf({
     }
   })()
   seedingTasks.set(fp0, seedPromise)
-  seedPromise.then(() => seedingTasks.delete(fp0))
+  // 1.3.8：只删自己登记的那条——并发同 fp 登录（双击/一键导入+粘贴同账号）第二次 set 覆盖第一次，
+  // 第一次完成时无条件 delete 会删掉第二次仍 pending 的登记，后台备 key 落空不等 seed 落盘吃 412。
+  seedPromise.then(() => {
+    if (seedingTasks.get(fp0) === seedPromise) seedingTasks.delete(fp0)
+  })
   await seedPromise
   const record = {
     access: chatKey || token,
