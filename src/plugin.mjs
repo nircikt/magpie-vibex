@@ -91,7 +91,10 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           // 1.3.8：`??` 不跳空串——{key:"", access:<JWT>} 老记录会取到 ""，续期钩子静默空转退避。
           // 与 store/llm/usage 同序取首个非空。
           const topKey = str(stored?.key).trim() || str(stored?.access).trim() || str(stored?.apiKey).trim()
-          const webToken = str(metadata.vibexToken) || (credentialKind(topKey) === "web" ? topKey : "")
+          // 1.3.14：两枚皆 web 时按 exp 择优（与 store/llm/usage 四读取器同源）。
+          const metaWeb = str(metadata.vibexToken)
+          const topWeb = credentialKind(topKey) === "web" ? topKey : ""
+          const webToken = metaWeb && topWeb ? (newerWebToken(metaWeb, topWeb) || metaWeb) : (metaWeb || topWeb)
           if (!webToken) return undefined
           const userId = str(metadata.userId) || str(decodeJwt(webToken)?.sub ?? "")
           const { fingerprint: fp, session } = accountSession(options.directory, { webToken, userId })

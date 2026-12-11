@@ -51,7 +51,8 @@ function decodeJwtShape(key) {
     const binary = atob(padded)
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0))
     const parsed = JSON.parse(new TextDecoder().decode(bytes))
-    return parsed && typeof parsed === "object" ? parsed : null
+    // 1.3.14：数组载荷不是 claims 对象（旧版 typeof object 放行数组，占 web 槽且无 sub）。
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
   } catch {
     return null
   }
@@ -107,7 +108,11 @@ export function credentialKind(key) {
 // 1.3.13：优先按 JWT sub（账号 id）派生——令牌按 epoch 轮换，旧版哈希整枚令牌导致同一账号
 // 每次轮换换一个租户 id，埋点把同一账号拆成多个租户；无 sub 再回落令牌哈希。
 export function tenantOf(key) {
-  const source = str(decodeJwt(str(key))?.sub) || str(key)
+  // 1.3.14：sub 只认 string/number——false→"false"、object→"[object Object]" 会让不同畸形令牌
+  // 折叠成同一常量串（跨账号租户碰撞）；判不了就回落令牌哈希。
+  const rawSub = decodeJwt(str(key))?.sub
+  const sub = typeof rawSub === "string" || typeof rawSub === "number" ? str(rawSub).trim() : ""
+  const source = sub || str(key)
   let hash = 0x811c9dc5
   for (let index = 0; index < source.length; index += 1) {
     hash ^= source.charCodeAt(index)

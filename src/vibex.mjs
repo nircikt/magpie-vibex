@@ -79,7 +79,9 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
     if (isVibexAuthFailure(result.json) || result.status === 401 || auth403) {
       // authRejected：鉴权层在业务 handler 之前就拒了，请求可证明没执行——写操作（POST/DELETE/PATCH）
       // 只有带上这个标记才允许刷新令牌后重试（M7，防重复建项目/重复删/重复提交）。
-      return { ok: false, reason: "auth", authRejected: true, status: result.status, error: "VibeX 登录态无效或已过期", json: result.json }
+      // 1.3.14：与其余三分支同源，透传 Retry-After（旧版 HTTP auth 分支丢失退避指引）。
+      return { ok: false, reason: "auth", authRejected: true, status: result.status, error: "VibeX 登录态无效或已过期", json: result.json,
+        ...(result.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {}) }
     }
     return {
       ok: false,

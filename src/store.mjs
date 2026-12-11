@@ -38,11 +38,14 @@ export function readCredential(auth) {
   // 契约 B3：key 优先（续期写回顶层 key 后，旧 access 不得压掉新值）；与 llm.mjs 读取器同序。
   // 1.3.2：`??` 只跳过 null/undefined，不跳空串——{key:"", access:<JWT>} 的老记录会被判成未登录（整号 401）。
   const top = (String(auth?.key ?? "").trim() || String(auth?.access ?? "").trim() || String(auth?.apiKey ?? "").trim())
-  const webToken = String(metadata.vibexToken ?? "").trim()
+  const metaWeb = String(metadata.vibexToken ?? "").trim()
   // P3：与 auth.mjs/llm.mjs 用同一个 isJwt 判据（三段各 ≥8 字符），消除「store 认 web、loader 认 apiKey」的分类分歧。
   const isWeb = isJwt(top)
+  const topWeb = isWeb ? top : ""
+  // 1.3.14：两枚皆 web 时按 exp 择优（外部部分写只改 key 会让 metadata 停旧，旧版无条件 metadata 优先）。
+  const webToken = metaWeb && topWeb ? (newerWebToken(metaWeb, topWeb) || metaWeb) : (metaWeb || topWeb)
   return {
-    webToken: webToken || (isWeb ? top : ""),
+    webToken,
     apiKey: isWeb ? "" : top,
     userId: String(metadata.userId ?? "").trim(),
     name: String(metadata.displayName ?? metadata.name ?? "").trim(),
@@ -164,6 +167,10 @@ export function currentCredential(directory, accountKey) {
   const entry = store[key]
   if (!entry || typeof entry !== "object") return null
   const base = { accountKey: key, ...readCredential(entry) }
+  // 1.3.14（P1）：具名账号凭据全空且无 userId 时指纹必为 ""——旧版走 accountSession 的 fp=""
+  // 分支直读全局会话文件，把他人令牌/身份缝进本账号（跨账号凭据泄漏，A 的工具静默烧 B 额度默烧 B 额度）。
+  // 空凭据如实未登录（needToken 回身份白名单），绝不借全局会话。无账号库的全局兜底在上方分支，不受影响。
+  if (!base.webToken && !base.apiKey && !String(base.userId ?? "").trim()) return { ...base, fingerprint: "" }
   const { fingerprint, session } = accountSession(directory, base)
   base.fingerprint = fingerprint
   // 1.3.6：会话与账号记录两枚令牌都在时取 exp 更大者（续期写盘失败后会话停在旧 token，

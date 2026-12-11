@@ -78,11 +78,13 @@ function raceSignal(promise, signal, onAbort) {
     signal.addEventListener("abort", handleAbort, { once: true })
     promise.then(
       (value) => {
-        signal.removeEventListener("abort", handleAbort)
+        // 1.3.14：鸭子 signal 可能只有 addEventListener 没有 removeEventListener（同 ws-bridge
+        // 1.3.13 修过的挂死类）——非可选调用在 resolve 前抛 → raceSignal 永不 settle、工具挂到 55s。
+        signal.removeEventListener?.("abort", handleAbort)
         resolve(value)
       },
       (error) => {
-        signal.removeEventListener("abort", handleAbort)
+        signal.removeEventListener?.("abort", handleAbort)
         reject(error)
       }
     )
@@ -753,8 +755,9 @@ async function toolAppAction(ctx, args = {}) {
       const failed = { ...fail(result), ...ambiguousFields(result) }
       if (!ambiguousOf(result)) return failed
       // 1.3.10：兑现 CHANGELOG/CONTRACT §2.1 的 deletion-status 兜底——旧版只标 ambiguous 不查证。
-      // 按剩余预算（总 45s 里已用掉的扣掉，至少留 1s）单次查询，把上游真 state 带回结果。
-      const left = Math.max(1_000, Math.min(8_000, 45_000 - (Date.now() - startedAt)))
+      // 1.3.14：按 ctx.budgetMs 计算剩余预算（旧版硬编码 45s，穿 ctx 预算契约）。
+      const budgetTotal = num(ctx?.budgetMs, 45_000)
+      const left = Math.max(1_000, Math.min(8_000, budgetTotal - (Date.now() - startedAt)))
       const probe = await client.deletionStatus(appId, { timeout: left })
       const state = str(probe.ok ? probe.data?.state : "").toLowerCase()
       const jobId = str(probe.ok ? probe.data?.job_id : "")
@@ -1261,9 +1264,12 @@ function queueMaxedOf(text) {
 function openApiBizError(json) {
   const code = json?.errorCode ?? json?.code
   const message = str(json?.errorMessage ?? json?.msg)
-  if (code === undefined || code === null || code === "") return null
-  // 豁免码与 vibex.mjs 站点客户端统一：0 与 200 都是成功信封
-  if (Number(code) === 0 || Number(code) === 200) return null
+  if (code === undefined || code === null) return null
+  // 1.3.14：与 vibex.call 的 numericCode 同源（O1）——只认有限数字/非空白数字串再判 0/200。
+  // Number([])/Number(false)/Number(" ") 都强转 0，旧版把畸形信封当成功（计费通道 fail-open）。
+  const numeric =
+    (typeof code === "number" || (typeof code === "string" && code.trim() !== "")) && Number.isFinite(Number(code))
+  if (numeric && (Number(code) === 0 || Number(code) === 200)) return null
   const text = `${code} ${message}`.trim()
   // 1.3.10：并发上限在 200 信封里同样出现（code 421/1520 或 msg=TASK_QUEUE_MAXED），此时不是参数错。
   const queued = queueMaxedOf(text)

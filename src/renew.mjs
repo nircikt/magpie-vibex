@@ -83,14 +83,17 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
       // 1.3.7：非鉴权失败保留传输层真因（http/timeout/network/aborted），不再一律压成 auth——
       // 否则上层按 reason 判终局时会把断网/5xx 误判成「令牌已废」标 expired。
       const rejected = isAuthReject(result)
-      const failure = { ok: false, reason: rejected ? "auth" : str(result.reason) || "network", host: base, status: result.status, json }
+      // 1.3.14：200 业务失败时 result.reason="ok"——旧版产出 {ok:false,reason:"ok"} 矛盾对象，
+      // 对齐 authTagged：传输真因非 ok 才用，否则归 http。
+      const transport = str(result.reason)
+      const failure = { ok: false, reason: rejected ? "auth" : transport && transport !== "ok" ? transport : "http", host: base, status: result.status, json }
       if (!last.host && !last.json) last = failure // 保留首域证据（别被第二域覆盖成"看不出来源"）
       if (rejected) return failure
       // 1.3.6/1.3.7：seed 是一次性 refresh_token 时，首域任何非鉴权拒绝的失败（超时/断网/5xx/网关错误）
       // 都可能已消费并滚出新 token——再拿同一枚已作废 seed 打第二域必 412，新 token 永远读不到。
       // 一律保留真因返回，让调用方留旧 refresh 稍后重试。access seed（oneTime=false）可复用，保留双域兜底。
       if (oneTime) {
-        return { ok: false, reason: str(result.reason) || "network", host: base, status: result.status, json }
+        return { ok: false, reason: transport && transport !== "ok" ? transport : "http", host: base, status: result.status, json }
       }
       // 1.3.8：首域证据已由上面 `if (!last.host && !last.json)` 保留——旧版这里再无条件
       // `last = failure`，第二域失败照样覆盖首域证据，注释承诺落空（诊断失真）。
@@ -102,7 +105,8 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
       // 1.3.7：code:0 成功信封但缺 access_token（形状漂移）——服务端已宣告成功，一次性 seed 必已轮换，
       // 同样不得拿旧 seed 打第二域。
       if (oneTime) return { ok: false, reason: "shape", host: base, json }
-      last = { ok: false, reason: "shape", host: base, json }
+      // 1.3.14：shape 分支同守首域证据（1.3.8 只守了 failure 分支，次域 shape 仍覆盖首域 500 真因）。
+      if (!last.host && !last.json) last = { ok: false, reason: "shape", host: base, json }
       continue
     }
     return {
@@ -123,6 +127,18 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
  *   ① 与现有令牌不同；② 归属可判（有 sub）且与账号作用域一致；③ 不比你手上那把更旧（exp 不得变小）。
  * ③ 专治单飞/复用把「同 seed 的旧结果」当成本次续期结果返回（跨路径串号 + 令牌降级）。
  */
+// 1.3.14（P2）：收养闸拒收 access 时，一次性 seed 已被服务端消费、新 refresh 已滚出——
+// 不落盘新 refresh 则续期链断（下次拿已作废的旧 seed 必 412）。只浅合并写 refreshToken，
+// 不收养 access/userId；sub 明确不匹配（他人账号）的拒收不调用本函数，防跨账号污染。
+function persistRotatedRefresh(renewed, directory, scope) {
+  const nextRefresh = str(renewed?.refreshToken).trim()
+  if (!nextRefresh) return
+  writeSession(directory, { refreshToken: nextRefresh }, scope || undefined)
+  const rk = `${scope}|${str(directory)}`
+  const recent = recentMap().get(rk)
+  if (recent) recentMap().set(rk, { ...recent, refresh: nextRefresh })
+}
+
 function adoptable(candidate, current, expected) {
   const next = str(candidate).trim()
   if (!next) return false
@@ -246,9 +262,15 @@ export async function ensureFreshWeb(
     const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
     // 归属闸：新令牌必须带 sub；有账号作用域时 sub 必须相等。任一方缺失一律拒绝收养
     // （令牌无 sub 无法归属，收养它等于把不可辨识的凭据写进别的账号会话）。
-    if (!got) return current
+    if (!got) {
+      persistRotatedRefresh(renewed, directory, scope)
+      return current
+    }
     if (expected && expected !== got) return current
-    if (!adoptable(renewed.accessToken, current, expected)) return current
+    if (!adoptable(renewed.accessToken, current, expected)) {
+      persistRotatedRefresh(renewed, directory, scope)
+      return current
+    }
     const nextRefresh = renewed.refreshToken || refresh
     const saved = writeSession(
       directory,
@@ -316,7 +338,10 @@ export async function seedRefreshToken(
   }
   const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
   const expected = str(userId).trim()
-  if (!got) return current
+  if (!got) {
+    persistRotatedRefresh(renewed, directory, scope)
+    return current
+  }
   if (expected && expected !== got) return current
   // 1.3.3：refreshToken 只在「本次响应真的给了」时才写。writeSession 是浅合并，
   // `refreshToken: ""` 会把已存盘的 48h refresh_token 抹掉（下一次续期就只剩 access）。

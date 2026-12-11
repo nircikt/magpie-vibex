@@ -212,7 +212,19 @@ export function scanLocalTokens({ env = process.env, platform = process.platform
       for (const file of levelDbFiles(profileDir)) {
         for (const hit of tokensInFile(file.path)) {
           const token = hit.token
-          if (seen.has(token)) continue
+          if (seen.has(token)) {
+            // 1.3.14：dedup 遇强证据（host 非空/非 weak）升级已有 weak 记录而非直接 skip——
+            // 同 token 先以裸 JWT weak 碎片出现时，旧版丢掉旧文件里的 host+key 强证据，
+            // 多账号排序选错（一键导入取首个验真通过项可能导入错账号）。
+            const existing = found.find((f) => f.token === token)
+            if (existing && ((hit.host && !existing.host) || (existing.weak && hit.weak !== true))) {
+              existing.host = hit.host || existing.host
+              existing.weak = hit.weak === true
+              existing.file = file.path
+              existing.mtime = file.mtime
+            }
+            continue
+          }
           seen.add(token)
           const claims = claimsOf(token)
           found.push({

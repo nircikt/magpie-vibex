@@ -222,8 +222,14 @@ export async function switchCodingModel({ token, appId, providerId, llmTest = fa
     return { ok: false, error: `VibeX 登录态无效或已过期（${describeError(result)}）`, reason: "auth", status: result.status }
   }
   const code = result.json?.code
-  if (code !== undefined && code !== null && Number(code) !== 0 && Number(code) !== 200) {
-    return { ok: false, error: describeError(result), reason: "http", status: result.status }
+  if (code !== undefined && code !== null) {
+    // 1.3.14：与 vibex.call/openApiBizError 同源 numericCode——畸形码（[]/false/空白串）
+    // 旧版 Number 强转 0 当「切换成功」，编码路由未验证即放行（fail-open）。
+    const numeric =
+      (typeof code === "number" || (typeof code === "string" && code.trim() !== "")) && Number.isFinite(Number(code))
+    if (!numeric || (Number(code) !== 0 && Number(code) !== 200)) {
+      return { ok: false, error: describeError(result), reason: "http", status: result.status }
+    }
   }
   return { ok: true }
 }
@@ -1209,7 +1215,9 @@ async function runOnce({
             cancelOut("已取消", "aborted")
             return
           }
-          signal.addEventListener("abort", onAbort, { once: true })
+          // 1.3.14：鸭子 signal 可能没有事件接口——无守卫的 addEventListener 同步抛，
+          // 整轮免费对话被归成 internal（对齐 fetchAppMetas/freeGate 的 typeof 守卫）。
+          if (typeof signal.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true })
         }
         attachHandlers()
         // 复用连接也必须 new_session：跳过会让智能体带着上一轮会话状态答非所问（实测复现）
@@ -1240,7 +1248,8 @@ async function runOnce({
         cancelOut("已取消", "aborted")
         return
       }
-      signal.addEventListener("abort", onAbort, { once: true })
+      // 1.3.14：鸭子 signal 守卫（同复用路径）。
+      if (typeof signal.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true })
     }
     attachHandlers()
     ws.onopen = () => {

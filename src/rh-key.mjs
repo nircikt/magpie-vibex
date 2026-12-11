@@ -52,7 +52,8 @@ export async function apiKeyStatus(token, { fetchImpl, signal, timeoutMs = 15_00
       status: result.status,
       error: str(json.msg) || str(result.error) || "读取 API Key 失败",
       // 1.3.6：非鉴权失败按传输层真因分类（http/timeout/network），旧版把 5xx 也一律标 network。
-      reason: auth ? "auth" : str(result.reason) || "network",
+      // 1.3.14：200 业务失败时 result.reason="ok"——对齐 authTagged，不再产出 reason:"ok" 矛盾对象。
+      reason: auth ? "auth" : (() => { const t = str(result.reason); return t && t !== "ok" ? t : "http" })(),
       // 1.3.2：这是只读请求（POST /apiKey/get 不改状态），鉴权层拒绝可证明未执行——带上 authRejected
       // 包装层才允许「刷新令牌后重跑」，否则令牌轮换后连「查 key 状态」都永久失败。
       ...(auth ? { authRejected: true } : {}),

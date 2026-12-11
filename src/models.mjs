@@ -85,7 +85,10 @@ function boolBits(modalities) {
   const input = modalities?.input ?? []
   const output = modalities?.output ?? []
   return {
-    attachment: modalities.input.includes("image") || modalities.input.includes("audio") || modalities.input.includes("video") || modalities.input.includes("document") || modalities.input.includes("file"),
+    // 1.3.14：attachment 判据补 pdf——hostModalities 把 file/document 归一成 pdf 后，
+    // 纯 PDF 输入模型（["text","file"]）旧判据不认 pdf → attachment:false 静默关附件（回归）；
+    // 上游直接报 pdf 的模型在 1.3.13 前同样漏判。五词表里 pdf 与 image/audio/video 同属附件。
+    attachment: modalities.input.includes("image") || modalities.input.includes("audio") || modalities.input.includes("video") || modalities.input.includes("document") || modalities.input.includes("file") || modalities.input.includes("pdf"),
     input: {
       text: has(input, "text"), image: has(input, "image"), audio: has(input, "audio"),
       video: has(input, "video"), pdf: has(input, "document", "file", "pdf")

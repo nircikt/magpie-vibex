@@ -152,18 +152,21 @@ function buildWindows({ lite, points }) {
 
 // 调用方取消只竞速自己的等待，不 abort 共享任务（A 取消不连带 B；共享 fetch 有内部超时兜底）。
 function raceCancel(promise, signal) {
-  if (!signal) return promise
+  // 1.3.14：鸭子 signal 防御（对齐 tools.raceSignal/http.timeoutSignal）——没有事件接口就当
+  // 「不可取消」，旧版直接 addEventListener 同步抛 → usage 整卡报错；只有 add 没有 remove 的
+  // 包装对象在清理时抛 → Promise 永不 settle（额度卡挂死）。
+  if (!signal || typeof signal.addEventListener !== "function") return promise
   if (signal.aborted) return Promise.resolve({ cancelled: true })
   return new Promise((resolve) => {
     const onAbort = () => resolve({ cancelled: true })
     signal.addEventListener("abort", onAbort, { once: true })
     promise.then(
       (value) => {
-        signal.removeEventListener("abort", onAbort)
+        signal.removeEventListener?.("abort", onAbort)
         resolve(value)
       },
       (error) => {
-        signal.removeEventListener("abort", onAbort)
+        signal.removeEventListener?.("abort", onAbort)
         resolve({ error: String(error?.message ?? error) })
       }
     )
@@ -179,14 +182,11 @@ export function usageHook({ fetchImpl, directory } = {}) {
   return async (getAuth, _provider, { signal } = {}) => {
     const record = (await getAuth?.()) ?? {}
     const metadata = record?.metadata && typeof record.metadata === "object" ? record.metadata : {}
-    let token = str(metadata.vibexToken ?? record?.vibexToken)
-    // 1.3.6：纯 web 型记录（网页令牌只在顶层 key/access、metadata 缺 vibexToken）也要认——
-    // refresh/loader 都认，usage 是唯一漏掉的读取点，旧版直接回空窗口 + 误标「RunningHub API Key」。
-    if (!token) {
-      // 1.3.7：`??` 不跳空串——{key:"", access:<JWT>} 的老记录会取到 ""，误标「RunningHub API Key」空窗口。
-      const topKey = str(record?.key).trim() || str(record?.access).trim() || str(record?.apiKey).trim()
-      if (credentialKind(topKey) === "web") token = topKey
-    }
+    // 1.3.14：metadata 与顶层两枚皆 web 时按 exp 择优（与 store/llm/plugin 四读取器同源）。
+    const topKey = str(record?.key).trim() || str(record?.access).trim() || str(record?.apiKey).trim()
+    const metaWeb = str(metadata.vibexToken ?? record?.vibexToken)
+    const topWeb = credentialKind(topKey) === "web" ? topKey : ""
+    let token = metaWeb && topWeb ? (newerWebToken(metaWeb, topWeb) || metaWeb) : (metaWeb || topWeb)
     if (!token) {
       return { plan: "RunningHub API Key", windows: [] }
     }
@@ -231,6 +231,10 @@ export function usageHook({ fetchImpl, directory } = {}) {
     // 无效请求 + 永久误导文案。现 fetchPointSummary 对 auth 失败返 {authFail:true}，据此改文案。
     const pointsAuthFail = Boolean(points?.authFail)
     const pointsData = pointsAuthFail ? null : points
+    // 1.3.14：points 腿回空 data:{} 仍是 truthy是 truthy——旧版把「lite 失败 + points 空对象」按 60s
+    // 成功缓存，瞬态失败 60s 内额度窗空白。按实报腿数分级 TTL：双腿 60s / 单腿 30s / 全失败 5s。
+    const pointsReal = Boolean(pointsData) && typeof pointsData === "object" && Object.keys(pointsData).length > 0
+    const realLegs = (lite ? 1 : 0) + (pointsReal ? 1 : 0)
     const value = {
       plan: str(metadata.plan) || (pointsData?.billingVersion ? `RH ${str(pointsData.billingVersion)}` : "VibeX"),
       windows: buildWindows({ lite, points: pointsData })
@@ -242,12 +246,12 @@ export function usageHook({ fetchImpl, directory } = {}) {
         : "额度本次没取到（网络/上游瞬时失败），稍后自动重试"
     } else if (!lite) {
       value.error = "Lite 每日额度本次没取到（网络/上游瞬时失败），积分窗口照常；稍后自动重试"
-    } else if (!pointsData) {
+    } else if (!pointsReal) {
       value.error = pointsAuthFail
         ? "此令牌不支持积分查询或已轮换，积分窗口省略（Lite 额度窗口照常）"
         : "RunningHub 积分本次没取到（网络/上游瞬时失败），Lite 额度窗口照常；稍后自动重试"
     }
-    cache.set(token, { value, expiresAt: now + (lite || pointsData ? CACHE_TTL : 5_000) })
+    cache.set(token, { value, expiresAt: now + (realLegs === 2 ? CACHE_TTL : realLegs === 1 ? 30_000 : 5_000) })
     while (cache.size > 64) {
       const oldest = cache.keys().next().value
       cache.delete(oldest)

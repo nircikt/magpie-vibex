@@ -161,11 +161,15 @@ export async function request(options) {
 export function isVibexAuthFailure(json) {
   if (!json || typeof json !== "object") return false
   const msg = str(json.msg)
-  const code = Number(json.code)
+  // 1.3.14：与 vibex.call 的 numericCode 同源——只认有限数字/非空白数字串，[412] 之类畸形值
+  // 旧版 Number 强转成 412 误判 auth（方向保守但触发面收窄到真实信封）。
+  const asCode = (v) =>
+    (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) && Number.isFinite(Number(v)) ? Number(v) : Number.NaN
+  const code = asCode(json.code)
   if (msg === "TOKEN_MISSION" || msg === "TOKEN_INVALID") return true
   if (code === 401 || code === 403 || code === 412) return true
   const detail = json.detail
-  if (detail && typeof detail === "object" && Number(detail.code) === 412) return true
+  if (detail && typeof detail === "object" && asCode(detail.code) === 412) return true
   return false
 }
 

@@ -246,7 +246,9 @@ async function readCappedText(response, ms, signal) {
       return await Promise.race([response.text().catch(() => null), guard, abortedEarly])
     } finally {
       if (timer) clearTimeout(timer)
-      if (onAbortEarly) signal.removeEventListener("abort", onAbortEarly)
+      // 1.3.14：鸭子 signal 可能只有 addEventListener 没有 removeEventListener——非可选调用
+      // 在 finally 里抛会吞掉正常返回值（同 raceSignal/ws-bridge 挂死类）。
+      if (onAbortEarly) signal.removeEventListener?.("abort", onAbortEarly)
     }
   }
   const reader = body.getReader()
@@ -422,7 +424,13 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs, si
   headers.delete("content-length")
   headers.delete("content-encoding")
   if (json && typeof json === "object" && !Array.isArray(json)) {
-    const err = json.error && typeof json.error === "object" ? json.error : null
+    // 1.3.14：error 为非空字符串也是错误信封（旧版只认 object，{"error":"..."} 被吞成 200 透传）。
+    const err =
+      json.error && typeof json.error === "object"
+        ? json.error
+        : typeof json.error === "string" && json.error.trim()
+          ? { message: json.error.trim() }
+          : null
     const bizCode = Number(json.code)
     const bizFail =
       Boolean(err) ||
@@ -438,7 +446,10 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs, si
       // 纯 key 账号裸 401 会被宿主标 signIn:expired 短路，reset 指引只出现一次。
       if (status === 401) extra["X-Magpie-Sign-In"] = "kept"
       if (status === 429) extra["Retry-After"] = "60"
-      const finalMessage = status === 429 ? `${message}（${BALANCE_HINT}）` : message
+      // 1.3.14：余额文案只在命中余额词时追加——纯限流 429 贴「余额不足」会被宿主当
+      // 不重试的余额耗尽，跳过应有的 failover（A3 按错按错误体分类体分类）。
+      const balanceHit = /insufficient|quota|余额|额度/u.test(`${message} ${str(err?.code)} ${str(json.code)}`)
+      const finalMessage = status === 429 && balanceHit ? `${message}（${BALANCE_HINT}）` : message
       return jsonResponse(status, { error: { message: finalMessage, type: "vibex_gateway_error" } }, extra)
     }
     if (wantsStream && Array.isArray(json.choices)) {
@@ -544,7 +555,10 @@ function wrapGatewaySseIdle(response, idleMs) {
             const lastNl = text.lastIndexOf("\n")
             tail = (lastNl >= 0 ? text.slice(lastNl + 1) : text).slice(-64)
             // 1.3.13：SSE 规范冒号后空白可选——紧凑 data:[DONE] 旧版认不出，正常完成被误报 truncated。
-            if (/data:\s*\[DONE\]/u.test(text)) {
+            // 1.3.14：必须整行锚定——旧版在整块文本里子串匹配，模型正文回显 "data:[DONE]"
+            // （JSON 字符串里含该子串）会被误判成终止符 → 提前 cancel、半截答案静默记 200。
+            // 行首（^/\n/\r）+ 行尾（\n/\r/文本末尾）双锚定；跨块半行由 tail 缓冲拼回。
+            if (/(?:^|[\r\n])data:[ \t]*\[DONE\][ \t]*(?:[\r\n]|$)/u.test(text)) {
               sawDone = true
               reader.cancel().catch(() => {})
               break
@@ -615,7 +629,10 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     // 1.3.2：`??` 链遇到 `key: ""` 会短路成空串——空 key + 有 access 的老记录会误判未登录。
     const top = (str(auth?.key).trim() || str(auth?.access).trim() || str(auth?.apiKey).trim())
     const kind = credentialKind(top)
-    const recordWeb = str(metadata.vibexToken ?? "").trim() || (kind === "web" ? top : "")
+    // 1.3.14：metadata 与顶层两枚皆 web 时按 exp 择优（与 store/usage/plugin 四读取器同源）。
+    const metaWeb = str(metadata.vibexToken ?? "").trim()
+    const topWeb = kind === "web" ? top : ""
+    const recordWeb = metaWeb && topWeb ? (newerWebToken(metaWeb, topWeb) || metaWeb) : (metaWeb || topWeb)
     const recordApi = kind === "apiKey" ? top : ""
     if (!recordWeb && !recordApi) {
       // N4：宿主给了 getAuth（请求方账号是权威）却拿不到凭据 → 如实未登录，绝不回落第一个账号。
