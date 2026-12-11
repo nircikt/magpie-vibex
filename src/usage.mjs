@@ -1,6 +1,6 @@
 import { API, UC } from "./context.mjs"
 import { isVibexAuthFailure, num, request, str } from "./http.mjs"
-import { vibexHeaders } from "./auth.mjs"
+import { credentialKind, vibexHeaders } from "./auth.mjs"
 import { accountSession } from "./store.mjs"
 
 // 额度卡片：只有拿到 VibeX 网页令牌才有数据（RunningHub API Key 本身查不到配额）。
@@ -104,8 +104,10 @@ function buildWindows({ lite, points }) {
         // 塞进 used → GUI 按百分比渲染，进度条爆表）。两套都给：份额用 used，明细用 amount/limit。
         used: pct,
         amount: hasUsed ? used : undefined,
-        limit: hasUsed && hasLimit ? limit : undefined,
-        unit: hasUsed ? "tokens" : undefined,
+        // 1.3.6：limit/unit 不再闸在 hasUsed 上——厂商只报总量没报已用量时，windowOf 的 limit-only
+        // 分支（「只有总量没有已用量仍要报给宿主」）旧版永远走不到，实报的每日总量被丢光。
+        limit: hasLimit ? limit : undefined,
+        unit: hasUsed || hasLimit ? "tokens" : undefined,
         display: hasUsed
           ? `${(used / 10_000).toFixed(1)} 万${hasLimit ? ` / ${(limit / 10_000).toFixed(0)} 万` : ""} tokens`
           : undefined,
@@ -177,6 +179,12 @@ export function usageHook({ fetchImpl, directory } = {}) {
     const record = (await getAuth?.()) ?? {}
     const metadata = record?.metadata && typeof record.metadata === "object" ? record.metadata : {}
     let token = str(metadata.vibexToken ?? record?.vibexToken)
+    // 1.3.6：纯 web 型记录（网页令牌只在顶层 key/access、metadata 缺 vibexToken）也要认——
+    // refresh/loader 都认，usage 是唯一漏掉的读取点，旧版直接回空窗口 + 误标「RunningHub API Key」。
+    if (!token) {
+      const topKey = str(record?.key ?? record?.access ?? record?.apiKey ?? "")
+      if (credentialKind(topKey) === "web") token = topKey
+    }
     if (!token) {
       return { plan: "RunningHub API Key", windows: [] }
     }

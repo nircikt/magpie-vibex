@@ -48,6 +48,9 @@ export function readSession(directory, fingerprint) {
  */
 export function listSessionFingerprints(directory) {
   const base = sessionPath(directory, "")
+  // 1.3.6：列表口径必须与 sessionPath 的写入口径一致——基名非 .json 时写入是 `${base}-${fp}`（无后缀），
+  // 旧列表只认 .json 结尾 → 自定义基名下永远列不出 → 指纹漂移认领静默失效。
+  const jsonBase = /\.json$/u.test(base)
   const stem = basename(base).replace(/\.json$/u, "")
   let names = []
   try {
@@ -57,8 +60,10 @@ export function listSessionFingerprints(directory) {
   }
   const out = []
   for (const name of names) {
-    if (!name.startsWith(`${stem}-`) || !name.endsWith(".json") || name.includes(".tmp-")) continue
-    const fp = name.slice(stem.length + 1, -".json".length)
+    if (!name.startsWith(`${stem}-`)) continue
+    if (jsonBase && !name.endsWith(".json")) continue
+    if (name.includes(".tmp-")) continue
+    const fp = jsonBase ? name.slice(stem.length + 1, -".json".length) : name.slice(stem.length + 1)
     if (!/^[A-Za-z0-9_-]{1,64}$/u.test(fp)) continue
     out.push(fp)
   }

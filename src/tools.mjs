@@ -396,7 +396,16 @@ async function toolApiKey(ctx, args = {}) {
   if (action === "reset") {
     if (args.confirm !== true) return { ok: false, error: "重置会让旧 API Key 立即失效", needConfirm: true }
     const reset = await resetOpenapiKey(credential.webToken, opts)
-    if (!reset.ok) return { ok: false, error: reset.error, status: reset.status }
+    // 1.3.6：走 fail() 保留 reason/status/hint（旧版手拼对象把 412 的 reason:auth 剥掉，与 create 不一致）；
+    // 结果未知标 ambiguous——上游可能已执行：旧 key 已立即失效、新 key 没读到，绝不能引导无脑再 reset。
+    if (!reset.ok) {
+      const amb = ambiguousFields(reset)
+      return {
+        ...fail(reset),
+        ...amb,
+        ...(amb.ambiguous ? { hint: "旧 API Key 可能已失效而新 key 未读到：先到 RunningHub 控制台核对，再决定是否重新 reset。" } : {})
+      }
+    }
     const saved = writeSession(ctx?.directory, { apiKey: reset.key, chatKeySource: "auto:reset" }, fp)
     if (!saved?.ok) {
       // P1：旧 key 已在上游立即失效，新 key 没落盘 = 凭据净丢失，绝不能报 ok:true「对话已可用」。
@@ -616,7 +625,14 @@ async function toolAppAction(ctx, args = {}) {
     const name = str(args.name).trim()
     const providerId = str(args.llmProviderId || args.providerId).trim()
     const result = await client.remix(appId, { name: name || null, llm_provider_id: providerId || null })
-    if (!result.ok) return fail(result)
+    // 1.3.6：remix 同为创建类写操作，结果未知必须标 ambiguous（旧版漏掉 → 超时重试重复建项目、
+    // 重复占免费项目配额）；并复用 app_create 的 FREE_PROJECT_LIMIT 提示。
+    if (!result.ok) {
+      const extra = /FREE_PROJECT_LIMIT_REACHED/u.test(str(result.error))
+        ? { hint: "免费档项目数到顶了：先删/发布一个旧项目，或升级会员。" }
+        : undefined
+      return { ...fail(result), ...(extra ?? {}), ...ambiguousFields(result) }
+    }
     const app = result.data?.app ?? result.data ?? {}
     return { ok: true, action, appId, app: appBrief(app) }
   }
@@ -647,7 +663,8 @@ async function toolAppDetail(ctx, args = {}) {
     capabilities: capability.ok ? capability.data : null,
     checkpoints: checkpoints.ok
       ? (Array.isArray(checkpoints.data?.checkpoints) ? checkpoints.data.checkpoints : []).slice(0, 20).map((item) => ({
-          commit: str(item.commit).slice(0, 12),
+          // 1.3.6：commit 是 40 位 SHA，rollback 原样 POST 它——旧版截成 12 位，模型照抄去回滚必失败。
+          commit: str(item.commit),
           turn: num(item.turn),
           subject: str(item.subject || item.message).slice(0, 100) || undefined,
           at: str(item.created_at).slice(0, 19) || undefined
@@ -796,6 +813,9 @@ async function toolPublish(ctx, args = {}) {
   return {
     ok: true,
     ...partial,
+    // 1.3.6：带 appId 时静态策略/URL 能力取不到也要标 degraded（旧版静默 null，与无 appId 分支不一致，
+    // 模型会把「拿不到」读成「没有发布限制」）。
+    ...(policy && urlCapability ? {} : { degraded: true, errors: [!policy ? "发布静态策略未取到" : "", !urlCapability ? "URL 能力未取到" : ""].filter(Boolean) }),
     readiness: readiness.data
   }
 }
@@ -848,7 +868,12 @@ async function toolGallery(ctx, args = {}) {
 async function toolActivities(ctx, args = {}) {
   const { client, error } = clientFor(ctx, args)
   if (error) return error
-  const [active, surface] = await Promise.all([client.announcements(), client.announcementSurface()])
+  // 1.3.6：公告/横幅/作品流三路并行（旧版先串行等公告再拉作品流，最坏 70s 超宿主 55s 预算）。
+  const [active, surface, loaded] = await Promise.all([
+    client.announcements(),
+    client.announcementSurface(),
+    galleryItems(client, { signal: ctx.signal, fetchImpl: ctx.fetchImpl })
+  ])
   const shapeAnnouncement = (item) =>
     item
       ? {
@@ -861,7 +886,6 @@ async function toolActivities(ctx, args = {}) {
           endsAt: str(item.end_at || item.ends_at).slice(0, 19) || undefined
         }
       : null
-  const loaded = await galleryItems(client, { signal: ctx.signal, fetchImpl: ctx.fetchImpl })
   const ACTIVITY_WORDS = /活动|大赛|挑战|激励|征集|比赛|赛季|榜单|创作营/u
   const activityApps = loaded.ok
     ? loaded.items
@@ -934,32 +958,37 @@ async function toolComments(ctx, args = {}) {
   const action = str(args.action || "list").toLowerCase()
   if (action === "post") {
     // CONTRACT.md §2.4 / CA@322341 `Fg`：POST /gallery/{id}/comments {content}
-    // 1.3.2：公开评论不可撤回（客户端侧没有删除接口），与 app_action delete / api_key reset 同级，
-    // 必须显式 confirm:true；且 str() 兜底会把对象写成 "[object Object]" 照样发出去，类型不对直接拒。
+    // 1.3.2：公开评论本插件未提供删除接口（上游有 DELETE，需到网页操作），与 app_action delete /
+    // api_key reset 同级，必须显式 confirm:true；且 str() 兜底会把对象写成 "[object Object]" 照样发出去，类型不对直接拒。
     if (typeof args.content !== "string") return { ok: false, error: "content 必须是字符串（不能是对象/数组）" }
     const content = args.content.trim()
     if (!content) return { ok: false, error: "发评论需要 content" }
     if (args.confirm !== true) {
       return {
         ok: false,
-        error: "发评论需要 confirm:true（公开评论一旦发出不可撤回，本客户端没有删除接口）",
+        error: "发评论需要 confirm:true（公开评论发出后本插件未提供删除接口，需到 VibeX 网页删除）",
         preview: content.slice(0, 500)
       }
     }
     const posted = await client.postComment(appId, content)
-    // 1.3.3：评论不可撤回也无从去重，结果未知时必须标 ambiguous，否则模型会重发第二条
+    // 1.3.3：评论无从去重，结果未知时必须标 ambiguous，否则模型会重发第二条
     if (!posted.ok) return { ...fail(posted), ...ambiguousFields(posted) }
     return { ok: true, action, appId, data: posted.data }
   }
   if (action !== "list") return { ok: false, error: `不支持的 action: ${action}（list | post）` }
-  const result = await client.comments(appId, { limit: Math.min(Math.max(num(args.limit, 20) || 20, 1), 50) })
+  // 1.3.6：透传 offset（上游支持分页），并在本地按 limit 截断——旧版只把 limit 交给上游、
+  // 上游若不认 limit 就整页返回，且没有 offset 无法翻页。
+  const limit = Math.min(Math.max(num(args.limit, 20) || 20, 1), 50)
+  const offset = Math.max(num(args.offset, 0) || 0, 0)
+  const result = await client.comments(appId, { limit, offset })
   if (!result.ok) return fail(result)
   const items = Array.isArray(result.data?.items) ? result.data.items : []
   return {
     ok: true,
     appId,
     total: num(result.data?.total, items.length),
-    items: items.map((item) => ({
+    offset,
+    items: items.slice(0, limit).map((item) => ({
       id: str(item.id),
       author: str(item.author || item.user_name),
       content: str(item.content).slice(0, 300),
@@ -1081,6 +1110,11 @@ async function toolGenerate(ctx, args = {}) {
   if (!/^[\w.-]+(?:\/[\w.-]+){1,2}$/u.test(endpoint) || endpoint.includes("..")) {
     return { ok: false, error: `endpoint 形状不合法：${endpoint.slice(0, 80)}（必须是「厂商/模型」slug，如 rhart-image-n-pro/text-to-image）` }
   }
+  // 1.3.6：拒绝空段与单点段（`rhart-image-n-pro/.`、`./query`）——URL 归一会把 `/.` 折掉，
+  // 实际打到另一个 endpoint，扣费/建任务落在非预期模型上。
+  if (endpoint.split("/").some((seg) => seg === "" || seg === ".")) {
+    return { ok: false, error: `endpoint 含空段或单点段：${endpoint.slice(0, 80)}（每段必须是有效的厂商/模型名）` }
+  }
   // 1.3.2：input 必须是对象。原来非对象（含模型常犯的「把 JSON 当字符串传」）被静默换成 {}，
   // 于是空入参照样提交建任务、照样扣费，上游只回 1007/参数错。
   let payload = {}
@@ -1140,7 +1174,8 @@ async function toolGenerate(ctx, args = {}) {
     status: str(result.json?.status ?? result.json?.data?.status) || "submitted",
     next: taskId ? "用 action=query + taskId 轮询（建议 5 秒一次，别超过 30 分钟）" : undefined,
     raw: taskId ? undefined : capPayload(result.json, 2_000),
-    ...(taskId ? {} : { error: "上游未返回 taskId，提交可能未成功；请核对 endpoint 与 input 后重试。" })
+    // 1.3.6：200 但没 taskId 同样是「结果未知」——上游可能已受理建任务，旧版只说「重试」会诱导重提白扣费。
+    ...(taskId ? {} : { ambiguous: true, error: "上游未返回 taskId，提交结果未知：先到 RunningHub 控制台核对是否已生成任务，别直接重提。" })
   }
 }
 
@@ -1376,8 +1411,9 @@ export const TOOL_DEFINITIONS = {
         appId: { type: "string", description: "作品 id" },
         action: { type: "string", enum: ["list", "post"], description: "默认 list" },
         content: { type: "string", description: "action=post 时必填：评论内容" },
-        confirm: { type: "boolean", description: "action=post 必须显式 true：公开评论不可撤回" },
+        confirm: { type: "boolean", description: "action=post 必须显式 true：公开评论发出后本插件未提供删除接口，需到网页删除" },
         limit: { type: "integer", minimum: 1, maximum: 50, description: "list 条数，默认 20" },
+        offset: { type: "integer", minimum: 0, description: "action=list 起始偏移，默认 0；配合 total 翻页" },
         account_key: ACCOUNT_KEY_ARG
       },
       required: ["appId"],

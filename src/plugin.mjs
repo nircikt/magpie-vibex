@@ -151,10 +151,11 @@ export function createVibexPlugin(options = {}, fetchImpl) {
 
     provider: {
       id: PROVIDER,
-      models: async () => {
+      models: async (_provider, ctx = {}) => {
         // 1.3.2：这个钩子的预算只有几秒（宿主 listWait=20s，且前面的 fresh() 已扣过一部分），
         // 目录请求原来写死 20s，冷启动必超时 → out.late，宿主不采用这次结果。
-        const catalog = await fetchCatalog({ region, fetchImpl: doFetch, timeoutMs: 6_000 })
+        // 1.3.6：透传宿主取消信号（旧版丢弃全部入参，llm 的 abort 早退守卫对此调用方是死代码）。
+        const catalog = await fetchCatalog({ region, fetchImpl: doFetch, timeoutMs: 6_000, signal: ctx?.signal ?? ctx?.abort })
         const entries = {
           ...freeCodingEntries(region),
           ...modelEntries({ models: catalog, region })

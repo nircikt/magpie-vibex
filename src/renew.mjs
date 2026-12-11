@@ -57,7 +57,7 @@ function isAuthReject(result) {
  * 服务端续期：Bearer 可以是有效 access 或 refresh_token。失败永不抛，返回 {ok:false, reason, status, json}。
  * 双域兜底只用于「非鉴权失败」（网络/超时/5xx/维护）：两域共用同一鉴权层，412/403 换域只是白打一次。
  */
-export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_000, host = UC } = {}) {
+export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_000, host = UC, oneTime = false } = {}) {
   const seed = str(token).trim()
   if (!seed) return { ok: false, reason: "empty" }
   const hosts = [...new Set([str(host).trim() || UC, `${WEB_ORIGIN}/uc`])]
@@ -80,6 +80,12 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
       const failure = { ok: false, reason: "auth", host: base, status: result.status, json }
       if (!last.host && !last.json) last = failure // 保留首域证据（别被第二域覆盖成"看不出来源"）
       if (isAuthReject(result)) return failure
+      // 1.3.6：seed 是一次性 refresh_token 时，首域超时/断网（结果未知）可能已消费并滚出新 token——
+      // 再拿同一枚已作废的 seed 打第二域必 412，且新 token 永远读不到。保留传输层真因返回，
+      // 让调用方留着旧 refresh_token 稍后重试，而不是当场烧穿。access seed 可复用，不受此限。
+      if (oneTime && (result.reason === "timeout" || result.reason === "network" || result.reason === "aborted")) {
+        return { ok: false, reason: result.reason, host: base, status: result.status, json }
+      }
       last = failure
       continue
     }
@@ -187,7 +193,7 @@ export async function ensureFreshWeb(
         if (saved?.ok) return recent.access
       }
     }
-    const renewed = await serverRefresh(seed, { fetchImpl, signal, timeoutMs })
+    const renewed = await serverRefresh(seed, { fetchImpl, signal, timeoutMs, oneTime: Boolean(refresh) })
     if (!renewed.ok) return current
     const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
     // 归属闸：新令牌必须带 sub；有账号作用域时 sub 必须相等。任一方缺失一律拒绝收养
@@ -233,7 +239,7 @@ export async function seedRefreshToken(
 ) {
   const current = str(webToken).trim()
   if (!current) return current
-  const renewed = await serverRefresh(str(refreshToken).trim() || current, { fetchImpl, signal, timeoutMs })
+  const renewed = await serverRefresh(str(refreshToken).trim() || current, { fetchImpl, signal, timeoutMs, oneTime: Boolean(str(refreshToken).trim()) })
   if (!renewed.ok) return current
   const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
   const expected = str(userId).trim()

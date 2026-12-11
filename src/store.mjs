@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 import { PROVIDER } from "./context.mjs"
-import { isJwt } from "./auth.mjs"
+import { isJwt, newerWebToken } from "./auth.mjs"
 import { readJsonCached } from "./json-cache.mjs"
 import { listSessionFingerprints, readSession, removeSession, writeSession } from "./session.mjs"
 
@@ -93,9 +93,12 @@ export function accountSession(directory, credential = {}) {
     const legacy = readSession(directory)
     const legacyUserId = String(legacy.userId ?? "")
     const sameUser = Boolean(legacyUserId && userId && legacyUserId === userId)
+    // 1.3.6：apiKey 可被多账号共享（options.rhApiKey / 本机同一把 key），绝不能单独当归属证据——
+    // 否则 A（userId 缺失）会认领 B 的会话，把 B 的 webToken/userId 串进 A（烧 B 额度）。
+    // 只有「候选不含 webToken」的纯 apiKey 会话才允许用 apiKey 认领（不会串进别人的网页令牌）。
     const sameToken = Boolean(
       (webToken && String(legacy.webToken ?? "").trim() === webToken) ||
-        (apiKey && String(legacy.apiKey ?? "").trim() === apiKey)
+        (apiKey && !String(legacy.webToken ?? "").trim() && String(legacy.apiKey ?? "").trim() === apiKey)
     )
     if (!empty(legacy) && (sameUser || sameToken)) session = legacy
   }
@@ -106,10 +109,11 @@ export function accountSession(directory, credential = {}) {
       if (empty(candidate)) continue
       const candidateUserId = String(candidate.userId ?? "")
       const sameUser = Boolean(candidateUserId && userId && candidateUserId === userId)
-      // 凭据本体相同 = 就是这枚令牌/这把 key 的会话（轮换后对不上，所以只当第二证据）
+      // 凭据本体相同 = 就是这枚令牌的会话（轮换后对不上，所以只当第二证据）。
+      // 1.3.6：apiKey 共享，仅当候选无 webToken 时才作证据（防跨账号认领网页令牌）。
       const sameToken = Boolean(
         (webToken && String(candidate.webToken ?? "").trim() === webToken) ||
-          (apiKey && String(candidate.apiKey ?? "").trim() === apiKey)
+          (apiKey && !String(candidate.webToken ?? "").trim() && String(candidate.apiKey ?? "").trim() === apiKey)
       )
       if (!sameUser && !sameToken) continue
       session = candidate
@@ -157,7 +161,9 @@ export function currentCredential(directory, accountKey) {
   const base = { accountKey: key, ...readCredential(entry) }
   const { fingerprint, session } = accountSession(directory, base)
   base.fingerprint = fingerprint
-  const webToken = String(session.webToken ?? "").trim()
+  // 1.3.6：会话与账号记录两枚令牌都在时取 exp 更大者（续期写盘失败后会话停在旧 token，
+  // 旧写法无条件会话优先 → 永久 412，宿主手里的新令牌从没被看过）。
+  const webToken = newerWebToken(String(session.webToken ?? "").trim(), String(base.webToken ?? "").trim())
   const apiKey = String(session.apiKey ?? "").trim()
   if (webToken) base.webToken = webToken
   if (apiKey) {
@@ -165,7 +171,9 @@ export function currentCredential(directory, accountKey) {
     base.chatReady = true
     base.chatKeySource = String(session.chatKeySource ?? base.chatKeySource ?? "session")
   }
-  if (session.userId) base.userId = String(session.userId)
-  if (session.name) base.name = String(session.name)
+  // 1.3.6：纯 apiKey 认领（候选无 webToken）不许把别人的 userId/name 串进本账号；
+  // 只有会话带网页令牌（归属已验）或本账号 userId 缺席时才采纳会话身份。
+  if (session.userId && (String(session.webToken ?? "").trim() || !base.userId)) base.userId = String(session.userId)
+  if (session.name && (String(session.webToken ?? "").trim() || !base.name)) base.name = String(session.name)
   return base
 }

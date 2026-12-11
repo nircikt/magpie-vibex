@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs"
 import { BALANCE_HINT, DEFAULT_REGION, FALLBACK_MODELS, FREE_QUOTA_HINT, LLM_REGIONS, TEXT_ONLY } from "./context.mjs"
-import { credentialKind, decodeJwt, verifyWebToken } from "./auth.mjs"
+import { credentialKind, decodeJwt, newerWebToken, verifyWebToken } from "./auth.mjs"
 import { num, numMs, pickFetch, request, str } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { FREE_CODING_MODELS, isFreeCodingModel } from "./models.mjs"
@@ -157,7 +157,9 @@ function jsonResponse(status, payload, extraHeaders = {}) {
 
 // 读响应体必须有上限：401/429 的错误信封和 200 的 JSON 完成体都在 watchdog 之外，
 // 上游回个永不结束的 body 就能把整次请求挂死。到点取消底层 body，避免连接/计费继续跑。
-async function readCappedText(response, ms) {
+// 返回 null = 超时/读取出错/被取消（调用方据此回 504/502，绝不把中途断流伪装成 200 空成功）；
+// 返回字符串 = 正常读完（含合法空体 ""）。
+async function readCappedText(response, ms, signal) {
   const body = response.body
   // 用 reader 而不是 response.text()：text() 会锁住流，超时后再 body.cancel() 会因「已锁定」抛错，
   // 底层流根本取消不掉（连接/计费继续跑）。reader.cancel() 才能真正关掉上游。
@@ -168,7 +170,7 @@ async function readCappedText(response, ms) {
       if (timer.unref) timer.unref()
     })
     try {
-      return await Promise.race([response.text().catch(() => ""), guard])
+      return await Promise.race([response.text().catch(() => null), guard])
     } finally {
       if (timer) clearTimeout(timer)
     }
@@ -185,9 +187,19 @@ async function readCappedText(response, ms) {
     }, ms)
     if (timer.unref) timer.unref()
   })
+  // 1.3.6：调用方取消也要能停掉非流式 body 读取（旧版只有总时限，abort 后上游继续生成计费）。
+  let onAbort = null
+  const aborted = new Promise((resolve) => {
+    if (typeof signal?.addEventListener === "function" && !signal.aborted) {
+      onAbort = () => resolve(null)
+      signal.addEventListener("abort", onAbort, { once: true })
+    } else if (signal?.aborted) {
+      resolve(null)
+    }
+  })
   try {
     for (;;) {
-      const chunk = await Promise.race([reader.read(), guard])
+      const chunk = await Promise.race([reader.read(), guard, aborted])
       if (chunk === null) {
         try {
           await reader.cancel()
@@ -202,9 +214,16 @@ async function readCappedText(response, ms) {
     out += decoder.decode()
     return out
   } catch {
-    return timedOut ? null : ""
+    // 1.3.6：读取出错（中途 reset 等）回 null，不再回 ""——"" 会被归一成 200 空正文假成功。
+    try {
+      await reader.cancel()
+    } catch {
+      // 已关流就算了
+    }
+    return null
   } finally {
     if (timer) clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener?.("abort", onAbort)
     try {
       reader.releaseLock()
     } catch {
@@ -215,11 +234,11 @@ async function readCappedText(response, ms) {
 
 // 网关错误映射：401 → 指引自动创建/重置 API Key；429+insufficient → 余额不足（免费额度不覆盖按量计费）。
 // 只动 401/429 的错误信封，其余响应（含 SSE 流）原样透传。
-async function mapGatewayError(response, idleTimeoutMs) {
+async function mapGatewayError(response, idleTimeoutMs, signal) {
   if (response.status !== 401 && response.status !== 429) return response
   const retryAfter = response.headers?.get?.("retry-after")
   const extra = retryAfter ? { "Retry-After": retryAfter } : {}
-  const text = await readCappedText(response, numMs(idleTimeoutMs, 10_000))
+  const text = await readCappedText(response, numMs(idleTimeoutMs, 10_000), signal)
   if (text === null) {
     return jsonResponse(
       response.status,
@@ -295,8 +314,8 @@ async function gatewayFetch(doFetch, input, init, { timeoutMs } = {}) {
 
 // 网关 200 响应归一（A1/C1）：SSE 套空闲看门狗；200+JSON 业务错误信封解 body 归一真实状态码；
 // stream:true 收到合法 JSON 完成体折成 SSE（否则 AI SDK 等不到 data: 帧空回复）。
-async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs) {
-  const mapped = await mapGatewayError(response, idleTimeoutMs)
+async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs, signal) {
+  const mapped = await mapGatewayError(response, idleTimeoutMs, signal)
   if (mapped.status !== 200) return mapped
   const contentType = str(mapped.headers?.get?.("content-type")).toLowerCase()
   if (contentType.includes("text/event-stream")) return wrapGatewaySseIdle(mapped, numMs(idleTimeoutMs, 60_000))
@@ -304,7 +323,8 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs) {
   // 用同一个 idleTimeoutMs 兜底：到点 504+kept（瞬时，不标账号坏，可 failover）。
   const bodyIdleMs = numMs(idleTimeoutMs, 60_000)
   // 1.3.5：到点时 readCappedText 会 cancel 底层 body（旧版只是 resolve 504，上游继续生成/计费）。
-  const text = await readCappedText(mapped, bodyIdleMs)
+  // 1.3.6：读取出错/被取消也回 null → 504，不再把中途断流伪装成 200 空成功；并接调用方 signal。
+  const text = await readCappedText(mapped, bodyIdleMs, signal)
   if (text === null) {
     return jsonResponse(
       504,
@@ -525,7 +545,7 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
         userId: str(stored?.userId ?? "")
       })
       let webToken =
-        str(scopedSession.session.webToken ?? "").trim() || str(stored?.webToken ?? "") || webCache.get(fp) || ""
+        newerWebToken(str(scopedSession.session.webToken ?? "").trim(), str(stored?.webToken ?? "")) || webCache.get(fp) || ""
       const apiKey = cleanApi(stored?.apiKey) || cleanApi(keyCache.get(fp)) || ""
       // 1.3.1：工具路径（无 getAuth）同样必须自动续期——旧版漏了这一条，工具调用会拿过期令牌先失败一次。
       if (webToken) {
@@ -545,8 +565,9 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     const userId = str(metadata.userId ?? "").trim() || str(decodeJwt(recordWeb)?.sub ?? "")
     // 只读请求方账号自己的分会话（旧全局文件仅在 userId/指纹一致时收养）
     const { fingerprint: fp, session } = accountSession(directory, { webToken: recordWeb, apiKey: recordApi, userId })
-    // 同账号分会话里的轮换令牌优先（RH 按 epoch 轮换，记录可能滞后），其次账号记录本体
-    let webToken = str(session.webToken ?? "").trim() || recordWeb || webCache.get(fp) || ""
+    // 同账号分会话里的轮换令牌优先（RH 按 epoch 轮换，记录可能滞后），其次账号记录本体。
+    // 1.3.6：两枚都在时比 exp 取更大者——续期写盘失败后会话停在旧 token，无条件会话优先会永久 412。
+    let webToken = newerWebToken(str(session.webToken ?? "").trim(), recordWeb) || webCache.get(fp) || ""
     const apiKey = cleanApi(session.apiKey) || recordApi || cleanApi(keyCache.get(fp)) || ""
     // 自动续期（1.3.0）：access 剩 <30min 时顺手续一次（refresh_token 优先），无需浏览器/用户操作。
     if (webToken) {
@@ -572,7 +593,9 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     // 成功即写回分会话，完全不需要浏览器；失败才回落「分会话新令牌 / 本机浏览器」。
     // 1.3.1：改走 ensureFreshWeb(force)——它带归属闸（新令牌必须有 sub 且与账号一致）、
     // 写盘失败不谎报成功、且与保活/请求路径共享单飞与 60s 复用，避免三条路径互踩轮换。
-    const seedToken = str(scoped.webToken).trim() || token
+    // 1.3.6：seed 取「分会话 / 传入令牌」里 exp 更大者——写盘失败后会话可能比手上的更旧，
+    // 拿旧 seed 去续期只会续出更旧/已作废的令牌。
+    const seedToken = newerWebToken(str(scoped.webToken).trim(), token)
     const renewed = await ensureFreshWeb(directory, {
       webToken: seedToken,
       // 只传真正的 refresh_token（缺失时 ensureFreshWeb 内部回落 seedToken）
@@ -685,7 +708,7 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
         if (!headers.has("authorization")) headers.set("authorization", `Bearer ${key}`)
         if (!headers.has("content-type")) headers.set("content-type", "application/json")
         const response = await gatewayFetch(doFetch, input, { ...init, headers }, { timeoutMs })
-        return normalizeGatewayResponse(response, body?.stream === true, idleTimeoutMs)
+        return normalizeGatewayResponse(response, body?.stream === true, idleTimeoutMs, init?.signal)
       }
     }
   }

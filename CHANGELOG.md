@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## 1.3.6 — 2026-12-11
+
+**第六轮自检版**：四条并行审计线（接缝/契约 · WS 桥 · HTTP/鉴权/续期 · 工具层）重过 1.3.5，修掉约 30 处真实缺陷，重点在「令牌 epoch 轮换后的自愈」「免费通道总预算收口」「跨账号凭据隔离」「结果未知不诱导重提」。193/193 单测绿（新增 `tests/round8-fixes-136.test.mjs` 14 条）+ `scripts/check.mjs` 离线通过。
+
+- **修 P1 免费通道 200+412 业务信封不自愈**：`fetchAppMetas`/`createDefaultApp` 只看 HTTP 状态，epoch 轮换后上游回 `200 + {code:412,TOKEN_INVALID}` 被当「空项目/建站失败」，「鉴权失败→续期→重跑」永不触发。现用 `isVibexAuthFailure` 归一 `reason:"auth"`。
+- **修 P1 WS 取消宽限期仍发 prompt / 抢跑会话帧**：`sendPrompt` 与 `session_info`/`source_turn_ready` 分支没看 `cancelling`，取消后 400ms 宽限里仍可能把 prompt 发出去（替已取消的请求白扣额度）。现三处统一 `!cancelling` 守卫。
+- **修 P1 连接池永远空（种子化失效）**：`keepOpen` 要求 `reused` 才入池，全新成功连接一轮结束即被丢弃，池恒 0、复用形同虚设。现 `poolable && ok && readyState===1` 即入池。
+- **修 P1 `runCodingPrompt` 内部重试不受总预算约束**：部署退避 sleep、回退新连接、单次执行各自独立计时，外层 `codingChat` 总预算耗尽后内层还在重连/发 prompt。现引入 `hardDeadline/left()/callTimeout()`，退避夹到剩余预算、回退要求 `left()>0 && !aborted`、每次 `runOnce` 带剩余超时；`codingChat` 三处调用透传 `perCallTimeout()/deadlineAt`，闸门排队用 `gateBudget()`。
+- **修 P1 共享 apiKey 跨账号认领网页令牌**：`accountSession`/`currentCredential` 把 apiKey 当归属证据，而 apiKey 可被多账号共享（`options.rhApiKey`/本机同一把）——A（userId 缺席）会认领 B 的会话，把 B 的 webToken/userId 串进 A（烧 B 额度）。现仅「候选不含 webToken」的纯 apiKey 会话才允许用 apiKey 认领。
+- **修 P1 续期写盘失败后永久用旧 access**：`credentials`/`freshWebToken`/`currentCredential` 直接取记录里的 webToken，服务端已 epoch 轮换、新令牌写盘失败时仍拿旧值打网关必 401。现新增 `newerWebToken(a,b)`（取 JWT exp 更大者）统一择优。
+- **修 P2 `readCappedText` 错误/取消吞成空串**：读 body 出错或 abort 时返回 `""`，上层把「读失败」当「空响应」继续，错误真因丢失。现错误/abort 返回 `null`，并接 `signal` 做 abort 竞速 + `reader.cancel()`；`mapGatewayError`/`normalizeGatewayResponse` 透传调用方 signal。
+- **修 P2 `normalizeKey` 引号/Bearer/换行误判**：`"Bearer eyJ…"`、内部折断的 JWT、小写 `rh-accesstoken=` cookie 被判成 API Key 或漏认。现循环剥引号+Bearer 到稳定再去空白，cookie 名大小写不敏感。
+- **修 P2 `verifyWebToken` 裸 403 误判鉴权拒绝**：CDN/WAF/限流回 403+HTML（json 为 null）被当「令牌已废」白丢续期窗口。现仅 403 且响应体是 JSON 对象才算 auth（对齐 `renew.isAuthReject`）。
+- **修 P2 一次性 refresh_token 双域重试烧穿**：`serverRefresh` 首域超时/断网（结果未知，可能已消费并滚出新 token）后仍拿同一枚已作废 seed 打第二域必 412，新 token 永远读不到。现 `oneTime` 标记下首域传输层失败即返回真因，留旧 refresh_token 稍后重试；`ensureFreshWeb`/`seedRefreshToken` 按是否真 refresh_token 接线。
+- **修 P2 `autoChatKey` 写盘失败静默吞**：create 成功但 `writeSession` 失败时返回 `needsReset:false`，用户不知道 key 没落盘。现 `needsReset:true` + warning，`upgradeChat` 透传，登录路径 `extra.apiKeyNeedsReset` 暴露。
+- **修 P2 后台备 key 用轮换前旧令牌**：粘贴登录后台 `upgradeChat(withLocal, raw)` 拿轮换前的 raw 去 createConsumer 必 412 被 `.catch` 吞。现优先用分会话已落盘的新令牌（`newerWebToken`）。
+- **修 P2 `successOf` 备份指纹与主路径分家**：备份 `credentialFingerprint` 没吃 `presetFp`，与 `autoChatKey`/`upgradeChat` 落在不同指纹的 apiKey 分家。现 `presetFp` 优先。
+- **修 P2 usage 纯 web 型记录空窗口 / limit-only 不报总量**：网页令牌只在顶层 `key/access`（metadata 缺 `vibexToken`）时不出窗口；厂商只报总量没报已用量时 `limit/unit` 丢失。现认顶层 web 令牌、limit-only 仍报 `limit/unit`（`used` 绝不填 0）。
+- **修 P2 工具层「结果未知」诱导重提**：`generate submit` 200 但无 taskId 旧版只说「重试」；`remix`/`api_key reset` 失败丢 ambiguous。现 submit 无 taskId 标 `ambiguous:true` + 先核对控制台文案，remix/reset 透传 `ambiguousFields`（reset 另附旧 key 可能已失效提示）。
+- **修 P2 `generate endpoint` 空段/单点段**：`rhart-image-n-pro/.`、`./query` 经 URL 归一打到别的 endpoint，扣费落在非预期模型。现拒绝空段与单点段。
+- **修 P3 `activities` 串行超宿主预算**：公告/横幅/作品流先串行再拉作品流，最坏 70s 超宿主 55s。现三路 `Promise.all` 并行。
+- **修 P3 `comments` 无 offset / 不本地截断**：只把 limit 交上游、上游不认 limit 就一次性给全量且无法翻页。现透传 offset + 本地按 limit 截断，schema 补 offset；post 文案改「本插件未提供删除接口，需到网页删除；上游有 DELETE 接口」。
+- **修 P3 `publish` 带 appId 时策略缺失静默 null**：静态策略/URL 能力取不到不标 degraded，模型读成「没有发布限制」。现补 `degraded/errors`。
+- **修 P3 `app_detail` commit 截断 / `models` 钩子丢取消信号 / `http` 对象 body 缺 content-type / `rh-key` 非鉴权失败丢真因 / `releaseFreeGate` 残留 onAbort / `armIdle` 首字节宽限 / `listSessionFingerprints` jsonBase 后缀**：commit 保留全量；`models(_p,ctx)` 透传 `ctx.signal`；对象 body 自动补 `application/json`（显式优先）；`authTagged`/`apiKeyStatus` 透传 timeout/network/http 真因；闸门释放摘除 waiter 的 onAbort；首字节前 idle 宽限取 `max(idle,firstByte)`；非 .json 会话基名按 `${stem}-${fp}` 匹配。
+
+**已知遗留（仍在清单上）**：① `capabilities action=set` 仍无 `confirm` 门；② `budgetMs` 仍只有 `publish` 消费；③ Host 刷新路径的 `metadata` 改写仍可能触发一次指纹漂移认领写入（可自愈）；④ `clearSession` 暂无宿主 logout 钩子接线（登出残留凭据，待宿主提供钩子）。
+
 ## 1.3.5 — 2026-12-11
 
 **第五轮自检版**：三条并行审计线（网关登录 / 存储导入 / 工具与额度）重新过一遍 1.3.4，修掉 10 个真实缺陷，其中 3 个 P1 会让登录/自愈/翻页在生产实际失效。179/179 单测绿（新增 `tests/round7-fixes-135.test.mjs` 11 条）+ `scripts/check.mjs` 离线通过。

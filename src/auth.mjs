@@ -7,10 +7,18 @@ const BEARER = /^bearer\s+/iu
 export function normalizeKey(raw) {
   let value = str(raw).trim()
   if (!value) return ""
-  value = value.replace(BEARER, "").trim()
-  value = value.replace(/^["'`]+/u, "").replace(/["'`]+$/u, "").trim()
-  if (value.includes("Rh-Accesstoken=")) {
-    // 有人会把整条 Cookie 头粘进来
+  // 1.3.6：先剥引号再剥 Bearer，并循环到稳定——旧顺序下 `"Bearer eyJ…"` 先剥 Bearer 不命中
+  // （首字符是引号），剥引号后残留 `Bearer ` 前缀 → isJwt=false → 整条登录误落成 API Key 账号。
+  for (let i = 0; i < 4; i += 1) {
+    const before = value
+    value = value.replace(/^["'`]+/u, "").replace(/["'`]+$/u, "").trim()
+    value = value.replace(BEARER, "").trim()
+    if (value === before) break
+  }
+  // 换行/空格折断的 JWT：去掉全部内部空白再判形状（真令牌本身不含空白）。
+  value = value.replace(/\s+/gu, "")
+  if (value.toLowerCase().includes("rh-accesstoken=")) {
+    // 有人会把整条 Cookie 头粘进来（cookie 名大小写不敏感）
     const match = value.match(/Rh-Accesstoken=([^;\s]+)/iu)
     if (match) {
       // 1.3.2：畸形 percent-encoding（%zz、%E4%B8 这种截断序列）会让 decodeURIComponent 抛
@@ -73,6 +81,22 @@ export function isExpired(key, skewMs = 60_000) {
   return expiry - skewMs <= Date.now()
 }
 
+// 1.3.6：会话缓存与账号记录两枚网页令牌都在时，取 exp 更大者（相等优先前者=会话）。
+// 旧写法「会话无条件优先」会在续期写盘失败后永久用旧 access：宿主记录已拿到新令牌，
+// 会话文件停在旧 token，旧 refresh_token 又被服务端轮换作废 → 到期 412 卡死，新令牌从头到尾没被看过。
+export function newerWebToken(a, b) {
+  const ta = str(a).trim()
+  const tb = str(b).trim()
+  if (!ta) return tb
+  if (!tb) return ta
+  const ea = jwtExpiry(ta)
+  const eb = jwtExpiry(tb)
+  if (ea !== null && eb !== null) return eb > ea ? tb : ta
+  if (ea !== null) return ta
+  if (eb !== null) return tb
+  return ta
+}
+
 // 凭据类型判定：VibeX 网页令牌（JWT）给站点接口用；其余当 RunningHub API Key 给 LLM 网关用。
 export function credentialKind(key) {
   if (!key) return "none"
@@ -115,7 +139,10 @@ export async function verifyWebToken(token, { fetchImpl, signal, timeoutMs = 15_
   const headers = vibexHeaders(token)
   const capabilities = await request({ url: `${API}/capabilities`, headers, timeoutMs, fetchImpl, signal })
   if (!capabilities.ok) {
-    if (isVibexAuthFailure(capabilities.json) || capabilities.status === 401 || capabilities.status === 403) {
+    // 1.3.6：403 只有在响应体是 JSON 对象时才算鉴权拒绝（对齐 renew.isAuthReject）——
+    // CDN/WAF/限流的裸 403+HTML 不是令牌失效，旧写法把有效令牌判死、白丢登录/续期窗口。
+    const bare403 = capabilities.status === 403 && (!capabilities.json || typeof capabilities.json !== "object")
+    if (!bare403 && (isVibexAuthFailure(capabilities.json) || capabilities.status === 401 || capabilities.status === 403)) {
       return { ok: false, reason: "auth", error: "令牌无效或已过期，请重新登录 VibeX" }
     }
     return { ok: false, reason: "network", error: describeError(capabilities), retryable: true }

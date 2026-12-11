@@ -82,7 +82,18 @@ export async function request(options) {
   let response
   try {
     const init = { method, headers, signal: guard.signal }
-    if (body !== undefined) init.body = typeof body === "string" ? body : JSON.stringify(body)
+    if (body !== undefined) {
+      init.body = typeof body === "string" ? body : JSON.stringify(body)
+      // 1.3.6：对象 body 自动 stringify 时补 content-type（fetch 对字符串 body 默认 text/plain）。
+      // 站点写操作客户端（vibex.mjs）原先没补，上游若强校验会 415/422；调用方显式给的优先。
+      if (typeof body !== "string") {
+        const h = new Headers(headers ?? {})
+        if (!h.has("content-type")) {
+          h.set("content-type", "application/json")
+          init.headers = h
+        }
+      }
+    }
     response = await doFetch(url, init)
   } catch (error) {
     guard.done()

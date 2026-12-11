@@ -1,5 +1,5 @@
 import { API_KEY_PAGE, SSO_LOGIN, VIBEX_HOME } from "./context.mjs"
-import { accountLabel, credentialKind, decodeJwt, isExpired, jwtExpiry, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
+import { accountLabel, credentialKind, decodeJwt, isExpired, jwtExpiry, newerWebToken, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
 import { pickFetch, request, str } from "./http.mjs"
 import { LOCAL_IMPORT_HINT, pickBrowserToken, scanLocalApiKey, scanLocalTokens } from "./local-import.mjs"
 import { seedRefreshToken } from "./renew.mjs"
@@ -59,7 +59,9 @@ async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory, 
     const resolved = await resolveChatKey(webToken, { fetchImpl, signal, timeoutMs })
     if (resolved.ok) {
       const saved = writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp || undefined)
-      if (!saved.ok) return { chat: null, needsReset: false }
+      // 1.3.6：完整 key 上游只回一次，写盘失败绝不能静默丢（下次 create 命中 301，只能破坏性 reset）。
+      // 标 needsReset 让 successOf 的 extra.apiKeyNeedsReset  surfaced，提示用户去 api_key 工具重置。
+      if (!saved.ok) return { chat: null, needsReset: true, warning: `API Key 已创建但写盘失败：${saved?.error ?? "未知错误"}；请用 vibex_api_key action=reset + confirm:true 重新生成。` }
       return { chat: { key: resolved.key, source: resolved.source }, needsReset: false }
     }
     return { chat: null, needsReset: resolved.needsReset === true }
@@ -71,8 +73,11 @@ async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory, 
 // 没有现成 API Key（chat.source=web-token）时才去自动创建；created 后 chat 换成真 key。
 async function upgradeChat(chat, webToken, { fetchImpl, signal, timeoutMs, directory, fp } = {}) {
   if (chat.source !== "web-token") return { chat, needsReset: false }
-  const auto = await autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory, fp })
-  return { chat: auto.chat ?? chat, needsReset: auto.needsReset }
+  // 1.3.6：successOf 的 seedRefreshToken 可能已把 epoch 轮换掉，传入的 webToken 是轮换前的旧值——
+  // 拿旧值去 createConsumer 必 412、被 .catch 吞掉，「登录即备 key」白做。优先用分会话里已落盘的新令牌。
+  const effective = newerWebToken(str(readSession(directory, fp || undefined).webToken ?? "").trim(), webToken)
+  const auto = await autoChatKey(effective || webToken, { fetchImpl, signal, timeoutMs, directory, fp })
+  return { chat: auto.chat ?? chat, needsReset: auto.needsReset, warning: auto.warning }
 }
 
 async function successOf({
@@ -144,7 +149,11 @@ async function successOf({
   // R1：apiKey 槽只写真 API Key——chatKey 是网页 JWT（web-token 源）时绝不写进 apiKey，
   // 否则 llm 把 JWT 当 API Key 出网必 401，且 ensureApiKey 自愈被 truthy 的假 key 堵死。
   try {
-    const fp = credentialFingerprint({ webToken: token, apiKey: chatKey, userId })
+    // 1.3.6：优先用调用方一次算定的 presetFp。seedRefreshToken 可能把 token 轮换掉，
+    // 若这里按轮换后的 token 重算指纹（userId 缺席时=哈希），备份会写进另一个文件，
+    //与 autoChatKey/upgradeChat 落在 presetFp 的 apiKey 分家（靠 accountSession 认领才自愈，
+    // 多一次写盘+孤儿文件）。钉住 presetFp 让 webToken 与 apiKey 始终同文件。
+    const fp = str(presetFp) || credentialFingerprint({ webToken: token, apiKey: chatKey, userId })
     const backupApiKey = credentialKind(chatKey) === "apiKey" ? str(chatKey) : ""
     // 1.2.1：备份写到宿主给的插件目录（与 tools/usage 同一份会话文件），不再固定落 CONFIG_HOME。
     writeSession(

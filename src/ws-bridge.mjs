@@ -6,7 +6,7 @@
 
 import { API, FREE_QUOTA_HINT, WEB_ORIGIN } from "./context.mjs"
 import { decodeJwt, vibexHeaders } from "./auth.mjs"
-import { describeError, num, numMs, request, str } from "./http.mjs"
+import { describeError, isVibexAuthFailure, num, numMs, request, str } from "./http.mjs"
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 // 1.3.3：额度耗尽的分类只写一份 —— 同一条件有两种帧形态（error 帧 / result.is_error 帧），
@@ -61,6 +61,12 @@ export async function fetchAppMetas({ token, fetchImpl, signal } = {}) {
   })
   if (!result.ok) {
     return { ok: false, error: describeError(result), reason: result.reason, status: result.status }
+  }
+  // 1.3.6：上游 200 也可能藏 412/TOKEN_INVALID 业务信封（epoch 轮换后本地 exp 未到）。
+  // 旧版只看 result.ok → 空 metas 被当「没有项目」→ 拿死令牌 POST /apps 试写、且错误文案不含 412
+  // → llm 侧 412 刷新重试永不触发，免费通道瘫痪不自愈。归一成 reason:auth 接上现成自愈。
+  if (isVibexAuthFailure(result.json)) {
+    return { ok: false, error: "VibeX 登录态无效或已过期（业务码 412）", reason: "auth", status: result.status }
   }
   const json = result.json
   const apps = Array.isArray(json?.apps)
@@ -143,6 +149,11 @@ export async function createDefaultApp({ token, fetchImpl, signal } = {}) {
     signal
   })
   if (!result.ok) return { ok: false, error: describeError(result), reason: result.reason, status: result.status }
+  // 1.3.6：同 fetchAppMetas——200+412 信封必须归一 reason:auth，否则「自动创建项目失败：没有 app_id」
+  // 文案不含 412，llm 侧刷新重试不触发。
+  if (isVibexAuthFailure(result.json)) {
+    return { ok: false, error: "VibeX 登录态无效或已过期（业务码 412）", reason: "auth", status: result.status }
+  }
   const app = result.json?.app_id ? result.json : result.json?.app || result.json?.data
   if (!app?.app_id) return { ok: false, error: "自动创建项目失败：响应里没有 app_id", reason: "meta" }
   // 建完顺手 start 容器（失败不致命：平台可能已自动拉起）
@@ -279,8 +290,15 @@ export function flattenMessages(messages) {
  */
 export async function runCodingPrompt(options = {}) {
   const deployWaitMs = num(options.deployWaitMs, 150_000)
-  const deadline = Date.now() + deployWaitMs
-  let first = await runOnce(options)
+  // 1.3.6：内部重试（部署退避 / 整条回退）必须按「剩余总预算」重算单轮 timeoutMs，
+  // 否则每次 runOnce 都拿同一个全额预算再跑一遍，codingChat 总预算被拖穿（外层已 504 里层还在重连）。
+  // deadlineAt 由 codingChat 传入（绝对毫秒）；缺省时以本轮 timeoutMs 为硬上限。
+  const hardDeadline =
+    num(options.deadlineAt, 0) > 0 ? num(options.deadlineAt, 0) : Date.now() + numMs(options.timeoutMs, 180_000)
+  const left = () => Math.max(0, hardDeadline - Date.now())
+  const callTimeout = () => Math.max(1_000, Math.min(numMs(options.timeoutMs, 180_000), left()))
+  const deadline = Math.min(Date.now() + deployWaitMs, hardDeadline)
+  let first = await runOnce({ ...options, timeoutMs: callTimeout() })
   // 新建 app 的容器要几分钟才部署好：这段窗口里 init_root 会被拒 DEPLOY_ERROR / WS 直接 1002。
   // 官方客户端就是不断重连等容器起来，这里退避重试直到容器就绪或超时。
   while (
@@ -288,14 +306,15 @@ export async function runCodingPrompt(options = {}) {
     !first.deltasEmitted &&
     !first.promptSent &&
     Date.now() < deadline &&
+    left() > 0 &&
     !(options.signal?.aborted) &&
     options.reuse !== false &&
     typeof options.WebSocketImpl !== "function" &&
     (first.reason === "closed" || first.reason === "network" || first.reason === "server") &&
     /DEPLOY_ERROR|code 1002/iu.test(str(first.error))
   ) {
-    await sleep(num(options.deployBackoffMs, 8000))
-    first = await runOnce(options)
+    await sleep(Math.min(num(options.deployBackoffMs, 8000), Math.max(0, deadline - Date.now())))
+    first = await runOnce({ ...options, timeoutMs: callTimeout() })
   }
   // 连接复用被服务端掐掉（closed/network）时，整条回退到全新连接再试一次；
   // 但本轮已吐过 delta 就不能整条重跑（会把完整答案再吐一遍），如实返回失败。
@@ -304,11 +323,13 @@ export async function runCodingPrompt(options = {}) {
     !first.ok &&
     !first.deltasEmitted &&
     !first.promptSent &&
+    left() > 0 &&
+    !(options.signal?.aborted) &&
     (first.reason === "closed" || first.reason === "network") &&
     options.reuse !== false &&
     typeof options.WebSocketImpl !== "function"
   ) {
-    return await runOnce({ ...options, reuse: false })
+    return await runOnce({ ...options, reuse: false, timeoutMs: callTimeout() })
   }
   return first
 }
@@ -563,8 +584,10 @@ async function runOnce({
       } else if (value && value.ok) {
         appCooldowns.delete(`${str(meta?.app_id)}:${accountKeyOf(token)}`)
       }
-      // 复用连接且本轮成功：把连接连 ping 一起放回池子，供下一轮直接发 prompt
-      const keepOpen = Boolean(poolable && reused && value?.ok && ws && ws.readyState === 1)
+      // 复用连接且本轮成功：把连接连 ping 一起放回池子，供下一轮直接发 prompt。
+      // 1.3.6：去掉 `reused` 条件——池只能由 finish→putPooled 填充，而旧写法要求 reused 为真才入池，
+      // 全新连接成功一轮永不入池 → 池永远空、takePooled 永远 null，复用仍是死代码（每轮照付 TLS+init_root）。
+      const keepOpen = Boolean(poolable && value?.ok && ws && ws.readyState === 1)
       cleanup({ keepOpen })
       if (keepOpen) {
         putPooled(poolKey(token, meta), { ws, pingTimer, bornAt: Date.now() })
@@ -629,12 +652,18 @@ async function runOnce({
     function armIdle() {
       if (idleTimer) clearTimeout(idleTimer)
       if (settled) return
-      idleTimer = setTimeout(() => cancelOut("超时（空闲看门狗）", "timeout"), idleMs)
+      // 1.3.6：首个真实 delta 到达前，空闲窗口不得短于首字节窗口——否则慢首包免费模型（15-85s）
+      // 会被 60s 空闲看门狗先于 120s 首字节看门狗误杀（1.3.3 全帧续期的副作用）。
+      const wait = sawDelta ? idleMs : Math.max(idleMs, firstByteLimitMs)
+      idleTimer = setTimeout(() => cancelOut("超时（空闲看门狗）", "timeout"), wait)
       if (idleTimer.unref) idleTimer.unref()
     }
 
     function sendPrompt() {
-      if (promptSent || settled) return
+      // 1.3.6：cancelling 宽限期内绝不再发 prompt——cancelOut 已决定取消，这 400ms 里到达的
+      // session_info / source_turn_ready 若仍调 sendPrompt，会替已取消的请求真发 prompt（白扣免费额度、
+      // 占 app 回合锁、还记 90s 冷却）。
+      if (promptSent || settled || cancelling) return
       promptSent = true
       // 兜底文本只认本轮 prompt 之后到达的 assistant 帧（busy 重发后旧值必须清掉）
       assistantText = ""
@@ -804,7 +833,7 @@ async function runOnce({
       }
       if (type === "session_info") {
         // 只在 new_session 之后才认 session_info，历史回放的会话信息不提前触发 prompt。
-        if (sessionRequested && !promptSent) sendPrompt()
+        if (sessionRequested && !promptSent && !cancelling) sendPrompt()
         return
       }
       if (type === "error") {
@@ -828,8 +857,8 @@ async function runOnce({
         return
       }
       if (type === "source_turn_ready" || (type === "done" && busyWaiting)) {
-        // 上一轮结束、app 空闲：立即重发本轮 prompt
-        if (busyWaiting && !settled) {
+        // 上一轮结束、app 空闲：立即重发本轮 prompt（已决定取消则绝不重发）
+        if (busyWaiting && !settled && !cancelling) {
           busyWaiting = false
           if (busyTimer) {
             clearTimeout(busyTimer)
@@ -988,7 +1017,7 @@ async function acquireFreeGate(gateKey, waitMs, signal) {
   // 轮到自己时还会替一个已取消的请求真发 prompt。取消 = 出队 + 放弃（不把闸门转给下一位）。
   if (signal?.aborted) return false
   return await new Promise((resolve) => {
-    const waiter = { resolve }
+    const waiter = { resolve, signal }
     waiter.timer = setTimeout(() => {
       const index = gate.queue.indexOf(waiter)
       if (index >= 0) gate.queue.splice(index, 1)
@@ -1015,6 +1044,9 @@ function releaseFreeGate(gateKey) {
   const next = gate.queue.shift()
   if (next) {
     clearTimeout(next.timer)
+    // 1.3.6：成功移交也要摘掉排队时挂的 abort 监听器（超时/abort 路径都摘了，唯独这条漏），
+    // 否则长命/复用 signal 上每个排队成功的请求都留一个闭包（MaxListenersExceededWarning + 内存）。
+    next.signal?.removeEventListener?.("abort", next.onAbort)
     next.resolve(true)
     return
   }
@@ -1167,7 +1199,7 @@ export async function codingChat({
       // 1.3.3：连接池在过去是死代码——只有测试传 reuse，生产入口从不传，于是每轮都重新
       // TLS + init_root + new_session（注释宣称省下的那 3-5 秒从未省下）。
       reuse: true,
-      timeoutMs: perCallTimeout(),
+      timeoutMs: perCallTimeout(), deadlineAt: startedAt + budgetMs,
       idleTimeoutMs,
       firstByteMs,
       busyWaitMs: busyBudget(),
@@ -1207,9 +1239,14 @@ export async function codingChat({
         releaseFreeGate(heldGateKey)
         heldGateKey = null
         gateKey = `${str(fresh.meta.app_id)}:${key}`
-        const reacquired = await acquireFreeGate(gateKey, gateBudget())
+        // 1.3.6：换 app 重抢闸门也要接取消（旧版漏传 signal，已 abort 的请求仍干等到预算耗尽误判 busy）。
+        const reacquired = await acquireFreeGate(gateKey, gateBudget(), signal)
         if (!reacquired) {
-          result = { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
+          result = signal?.aborted
+            ? { ok: false, error: "已取消", reason: "aborted" }
+            : remaining() <= 0
+              ? { ok: false, error: `免费通道总预算（${Math.round(budgetMs / 1000)} 秒）已耗尽：等不到项目空闲`, reason: "timeout" }
+              : { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
         } else {
           heldGateKey = gateKey
           appMeta = fresh.meta
@@ -1221,7 +1258,7 @@ export async function codingChat({
             text: prompt,
             providerId,
             signal,
-            timeoutMs: perCallTimeout(),
+            timeoutMs: perCallTimeout(), deadlineAt: startedAt + budgetMs,
             idleTimeoutMs,
             firstByteMs,
             busyWaitMs: busyBudget(),
@@ -1261,7 +1298,7 @@ export async function codingChat({
         text: prompt,
         providerId,
         signal,
-        timeoutMs: perCallTimeout(),
+        timeoutMs: perCallTimeout(), deadlineAt: startedAt + budgetMs,
         idleTimeoutMs,
         firstByteMs,
         busyWaitMs: busyBudget(),
