@@ -400,7 +400,7 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs, si
   const mapped = await mapGatewayError(response, idleTimeoutMs, signal)
   if (mapped.status !== 200) return mapped
   const contentType = str(mapped.headers?.get?.("content-type")).toLowerCase()
-  if (contentType.includes("text/event-stream")) return wrapGatewaySseIdle(mapped, numMs(idleTimeoutMs, 60_000))
+  if (contentType.includes("text/event-stream")) return wrapGatewaySseIdle(mapped, numMs(idleTimeoutMs, 60_000), signal)
   // 1.3.2：200 但响应体涓流/挂死时 text() 会一直等下去（SSE 分支早有看门狗，这条非流式路径没有）。
   // 用同一个 idleTimeoutMs 兜底：到点 504+kept（瞬时，不标账号坏，可 failover）。
   const bodyIdleMs = numMs(idleTimeoutMs, 60_000)
@@ -447,7 +447,7 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs, si
       if (status === 401) extra["X-Magpie-Sign-In"] = "kept"
       if (status === 429) extra["Retry-After"] = "60"
       // 1.3.14：余额文案只在命中余额词时追加——纯限流 429 贴「余额不足」会被宿主当
-      // 不重试的余额耗尽，跳过应有的 failover（A3 按错按错误体分类体分类）。
+      // 不重试的余额耗尽，跳过应有的 failover（A3 按错误体分类）。
       const balanceHit = /insufficient|quota|余额|额度/u.test(`${message} ${str(err?.code)} ${str(json.code)}`)
       const finalMessage = status === 429 && balanceHit ? `${message}（${BALANCE_HINT}）` : message
       return jsonResponse(status, { error: { message: finalMessage, type: "vibex_gateway_error" } }, extra)
@@ -456,15 +456,21 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs, si
       return sseFromGatewayCompletion(json)
     }
     // R5/N6：非流式网关完成体空正文（无 content 且无 tool_calls）不造假成功 → 502 empty_content。
+    // R15：reasoning_content 是真实产出（思考型模型 max_tokens 被 reasoning 吃掉时 content 为空是常态，
+    // 对齐 mCloud BUG #231 同款）——有 reasoning 就不算空正文，否则思考模型被误判 502 并被宿主 failover。
     if (Array.isArray(json.choices)) {
       const m = json.choices[0]?.message ?? {}
       const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
-      if (!str(m.content) && !hasTools) {
+      if (!str(m.content) && !hasTools && !reasoningTextOf(m)) {
         return jsonResponse(502, { error: { message: "VibeX 网关返回空正文（empty_content）", type: "vibex_gateway_empty" } }, { "X-Magpie-Sign-In": "kept" })
       }
     }
   }
   return new Response(text, { status: 200, headers })
+}
+
+function reasoningTextOf(message) {
+  return str(message?.reasoning_content) || str(message?.reasoning) || str(message?.reasoning_text)
 }
 
 // 合法 JSON 完成体 → SSE chunk 序列（保留 tool_calls/usage，空正文不造假成功）。
@@ -474,7 +480,7 @@ function sseFromGatewayCompletion(json) {
   const message = choice.message ?? {}
   // R5/N6：空正文（无 content 且无 tool_calls）不折成 role+stop 空 SSE 假成功 → 502 empty_content。
   const hasTools = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
-  if (!str(message.content) && !hasTools) {
+  if (!str(message.content) && !hasTools && !reasoningTextOf(message)) {
     return jsonResponse(502, { error: { message: "VibeX 网关返回空正文（empty_content）", type: "vibex_gateway_empty" } }, { "X-Magpie-Sign-In": "kept" })
   }
   const id = str(json.id) || `chatcmpl-vibex-${Date.now().toString(36)}`
@@ -486,6 +492,8 @@ function sseFromGatewayCompletion(json) {
       `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`
     )
   frames.push(chunk({ role: "assistant", content: "" }))
+  const reasoning = reasoningTextOf(message)
+  if (reasoning) frames.push(chunk({ reasoning_content: reasoning }))
   if (str(message.content)) frames.push(chunk({ content: str(message.content) }))
   if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
     frames.push(chunk({ tool_calls: message.tool_calls.map((call, index) => ({ index, ...call })) }))
@@ -507,19 +515,21 @@ function sseFromGatewayCompletion(json) {
 
 // 网关 SSE 空闲看门狗（C4）：只认真实 data: 行续期（keepalive 不续），到点注入 error 帧并掐上游；
 // 提前收到 [DONE] 主动 cancel 释放连接（BUG #46 同款）。
-function wrapGatewaySseIdle(response, idleMs) {
+function wrapGatewaySseIdle(response, idleMs, signal) {
   const reader = response.body?.getReader?.()
   if (!reader) return response
   const encoder = new TextEncoder()
   const decoder = new TextDecoder()
   let timer = null
   let closed = false
+  let detachAbort = () => {}
   const stream = new ReadableStream({
     start(controller) {
       const arm = () => {
         if (timer) clearTimeout(timer)
         timer = setTimeout(() => {
           closed = true
+          detachAbort()
           try {
             controller.enqueue(
               encoder.encode(
@@ -538,6 +548,34 @@ function wrapGatewaySseIdle(response, idleMs) {
         }, idleMs)
         if (timer.unref) timer.unref()
       }
+      // R15：响应交回调用方后，宿主 signal 的 abort 也要掐上游——gatewayFetch 在拿到响应头时
+      // 就摘掉了自己的监听，旧版流式读取期间客户端取消只停下游，上游继续生成计费。
+      const onAbort = () => {
+        if (closed) return
+        closed = true
+        if (timer) clearTimeout(timer)
+        detachAbort()
+        try {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ error: { message: "客户端已取消，VibeX 网关流已中止", type: "vibex_gateway_cancelled" } })}\n\n`
+            )
+          )
+        } catch {
+          // 流已关闭
+        }
+        try {
+          controller.close()
+        } catch {
+          // 已关闭
+        }
+        reader.cancel().catch(() => {})
+      }
+      if (signal?.aborted) queueMicrotask(onAbort)
+      else if (typeof signal?.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true })
+        detachAbort = () => signal.removeEventListener?.("abort", onAbort)
+      }
       arm()
       ;(async () => {
         let tail = ""
@@ -547,8 +585,9 @@ function wrapGatewaySseIdle(response, idleMs) {
             const { done, value } = await reader.read()
             if (done) break
             if (closed) break
-            controller.enqueue(value)
-            const text = tail + decoder.decode(value, { stream: true })
+            const decoded = decoder.decode(value, { stream: true })
+            const prefixChars = tail.length
+            const text = tail + decoded
             if (/(?:^|\n)data:/u.test(text)) arm()
             // 1.2.1：保留最后一条不完整行（封顶 64 字符）——旧版只留 6 字符，
             // "data: [DONE]"（12 字符）跨块被截断就认不出，正常完成被误报 truncated。
@@ -558,16 +597,24 @@ function wrapGatewaySseIdle(response, idleMs) {
             // 1.3.14：必须整行锚定——旧版在整块文本里子串匹配，模型正文回显 "data:[DONE]"
             // （JSON 字符串里含该子串）会被误判成终止符 → 提前 cancel、半截答案静默记 200。
             // 行首（^/\n/\r）+ 行尾（\n/\r/文本末尾）双锚定；跨块半行由 tail 缓冲拼回。
-            if (/(?:^|[\r\n])data:[ \t]*\[DONE\][ \t]*(?:[\r\n]|$)/u.test(text)) {
+            const doneMatch = /(?:^|[\r\n])data:[ \t]*\[DONE\][ \t]*(?:[\r\n]|$)/u.exec(text)
+            if (doneMatch) {
+              // R15：DONE 之后的同块残帧不再透传——旧版先 enqueue 整块再识别 DONE，
+              // 终止符后面的杂帧（上游复用连接的下一响应/垃圾）已交给下游解析器。
+              const keepChars = doneMatch.index + doneMatch[0].length - prefixChars
+              if (keepChars >= decoded.length) controller.enqueue(value)
+              else if (keepChars > 0) controller.enqueue(encoder.encode(decoded.slice(0, keepChars)))
               sawDone = true
               reader.cancel().catch(() => {})
               break
             }
+            controller.enqueue(value)
           }
         } catch {
           // 上游断开：下面按是否收到 [DONE] 决定收尾
         } finally {
           if (timer) clearTimeout(timer)
+          detachAbort()
           if (!closed) {
             // R4：上游中途断开/提前结束且未收到 [DONE] → 注入 error 帧再收尾，
             // 不让半截正文静默记 200（duckai BUG #165 同款截断假成功）。
@@ -594,6 +641,7 @@ function wrapGatewaySseIdle(response, idleMs) {
     cancel() {
       closed = true
       if (timer) clearTimeout(timer)
+      detachAbort()
       reader.cancel().catch(() => {})
     }
   })

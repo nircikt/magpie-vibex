@@ -219,9 +219,17 @@ export function scanLocalTokens({ env = process.env, platform = process.platform
             const existing = found.find((f) => f.token === token)
             if (existing && ((hit.host && !existing.host) || (existing.weak && hit.weak !== true))) {
               existing.host = hit.host || existing.host
-              existing.weak = hit.weak === true
-              existing.file = file.path
-              existing.mtime = file.mtime
+              existing.weak = existing.weak && hit.weak === true
+            }
+            if (existing) {
+              // 1.3.15：证据强度与新鲜度独立合并。升级强证据不把最新 mtime 回退成旧文件，
+              // file/browser/profile 始终取同一份最新来源，避免排序倒退及诊断来源错配。
+              if (file.mtime > existing.mtime) {
+                existing.file = file.path
+                existing.browser = browser
+                existing.profile = profileDir.split(/[\\/]/u).pop()
+                existing.mtime = file.mtime
+              }
             }
             continue
           }

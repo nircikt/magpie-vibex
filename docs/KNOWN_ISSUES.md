@@ -350,9 +350,40 @@ Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
 - usage 部分失败缓存粒度：points 回空 `data:{}` 被当成功 60s → 按实报腿数分级（双腿 60s/单腿 30s/全失败 5s）。
 - serverRefresh shape 分支覆盖首域证据 → 同加 `!last.host && !last.json` 守卫。
 - 本地导入 dedup 丢强证据 → 遇强证据升级已有 weak 记录。
-- delete 兜底探针预算写死 45s 穿 ctx.budgetMs → 按 ctx.budgetMs 计剩余。
-- app_create/remix 成功信封形状漂移 fail-open + 嵌套 data 不解包 → 对齐 createDefaultApp 解包，空 appId fail-closed。
-- publish slugCheck 失败不标 degraded、auth 被吞 → 计入 degraded/errors，reason:"auth" 直接 fail 让包装层刷新重跑。
+- delete 兜底探针预算写死 45s 穿 ctx.budgetMs → 按 ctx.budgetMs 计剩余（`min 1s` 地板残留，1.3.15 补）。
+- app_create/remix 成功信封形状漂移 fail-open + 嵌套 data 不解包 → **1.3.14 未落地**（编辑未命中真实结构），1.3.15 补全。
+- publish slugCheck 失败不标 degraded、auth 被吞 → **1.3.14 未落地**，1.3.15 补全。
 - vibex.call HTTP 层 auth 分支丢 Retry-After → 与其余三分支同源透传。
 
 验证：311/311 单测绿（新增 `tests/round16-fixes-1314.test.mjs` 7 条回归）+ check.mjs 离线通过 + 全库零 FFFD + E2E `magpie provider test vibex free-qwen-3.8-max` chat 4465ms 通过。commit `2918729a267c0d891e237aeaeb0f5c03bec58408`，安装规格 `github:nircikt/magpie-vibex#2918729a267c0d891e237aeaeb0f5c03bec58408`。
+
+> 勘误：本条早先把 app_create/remix 形状守卫、publish slugCheck 列入已修，但 commit `2918729` 实际未落地这两处；delete 探针 `min 1s` 地板仍穿预算。三项在 1.3.15 补全。
+
+## BUG #355 / 1.3.15：第十五轮全面自检修复 16 处（P1×1、P2×9、P3×6）
+
+三路并行审计（传输流式与免费通道 / 站点客户端与工具面 / 凭据存储与装配层）+ lead 全量复核，在 1.3.14 基础上新发现并修复 16 处真实缺陷，并纠正 1.3.14 条目三处虚报。工作区 KNOWN_ISSUES.md BUG #369。
+
+**P1（1 处）**：
+- **`http.request` 吞 signal 时头/体两阶段永久挂死**：只靠 AbortController 无独立竞速，宿主/桩传输吞 signal 时 fetch 头阶段与响应体阶段都不收口。现独立 `stopped` Promise 竞速（signal abort + deadline timer）+ 迟到 fetch body cancel + `stopped.catch(()=>{})` 观察落败拒绝（消除 unhandledRejection）。POST 仍单发零重试。
+
+**P2（9 处）**：
+- **续期写盘失败丢已轮换的一次性 refresh_token（链断）**：首次写盘失败时服务端已消费旧 seed 滚出的新 refresh 蒸发 → 下次 412。现失败无条件建 unsaved 槽 + 归属 userId，seed 优先该槽（scope 隔离 + 归属校验 + 48h TTL + 畸形 at 拒绝），重存成功清 unsaved。
+- **publish slugCheck 鉴权失败吞成 ok:true**：412/401 塞进 `slugCheck:{error}` 仍 ok:true、refreshCalled:false。现 `reason:"auth"` 直接 fail 触发刷新重跑。
+- **app_create/remix 空 app_id 假成功 + 嵌套 data 不解包**：`code:0 data:{}` 报 `ok:true appId:""`；`data.data.app` 不解包。现 `createdAppOf` 四级解包 + `APP_ID_RE` 闸，缺 id 一律 `ok:false+ambiguous`。
+- **account/api_key 直连默认超时穿 ctx.budgetMs**：account 吃满 30s、api_key 15s/20s。现按剩余预算钳制（实测 4001/4004ms → ~2s）。
+- **stats creator-profile 腿 auth 被吞**（只查 revenue）→ 任一腿 auth 即 `ok:false reason:auth+authRejected`。
+- **activities 作品流腿 auth 被吞**（只查 announcements）→ 作品流 auth 整条 fail。
+- **网关 SSE 同块 DONE 后残帧透传**：先 enqueue 整块再识别 DONE。现按 `doneMatch.index` 截到终止符行尾（含 tail 坐标换算）。
+- **网关 SSE 响应交回后 abort 不停上游**：gatewayFetch 摘监听后流式期取消只停下游。现 signal 监听 → 注入 `vibex_gateway_cancelled` 帧 + close + reader.cancel（全路径摘监听）。
+
+**P3（6 处）**：
+- 思考型完成体（content 空 + reasoning_content 有值）误判 502 empty_content → reasoning 视为产出，JSON→SSE 折叠补帧。
+- 本地导入 dedup mtime 回退 + browser/file 错配 + weak 降级 → 强度与新鲜度独立合并。
+- 读取器集合非数组（对象形状）静默空表 → 标 degraded；真实空数组不误标。
+- delete 兜底探针 `min 1s` 地板穿剩余预算 → 不足跳过探针 + `deletionProbeSkipped` + 保留 ambiguous。
+- comments post / app delete confirm 门缺 `needConfirm:true` → 补齐机器可读标记。
+- 注释历史 U+FFFD 重复语句修复（store/usage/llm 四处）。
+
+验证：341/341 单测绿（新增 `tests/round17-{cred,tools,stream}-1315.test.mjs` 共 30 条：8/15/7）+ check.mjs 离线通过（35 模型/17 工具/4 登录）+ 全库零 FFFD。三路均以 HEAD `0430052` 快照跑同一测试取修前红/修后绿对照。
+
+**记录不改（接受项）**：gateway SSE 空闲看门狗只认 `data:` 行（keepalive 不续期，与技能 C4 一致）；ws-bridge busy 硬定时器 5403ms 属并行负载时序（探针未稳定复现慢启动误杀）；ws-bridge `appsEpoch` >64 账号全在途短暂超容；`releaseFreeGate` gate 不存在时静默（TTL/成功删除兜底）。

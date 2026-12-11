@@ -229,7 +229,7 @@ test("app_create：enabled_capabilities + pinnedHostIp 一次写进创建体（�
     const seen = []
     const fetchImpl = async (input, init = {}) => {
       seen.push({ url: String(input?.url ?? input), method: String(init?.method ?? "GET").toUpperCase(), body: init?.body ? JSON.parse(init.body) : undefined })
-      return jsonRes({ app: { id: "app-1", name: "n" } }, 200)
+      return jsonRes({ app: { app_id: "app-1", name: "n" } }, 200)
     }
     const tools = buildTools({ directory: dir, fetchImpl })
     const out = await tools.app_create.execute({
@@ -251,7 +251,7 @@ test("app_create：pinnedHostIp 非 IP 字面量 → 拒绝且不发请求", asy
   const dir = webStore("7")
   try {
     let calls = 0
-    const tools = buildTools({ directory: dir, fetchImpl: async () => { calls++; return jsonRes({}) } })
+    const tools = buildTools({ directory: dir, fetchImpl: async () => { calls++; return jsonRes({ app: { app_id: "app-1", name: "n" } }) } })
     const out = await tools.app_create.execute({ name: "n", pinnedHostIp: "not-an-ip.example.com" })
     assert.equal(out.ok, false)
     assert.match(String(out.error), /IP 字面量/u)

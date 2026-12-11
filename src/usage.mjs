@@ -231,7 +231,7 @@ export function usageHook({ fetchImpl, directory } = {}) {
     // 无效请求 + 永久误导文案。现 fetchPointSummary 对 auth 失败返 {authFail:true}，据此改文案。
     const pointsAuthFail = Boolean(points?.authFail)
     const pointsData = pointsAuthFail ? null : points
-    // 1.3.14：points 腿回空 data:{} 仍是 truthy是 truthy——旧版把「lite 失败 + points 空对象」按 60s
+    // 1.3.14：points 腿回空 data:{} 仍是 truthy——旧版把「lite 失败 + points 空对象」按 60s
     // 成功缓存，瞬态失败 60s 内额度窗空白。按实报腿数分级 TTL：双腿 60s / 单腿 30s / 全失败 5s。
     const pointsReal = Boolean(pointsData) && typeof pointsData === "object" && Object.keys(pointsData).length > 0
     const realLegs = (lite ? 1 : 0) + (pointsReal ? 1 : 0)

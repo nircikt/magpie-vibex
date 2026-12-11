@@ -80,6 +80,28 @@ export async function request(options) {
   // body 读取也在同一超时护栏内：headers 秒回但 body 涓流挂死时同样到点收口（P1）。
   const guard = timeoutSignal(numMs(timeoutMs, 30_000), outer)
   let response
+  let expired = false
+  let deadlineTimer
+  let detachAbort = () => {}
+  const stopped = new Promise((_, reject) => {
+    const stop = () => {
+      expired = true
+      reject(Object.assign(new Error(outer?.aborted ? "已取消" : "请求超时"), { name: "AbortError" }))
+    }
+    if (guard.signal.aborted) stop()
+    else {
+      guard.signal.addEventListener("abort", stop, { once: true })
+      detachAbort = () => guard.signal.removeEventListener("abort", stop)
+    }
+    // 保留独立 race，宿主传输即使吞掉 signal 也按预算收口。
+    deadlineTimer = setTimeout(stop, numMs(timeoutMs, 30_000))
+    deadlineTimer.unref?.()
+  })
+  // R15：stopped 可能同步拒绝（outer 在发起前已 abort）或早退分支根本没进 race——
+  // 无人观察的拒绝会在测试结束后报 unhandledRejection（AbortError 已取消），
+  // 挂一个空观察器，竞速本身仍照常接收该拒绝。
+  stopped.catch(() => {})
+  const clean = () => { clearTimeout(deadlineTimer); detachAbort(); guard.done() }
   try {
     const init = { method, headers, signal: guard.signal }
     if (body !== undefined) {
@@ -107,11 +129,20 @@ export async function request(options) {
         }
       }
     }
-    response = await doFetch(url, init)
+    if (guard.signal.aborted || outer?.aborted) {
+      throw Object.assign(new Error("已取消"), { name: "AbortError" })
+    }
+    const fetching = Promise.resolve(doFetch(url, init))
+    fetching.then((late) => {
+      if (expired) {
+        try { late?.body?.cancel?.()?.catch?.(() => {}) } catch {}
+      }
+    }, () => {})
+    response = await Promise.race([fetching, stopped])
   } catch (error) {
-    guard.done()
+    clean()
     const name = str(error?.name)
-    const aborted = name === "AbortError" || name === "TimeoutError"
+    const aborted = expired || name === "AbortError" || name === "TimeoutError"
     const canceled = outer?.aborted === true
     return {
       ok: false,
@@ -122,23 +153,39 @@ export async function request(options) {
   }
 
   let text = ""
+  let reader = null
   try {
-    text = await response.text()
+    if (typeof response?.body?.getReader === "function") {
+      reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      for (;;) {
+        const part = await Promise.race([reader.read(), stopped])
+        if (part.done) break
+        text += decoder.decode(part.value, { stream: true })
+      }
+      text += decoder.decode()
+      reader.releaseLock()
+      reader = null
+    } else {
+      text = await Promise.race([response.text(), stopped])
+    }
   } catch (error) {
-    guard.done()
+    clean()
+    try {
+      if (reader) reader.cancel().catch(() => {})
+      else response.body?.cancel?.()?.catch?.(() => {})
+    } catch {}
     const name = str(error?.name)
-    const aborted = name === "AbortError" || name === "TimeoutError"
+    const aborted = expired || name === "AbortError" || name === "TimeoutError"
     const canceled = outer?.aborted === true
     return {
       ok: false,
-      // 1.3.2：fetchImpl 返回非 Response（null/桩对象）时这里原来会再抛一次 TypeError，
-      // 把「永不抛」的承诺破在 catch 里。
       status: num(response?.status, 0),
       reason: canceled ? "aborted" : aborted ? "timeout" : "network",
       error: `${canceled ? "已取消" : aborted ? "响应体读取超时" : "响应体读取失败"}：${str(error?.message, String(error))}`
     }
   }
-  guard.done()
+  clean()
   let json = null
   if (text) {
     try {

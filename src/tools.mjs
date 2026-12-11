@@ -308,6 +308,16 @@ function fail(result) {
   }
 }
 
+// 1.3.15（R15-B）：站点创建响应可为 app / data.app / data / 顶层 app 对象。
+// 必须拿到有效 app_id 才报成功；200 空对象意味着 POST 可能已执行，保留 ambiguous 禁止盲目重提。
+function createdAppOf(data) {
+  const app = data?.app ?? data?.data?.app ?? data?.data ?? data
+  return app && typeof app === "object" && !Array.isArray(app) && APP_ID_RE.test(str(app.app_id)) ? app : null
+}
+function missingCreatedApp(action) {
+  return { ok: false, reason: "shape", ambiguous: true, error: `${action} 响应未返回有效 app_id（形状漂移），提交结果未知`, hint: "先用 apps 或 VibeX 网页核对是否已创建；不要直接重提 POST（可能重复创建项目）" }
+}
+
 function appBrief(app) {
   return {
     // 1.3.2：同时给 appId——下游 app_detail/app_source/app_action/publish/favorites/comments
@@ -349,7 +359,10 @@ async function toolAccount(ctx, args = {}) {
     out.site = { loggedIn: false, hint: "只有 RunningHub API Key：模型对话可用，站点功能需再点「一键导入本机登录态」。" }
     return out
   }
-  const client = createVibexClient({ token: credential.webToken, fetchImpl: ctx.fetchImpl, signal: ctx.signal })
+  // 1.3.15（R15-C）：account 直建客户端此前漏掉 clientFor 同款预算钳制——四腿各吃 30s 默认超时，
+  // ctx.budgetMs 被穿透（探针 budgetMs=2000 实测墙钟 4001ms）。与 clientFor 同源钳制。
+  const accountTimeoutMs = Math.max(1_000, Math.min(30_000, num(ctx.budgetMs, 30_000)))
+  const client = createVibexClient({ token: credential.webToken, fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: accountTimeoutMs })
   const [wallet, lite, capability, coding] = await Promise.all([
     client.wallet(),
     client.liteUsage(),
@@ -429,7 +442,9 @@ async function toolApiKey(ctx, args = {}) {
   if (!credential?.webToken) return { ...NOT_LOGGED_IN }
   const fp = str(credential.fingerprint)
   const action = str(args.action || "status").toLowerCase()
-  const opts = { fetchImpl: ctx.fetchImpl, signal: ctx.signal }
+  // 1.3.15（R15-C）：api_key 三动作直连 UC 此前各吃 15s/20s 默认超时，ctx.budgetMs 被穿透
+  // （探针 budgetMs=2000 实测墙钟 4004ms）。按剩余预算钳制（上限取 rh-key 最大默认 20s）。
+  const opts = { fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: Math.max(1_000, Math.min(20_000, num(ctx.budgetMs, 20_000))) }
   if (action === "status") {
     const status = await apiKeyStatus(credential.webToken, opts)
     const session = readSession(ctx?.directory, fp)
@@ -562,7 +577,9 @@ async function toolCodeModels(ctx, args = {}) {
   if (!result.ok) return fail(result)
   const providers = Array.isArray(result.data?.providers) ? result.data.providers : []
   // 1.3.13：键缺失（undefined）≠ 空数组——上游形状漂移时 0 不代表真实为空，如实标 degraded。
-  const shapeDrift = result.data?.providers === undefined
+  // 1.3.15（R15-G）：非数组形状（对象/字符串等）同样不是「真实为空」——旧版只判 undefined，
+  // providers:{} 被静默当空表 ok:true total:0 无 degraded（探针实测）。统一按「非数组即漂移」。
+  const shapeDrift = !Array.isArray(result.data?.providers)
   const tier = str(args.tier)
   const query = str(args.query).toLowerCase()
   const filtered = providers.filter((provider) => {
@@ -584,7 +601,7 @@ async function toolCodeModels(ctx, args = {}) {
     tiers,
     ...(shapeDrift ? { degraded: true } : {}),
     note: shapeDrift
-      ? "上游未返回 providers 键（形状漂移），0 不代表真实无模型；请稍后重试或改用 models 工具。"
+      ? "上游未返回 providers 数组（键缺失或形状漂移），0 不代表真实无模型；请稍后重试或改用 models 工具。"
       : "VibeX 编码模型（写代码用哪个模型）。tier=lite 走免费额度，pro/custom 走 RunningHub API Key 计费。",
     models: filtered.map((provider) => ({
       id: str(provider.id),
@@ -666,7 +683,8 @@ async function toolApps(ctx, args = {}) {
   if (!result.ok) return fail(result)
   const apps = (Array.isArray(result.data?.apps) ? result.data.apps : []).map(appBrief)
   // 1.3.13：键缺失（undefined）≠ 空数组——形状漂移如实标 degraded，0 不代表真实无项目。
-  const shapeDrift = result.data?.apps === undefined
+  // 1.3.15（R15-G）：非数组形状同样按漂移处理（旧版只判 undefined，apps:{} 静默空表）。
+  const shapeDrift = !Array.isArray(result.data?.apps)
   const query = str(args.query).toLowerCase()
   const filtered = query ? apps.filter((app) => `${app.name} ${app.id}`.toLowerCase().includes(query)) : apps
   // 1.3.7：带 query 过滤时回 matched（过滤命中数），并支持 offset 翻页（对齐 favorites/comments）。
@@ -675,7 +693,7 @@ async function toolApps(ctx, args = {}) {
   return {
     ok: true,
     total: apps.length,
-    ...(shapeDrift ? { degraded: true, note: "上游未返回 apps 键（形状漂移），0 不代表真实无项目。" } : {}),
+    ...(shapeDrift ? { degraded: true, note: "上游未返回 apps 数组（键缺失或形状漂移），0 不代表真实无项目。" } : {}),
     ...(query ? { matched: filtered.length } : {}),
     running: apps.filter((app) => app.status === "running").length,
     published: apps.filter((app) => app.published).length,
@@ -720,9 +738,10 @@ async function toolAppCreate(ctx, args = {}) {
     // 1.3.3：结果未知（超时/断网）可能已经建好了项目，必须让模型先核对再重试
     return { ...fail(result), ...(extra ?? {}), ...ambiguousFields(result) }
   }
-  const app = result.data?.app ?? result.data ?? {}
-  // 1.3.12：新建项目同步作废 apps memo/池缓存，免费通道立刻可见（不必等 2s/60s TTL）。
+  const app = createdAppOf(result.data)
+  // POST 已成功响应，即使形状漂移也可能改变列表；作废缓存后 fail-closed 并保留结果未知。
   invalidateAppsCache(credential.webToken)
+  if (!app) return missingCreatedApp("创建项目")
   return {
     ok: true,
     app: appBrief(app),
@@ -747,7 +766,7 @@ async function toolAppAction(ctx, args = {}) {
     return { ...fail(result), ...ambiguousFields(result) }
   }
   if (action === "delete") {
-    if (args.confirm !== true) return { ok: false, error: "删除项目不可撤销：确认请传 confirm: true" }
+    if (args.confirm !== true) return { ok: false, needConfirm: true, error: "删除项目不可撤销：确认请传 confirm: true" }
     const startedAt = Date.now()
     const result = await client.deleteApp(appId)
     if (!result.ok) {
@@ -757,7 +776,14 @@ async function toolAppAction(ctx, args = {}) {
       // 1.3.10：兑现 CHANGELOG/CONTRACT §2.1 的 deletion-status 兜底——旧版只标 ambiguous 不查证。
       // 1.3.14：按 ctx.budgetMs 计算剩余预算（旧版硬编码 45s，穿 ctx 预算契约）。
       const budgetTotal = num(ctx?.budgetMs, 45_000)
-      const left = Math.max(1_000, Math.min(8_000, budgetTotal - (Date.now() - startedAt)))
+      // 1.3.15（R15-H）：旧版 Math.max(1_000, …) 地板会在剩余预算 <1s（甚至已为负）时
+      // 仍花 1s 打兜底探针——穿透 ctx.budgetMs 契约。剩余不足 1s 直接跳过探针，保留 ambiguous
+      // 让调用方先核对（删除可能已执行，绝不诱导盲目重提）。
+      const rawLeft = budgetTotal - (Date.now() - startedAt)
+      if (rawLeft < 1_000) {
+        return { ...failed, deletionProbeSkipped: "剩余预算不足 1s，未查 deletion-status；删除结果未知，先用 apps 列表核对，不要盲目重试" }
+      }
+      const left = Math.min(8_000, rawLeft)
       const probe = await client.deletionStatus(appId, { timeout: left })
       const state = str(probe.ok ? probe.data?.state : "").toLowerCase()
       const jobId = str(probe.ok ? probe.data?.job_id : "")
@@ -815,9 +841,10 @@ async function toolAppAction(ctx, args = {}) {
         : undefined
       return { ...fail(result), ...(extra ?? {}), ...ambiguousFields(result) }
     }
-    const app = result.data?.app ?? result.data ?? {}
-    // 1.3.13：remix 建新 app 同 create——同步作废 apps memo/池缓存，免费通道立刻可见。
+    const app = createdAppOf(result.data)
+    // remix 同创建：成功响应即作废缓存，缺有效 id 则结果未知，避免再次 POST 重复创建。
     invalidateAppsCache(credential.webToken)
+    if (!app) return { ...missingCreatedApp("二创项目"), action, appId }
     return { ok: true, action, appId, app: appBrief(app) }
   }
   return { ok: false, error: `不支持的 action: ${action}（start | delete | llm-provider | rollback | remix）` }
@@ -1001,6 +1028,9 @@ async function toolPublish(ctx, args = {}) {
     slugSuggestion: suggest.ok ? suggest.data : null,
     ...(slugCheck ? { slugCheck: slugCheck.ok ? slugCheck.data : { error: slugCheck.error } } : {})
   }
+  // 1.3.15（R15-A）：slugCheck 鉴权失败不得吞成 ok:true——旧版把 412 塞进 slugCheck:{error}
+  // 仍报 ok:true（探针 refreshCalled:false），包装层永不刷新重跑。与静态腿同源 fail()。
+  if (slugCheck && !slugCheck.ok && slugCheck.reason === "auth") return { ...fail(slugCheck), ...partial }
   if (!readiness.ok) {
     // 1.3.2：除超时/鉴权外的失败（5xx、网络错误）原来也返回 ok:true，等于把一次失败的请求说成
     // 「发布检查通过」，模型据此直接去发布。一律如实失败，并保留已拿到的部分数据。
@@ -1015,14 +1045,17 @@ async function toolPublish(ctx, args = {}) {
     ...partial,
     // 1.3.6：带 appId 时静态策略/URL 能力取不到也要标 degraded（旧版静默 null，与无 appId 分支不一致，
     // 模型会把「拿不到」读成「没有发布限制」）。1.3.7：slug 建议取不到同样标 degraded，不静默 null。
-    ...(policy && urlCapability && suggest.ok
+    // 1.3.15（R15-A）：slugCheck 失败（非 auth）同样计入 degraded/errors——旧版只查前三腿，
+    // slug 检查 500 被静默成 slugCheck:{error} 而整体 ok:true 无 degraded（探针实测）。
+    ...(policy && urlCapability && suggest.ok && (!slugCheck || slugCheck.ok)
       ? {}
       : {
           degraded: true,
           errors: [
             !policy ? "发布静态策略未取到" : "",
             !urlCapability ? "URL 能力未取到" : "",
-            !suggest.ok ? "slug 建议未取到" : ""
+            !suggest.ok ? "slug 建议未取到" : "",
+            slugCheck && !slugCheck.ok ? "slug 可用性检查未取到" : ""
           ].filter(Boolean)
         }),
     readiness: readiness.data
@@ -1113,6 +1146,10 @@ async function toolActivities(ctx, args = {}) {
   // 1.3.13：横幅腿 auth 同样上报（旧版只查公告腿）。
   if (!active.ok && active.reason === "auth") return fail(active)
   if (!surface.ok && surface.reason === "auth") return fail(surface)
+  // 1.3.15（R15-E）：作品流腿 auth 同样上报（对齐 account 四腿任一 auth 判据）——旧版把它压进
+  // errors[] 仍报 ok:true degraded（探针实测 refreshCalled:false），令牌被拒时不触发刷新重跑。
+  // 广场虽是公开数据，但 galleryItems 已做跨账号 auth 重发：自备令牌仍 412 = 令牌真被拒。
+  if (!loaded.ok && loaded.reason === "auth") return fail(loaded)
   const errors = []
   if (!active.ok) errors.push(`公告：${str(active.error)}`)
   if (!surface.ok) errors.push(`横幅/feed：${str(surface.error)}`)
@@ -1153,12 +1190,15 @@ async function toolFavorites(ctx, args = {}) {
   const result = await client.favorites()
   if (!result.ok) return fail(result)
   const items = Array.isArray(result.data?.items) ? result.data.items : []
+  // 1.3.15（R15-G）：items 非数组（键缺失/形状漂移）≠ 真实空收藏——对齐 apps/code_models 如实标 degraded。
+  const itemsDrift = !Array.isArray(result.data?.items)
   // 1.3.3：固定切成前 50 条会让「我收藏的第 51 个」永久不可见且无从翻页，补 limit/offset。
   const limit = Math.min(Math.max(num(args.limit, 50) || 50, 1), 200)
   const offset = Math.max(num(args.offset, 0) || 0, 0)
   return {
     ok: true,
     total: items.length,
+    ...(itemsDrift ? { degraded: true, note: "上游未返回 items 数组（键缺失或形状漂移），0 不代表真实无收藏。" } : {}),
     offset,
     limit,
     hasMore: offset + limit < items.length,
@@ -1183,6 +1223,7 @@ async function toolComments(ctx, args = {}) {
     if (args.confirm !== true) {
       return {
         ok: false,
+        needConfirm: true,
         error: "发评论需要 confirm:true（公开评论发出后本插件未提供删除接口，需到 VibeX 网页删除）",
         preview: content.slice(0, 500)
       }
@@ -1200,9 +1241,12 @@ async function toolComments(ctx, args = {}) {
   const result = await client.comments(appId, { limit, offset })
   if (!result.ok) return fail(result)
   const items = Array.isArray(result.data?.items) ? result.data.items : []
+  // 1.3.15（R15-G）：items 非数组（键缺失/形状漂移）≠ 真实无评论——对齐 apps/favorites 如实标 degraded。
+  const itemsDrift = !Array.isArray(result.data?.items)
   return {
     ok: true,
     appId,
+    ...(itemsDrift ? { degraded: true, note: "上游未返回 items 数组（键缺失或形状漂移），0 不代表真实无评论。" } : {}),
     // 1.3.13：上游未报 total 一律省略——旧版用本页条数兜底，模型把 total 读成「只有这么多评论」。
     ...(optNum(result.data?.total) !== undefined
       ? { total: optNum(result.data?.total) }
@@ -1226,6 +1270,9 @@ async function toolStats(ctx, args = {}) {
   if (error) return error
   const [revenue, profile] = await Promise.all([client.revenue(), client.creatorProfile()])
   if (!revenue.ok && revenue.reason === "auth") return fail(revenue)
+  // 1.3.15（R15-D）：任一腿 auth 即触发自愈——旧版只查 revenue 腿，profile 腿 412 时
+  // 报 ok:true degraded（探针实测 refreshCalled:false），包装层见 ok:true 放行，令牌轮换后永不刷新。
+  if (!profile.ok && profile.reason === "auth") return fail(profile)
   // 1.3.2：两个都失败（5xx/网络）时不再 ok:true——原来会返回 {revenue:{error}, creator:{error}}
   // 且 ok:true，模型会把「拿不到」读成「收益为零」。
   if (!revenue.ok && !profile.ok) {

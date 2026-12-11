@@ -168,7 +168,7 @@ export function currentCredential(directory, accountKey) {
   if (!entry || typeof entry !== "object") return null
   const base = { accountKey: key, ...readCredential(entry) }
   // 1.3.14（P1）：具名账号凭据全空且无 userId 时指纹必为 ""——旧版走 accountSession 的 fp=""
-  // 分支直读全局会话文件，把他人令牌/身份缝进本账号（跨账号凭据泄漏，A 的工具静默烧 B 额度默烧 B 额度）。
+  // 分支直读全局会话文件，把他人令牌/身份缝进本账号（跨账号凭据泄漏，A 的工具静默烧 B 额度）。
   // 空凭据如实未登录（needToken 回身份白名单），绝不借全局会话。无账号库的全局兜底在上方分支，不受影响。
   if (!base.webToken && !base.apiKey && !String(base.userId ?? "").trim()) return { ...base, fingerprint: "" }
   const { fingerprint, session } = accountSession(directory, base)

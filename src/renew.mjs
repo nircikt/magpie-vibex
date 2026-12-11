@@ -15,6 +15,9 @@ export const KEEPALIVE_INTERVAL_MS = 30 * 60 * 1000 // 保活巡检间隔
 export const KEEPALIVE_AHEAD_MS = 12 * 60 * 60 * 1000 // 保活：剩 <12h 就续（空闲也自维持）
 const RECENT_MS = 60 * 1000 // 刚续过（跨路径共享）就复用，避免三条触发点互踩轮换
 const EXPIRED_GRACE_MS = 5 * 60 * 1000 // 过期超过此值且无 refresh_token → 服务端必 412，别徒劳打网络
+// 1.3.15：未落盘 refresh 的内存兜底寿命——服务端 refresh_token 窗口 48h，超窗这枚必已作废，
+// 再拿它当 seed 只会白打一次 412；到点回落调用方盘上值，让正常续期/重登接管。
+const UNSAVED_REFRESH_TTL_MS = 48 * 60 * 60 * 1000
 
 // globalThis 键统一加插件命名空间并校验类型：裸键（__magpieVibexKeepalive 之类）可能被别的插件占用，
 // 拿到非预期类型会让 unref/Map 操作直接抛。
@@ -130,13 +133,49 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
 // 1.3.14（P2）：收养闸拒收 access 时，一次性 seed 已被服务端消费、新 refresh 已滚出——
 // 不落盘新 refresh 则续期链断（下次拿已作废的旧 seed 必 412）。只浅合并写 refreshToken，
 // 不收养 access/userId；sub 明确不匹配（他人账号）的拒收不调用本函数，防跨账号污染。
-function persistRotatedRefresh(renewed, directory, scope) {
+// 1.3.15（P2）：写盘失败时无条件写内存槽（旧版只在槽已存在时浅更新，首次失败新 refresh 直接蒸发）；
+// ensureFreshWeb/seedRefreshToken 的 seed 选择优先 unsaved 槽里的轮换 refresh，下次续期用它
+// 打网络并把结果落盘，链自愈（与 1.3.3 主路径「写盘失败仍返回并记槽」策略对齐）。
+// 无作用域（scope 空）不建内存槽：槽键只剩目录，多账号会互相覆盖串号；只尝试落盘（全局会话）。
+function persistRotatedRefresh(renewed, directory, scope, userId) {
   const nextRefresh = str(renewed?.refreshToken).trim()
   if (!nextRefresh) return
-  writeSession(directory, { refreshToken: nextRefresh }, scope || undefined)
+  const saved = writeSession(directory, { refreshToken: nextRefresh }, scope || undefined)
+  if (!scope) return
   const rk = `${scope}|${str(directory)}`
   const recent = recentMap().get(rk)
-  if (recent) recentMap().set(rk, { ...recent, refresh: nextRefresh })
+  if (saved?.ok) {
+    // 落盘成功即恢复：清 unsaved 标记，后续 seed 回到盘上值（不再依赖内存兜底）。
+    if (recent) recentMap().set(rk, { ...recent, refresh: nextRefresh, unsaved: false })
+    return
+  }
+  // 写盘失败：无条件留内存兜底（槽不存在也建），unsaved 标记让 seed 选择优先它。
+  // userId 记录本次续期的账号归属，供 rotatedRefreshOf 做跨账号隔离。
+  recentMap().set(rk, {
+    access: str(recent?.access),
+    refresh: nextRefresh,
+    userId: str(userId).trim() || str(recent?.userId),
+    at: Date.now(),
+    unsaved: true
+  })
+}
+
+// 1.3.15（P2）：seed 选择优先「已轮换但未落盘」的 refresh——persistRotatedRefresh 写盘失败时
+// 盘上还是已作废的旧 seed，直接用必 412；unsaved 槽里的才是服务端最新滚出的那枚。
+// 隔离三道闸：① 无作用域不读（防跨账号）；② 归属不符不借（槽 userId 与本次 expected 不一致）；
+// ③ 超 48h TTL 不借（服务端 refresh 窗口已过，这枚必作废）。
+function rotatedRefreshOf(scope, directory, expected) {
+  if (!scope) return ""
+  const recent = recentMap().get(`${scope}|${str(directory)}`)
+  if (!recent?.unsaved || !recent.refresh) return ""
+  if (!Number.isFinite(recent.at) || Date.now() - recent.at >= UNSAVED_REFRESH_TTL_MS) return ""
+  const want = str(expected).trim()
+  if (want && (!recent.userId || recent.userId !== want)) return ""
+  const refresh = str(recent.refresh).trim()
+  // 即使 access 尚够新、调用方会早退，也先重试保存一次 refresh，恢复后退出 unsaved 模式。
+  const saved = writeSession(directory, { refreshToken: refresh }, scope)
+  if (saved?.ok) recentMap().set(`${scope}|${str(directory)}`, { ...recent, unsaved: false })
+  return refresh
 }
 
 function adoptable(candidate, current, expected) {
@@ -176,7 +215,9 @@ export async function ensureFreshWeb(
   } = {}
 ) {
   const current = str(webToken).trim()
-  const refresh = str(refreshToken).trim()
+  const scope = str(fp).trim()
+  const expected = str(userId).trim() || str(decodeJwt(current)?.sub ?? "").trim()
+  const refresh = rotatedRefreshOf(scope, directory, expected) || str(refreshToken).trim()
   const expiry = jwtExpiry(current)
   const remaining = expiry === null ? null : expiry - Date.now()
   // 1.3.3：aheadMs 可能是 undefined/NaN（宿主或旧调用点传进来）：`remaining > NaN` 恒 false
@@ -194,8 +235,6 @@ export async function ensureFreshWeb(
     return current
   }
 
-  const scope = str(fp).trim()
-  const expected = str(userId).trim()
   const tasks = taskMap()
   // 单飞键 = 目录 + 账号作用域（+ 无作用域时的完整 seed）。
   // 1.3.3：原来键里恒带 seed —— 同一账号的两条路径（一条只拿到 access、一条有 refresh_token）
@@ -244,7 +283,7 @@ export async function ensureFreshWeb(
         )
         // 1.3.7：写盘失败也返回槽里的新令牌（与主路径一致）——旧版回落网络用的是调用方旧 seed
         // （可能已作废）→ 412 → 返回旧 current，明明槽里有有效新令牌却不用。下次命中再尝试落盘。
-        if (!saved?.ok) recentMap().set(`${scope}|${str(directory)}`, { ...recent, unsaved: true })
+        recentMap().set(`${scope}|${str(directory)}`, { ...recent, unsaved: !saved?.ok })
         return recent.access
       }
     }
@@ -263,12 +302,12 @@ export async function ensureFreshWeb(
     // 归属闸：新令牌必须带 sub；有账号作用域时 sub 必须相等。任一方缺失一律拒绝收养
     // （令牌无 sub 无法归属，收养它等于把不可辨识的凭据写进别的账号会话）。
     if (!got) {
-      persistRotatedRefresh(renewed, directory, scope)
+      persistRotatedRefresh(renewed, directory, scope, expected)
       return current
     }
     if (expected && expected !== got) return current
     if (!adoptable(renewed.accessToken, current, expected)) {
-      persistRotatedRefresh(renewed, directory, scope)
+      persistRotatedRefresh(renewed, directory, scope, expected)
       return current
     }
     const nextRefresh = renewed.refreshToken || refresh
@@ -311,41 +350,43 @@ export async function seedRefreshToken(
   const current = str(webToken).trim()
   if (!current) return current
   const scope = str(fp).trim()
+  const expected = str(userId).trim() || str(decodeJwt(current)?.sub ?? "").trim()
+  const refresh = rotatedRefreshOf(scope, directory, expected) || str(refreshToken).trim()
   // 1.3.7：与保活/请求路径共享 60s 复用槽——登录回调与保活 tick 同秒并发时，同一 access seed
   // 被轮换两次服务端只留最后一次，另一次当场 412。刚续过且新令牌仍够用就直接复用，不再打网络。
   const recent = scope ? recentMap().get(`${scope}|${str(directory)}`) : null
-  if (recent?.access && Date.now() - recent.at < RECENT_MS && adoptable(recent.access, current, str(userId).trim())) {
+  if (recent?.access && Date.now() - recent.at < RECENT_MS && adoptable(recent.access, current, expected)) {
     return recent.access
   }
   // 1.3.12：与请求/保活路径共用同一把按账号单飞锁（同 taskKey 公式）——旧版只查「完成后」的
   // 复用槽，登录回调铸 seed 与 ensureFreshWeb 同时在途时同一枚一次性 refresh_token 被双消费，
   // 服务端只留最后一次轮换，败者 412 拿回旧 access（可能已 epoch 作废）。
-  const seed = str(refreshToken).trim() || current
+  // 1.3.15：seed 优先 unsaved 槽里已轮换未落盘的 refresh（盘上旧 seed 可能已被服务端作废）。
+  const seed = refresh || current
   const tasks = taskMap()
   const taskKey = `${str(directory)}|${scope}|${scope ? "" : seed}`
   const inflight = tasks.get(taskKey)
   if (inflight) {
     const shared = await inflight.promise
-    if (!inflight.reason && adoptable(shared, current, str(userId).trim())) return shared
+    if (!inflight.reason && adoptable(shared, current, expected)) return shared
     return current
   }
   const slot = { promise: null, reason: "" }
   const task = (async () => {
-  const renewed = await serverRefresh(seed, { fetchImpl, signal, timeoutMs, oneTime: Boolean(str(refreshToken).trim()) })
+  const renewed = await serverRefresh(seed, { fetchImpl, signal, timeoutMs, oneTime: Boolean(refresh) })
   if (!renewed.ok) {
     slot.reason = renewed.reason || "auth"
     return current
   }
   const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
-  const expected = str(userId).trim()
   if (!got) {
-    persistRotatedRefresh(renewed, directory, scope)
+    persistRotatedRefresh(renewed, directory, scope, expected)
     return current
   }
   if (expected && expected !== got) return current
   // 1.3.3：refreshToken 只在「本次响应真的给了」时才写。writeSession 是浅合并，
   // `refreshToken: ""` 会把已存盘的 48h refresh_token 抹掉（下一次续期就只剩 access）。
-  const keepRefresh = str(renewed.refreshToken) || str(refreshToken).trim()
+  const keepRefresh = str(renewed.refreshToken) || refresh
   const saved = writeSession(
     directory,
     { webToken: renewed.accessToken, userId: got, ...(keepRefresh ? { refreshToken: keepRefresh } : {}) },

@@ -1,8 +1,31 @@
 # CHANGELOG
 
+## 1.3.15 — 2026-12-12
+
+**第十五轮全面自检版**：三路并行审计（传输流式与免费通道 / 站点客户端与工具面 / 凭据存储与装配层）+ lead 全量复核，修掉 16 处真实缺陷（P1×1、P2×9、P3×6），并纠正 1.3.14 条目里三处虚报（详见其勘误块）。341/341 单测绿（新增 `tests/round17-{cred,tools,stream}-1315.test.mjs` 共 30 条回归：cred 8 / tools 15 / stream 7）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。三路均以 HEAD 快照跑同一测试文件取修前红/修后绿对照。
+
+- **修 P1：`http.request` 吞 signal 时头/体两阶段永久挂死**。`request()` 旧版只靠 `AbortController` 取消传输，宿主或桩传输吞掉 signal 时 fetch 头阶段与响应体阶段都不收口。现加独立 `stopped` Promise 竞速（signal abort + 独立 deadline timer），迟到 fetch 的 body 主动 cancel、reader 读失败优先 reader.cancel；`stopped.catch(()=>{})` 观察落败拒绝，杜绝 unhandledRejection。POST 仍单发零重试。实测修前 3 条超时桩 1000ms 挂死 → 修后 7/7 绿。
+- **修 P2：续期写盘失败丢掉已轮换的一次性 refresh_token（续期链断）**。`persistRotatedRefresh` 旧版仅在该账号 recent 槽已存在时浅更新，首次写盘失败时服务端已消费旧 seed 滚出的新 refresh 直接蒸发，下次必 412。现失败即无条件建 unsaved 槽并记归属 userId，`ensureFreshWeb`/`seedRefreshToken` 的 seed 优先取该槽（scope 槽隔离 + userId 归属校验 + 48h TTL + 畸形 at 拒绝），成功重存后清 unsaved；无作用域不建槽防跨账号串号。
+- **修 P2：`publish` slugCheck 鉴权失败吞成 ok:true 断自愈链**。slugCheck 回 412/401 时旧版把错误塞进 `slugCheck:{error}` 仍报 ok:true（refreshCalled:false），包装层永不刷新重跑。现 slugCheck `reason:"auth"` 直接 `fail()` 触发刷新重跑；非鉴权失败计入 degraded/errors 而非静默。
+- **修 P2：`app_create`/`remix` 空 app_id 假成功 + 嵌套 data 不解包**。POST 成功信封 `code:0 data:{}` 旧版报 `ok:true appId:""`，模型拿空 id 继续或重提 POST（重复占免费配额）；嵌套 `data.data.app` 工具层不解包（免费通道解）。现 `createdAppOf` 四级解包（app/data.app/data.data/顶层）+ `APP_ID_RE` 闸，缺有效 id 一律 `ok:false + ambiguous` 并提示先核对再重提。
+- **修 P2：`account`/`api_key` 直连默认超时穿 `ctx.budgetMs`**。account 四腿吃满 30s、api_key 三动作吃满 15s/20s 默认，与 publish/generate 预算口径不一。现按剩余预算钳制。实测修前 budgetMs=2000 墙钟 4001ms（account）/4004ms（api_key）→ 修后均 ~2s。
+- **修 P2：`stats` creator-profile 腿 auth 被吞**。旧版只看 revenue 腿，profile 回 412 时 ok:true degraded、不刷新。现任一腿 auth 即 `ok:false reason:auth + authRejected`。
+- **修 P2：`activities` 作品流腿 auth 被吞**。旧版只查 announcements active/surface，gallery 回 412 时 ok:true degraded、不刷新。现作品流腿 auth 同样整条 fail。
+- **修 P2：网关 SSE 同块 DONE 后残帧透传下游**。旧版先 `enqueue` 整块再识别 DONE，终止符后面的杂帧（上游复用连接/垃圾）已交给下游解析器。现按 `doneMatch.index` 截到终止符行尾（含 tail 坐标换算），残帧不再下发。
+- **修 P2：网关 SSE 响应交回后客户端 abort 不停上游**。gatewayFetch 拿到响应头即摘监听，流式读取期间客户端取消只停下游、上游继续生成计费。现新增 signal 监听 → 注入 `vibex_gateway_cancelled` 帧 + close + reader.cancel（idle/cancel/finally 全路径摘监听，鸭子 signal 可选调用）。
+- **修 P3：思考型完成体被误判 502 empty_content**。`content` 空、无 tool_calls 但带 `reasoning_content`/`reasoning` 的完成体（思考模型 max_tokens 被 reasoning 吃掉是常态）旧版报空内容失败。现 reasoning 视为真实产出，JSON→SSE 折叠补 reasoning_content 帧。
+- **修 P3：本地导入 dedup 丢强证据 + mtime 回退 + weak 降级**。同 token 强证据升级旧版把 mtime 回退成旧文件、file/browser/profile 来源错配、弱证据可降级强记录。现强度与新鲜度独立合并：mtime 取新不回退、来源与 mtime 同源同步、weak 只升不降。
+- **修 P3：读取器集合非数组（对象形状）静默空表**。`providers:{}`/`apps:{}`/favorites/comments 的 items 为对象时旧版只判 undefined，报 ok:true total:0 无 degraded。现一律标 degraded + errors；真实空数组不误标。
+- **修 P3：`delete` 兜底探针 1s 地板穿剩余预算**。`Math.max(1_000, …)` 在剩余预算 <1s/为负时仍打一次 deletion-status。现预算不足跳过探针、明示 `deletionProbeSkipped` 并保留 ambiguous；预算充足时 DONE/BUSY 兜底照旧。
+- **修 P3：`comments post`/`app delete` confirm 门缺 `needConfirm:true`**。其余写工具（api_key reset/capabilities set/rollback）都有，口径不齐让模型无法用统一字段识别「需确认」。现补齐机器可读标记。
+- **注释损伤修复**：`store.mjs`/`usage.mjs`/`llm.mjs` 四处历史 U+FFFD 造成的重复语句按上下文修复（跨账号泄漏描述、按错误体分类、truthy、DONE 锚定注释）；全库零 FFFD。
+- **记录不改（接受项，stream 审计留档）**：gateway SSE 空闲看门狗只认 `data:` 行（keepalive/comment 不续期，与技能 C4 一致）；ws-bridge busy 硬定时器（5403ms 属并行负载时序，探针未稳定复现慢启动误杀，源码未放宽）；ws-bridge `appsEpoch` >64 账号全在途时短暂超容；`releaseFreeGate` gate 不存在时静默（TTL/成功删除兜底）。
+
 ## 1.3.14 — 2026-12-12
 
-**第十四轮全面自检版**：三路并行审计（写路径与生成链 / 凭据登录续期存储 / 网关装载与模型声明）+ lead 全量自审，修掉 18 处真实缺陷。311/311 单测绿（新增 `tests/round16-fixes-1314.test.mjs` 7 条回归）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。
+**第十四轮全面自检版**：三路并行审计（写路径与生成链 / 凭据登录续期存储 / 网关装载与模型声明）+ lead 全量自审，修掉 17 处真实缺陷（P1×1、P2×5、P3×11）。311/311 单测绿（新增 `tests/round16-fixes-1314.test.mjs` 7 条回归）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。
+
+> 勘误（1.3.15 复核）：本条目早先版本曾把「app_create/remix 形状守卫」「publish slugCheck degraded/auth」列入已修，但 commit `2918729` 实际未落地这两处（编辑未命中真实代码结构）；delete 兜底探针虽改按 `ctx.budgetMs` 计剩余，`min 1s` 地板在预算耗尽时仍穿透。这三项连同续期写盘失败兜底、本地导入 mtime 回退，统一在 **1.3.15** 补全并加回归。本条目计数已据实修正为 17。
 
 - **修 P1：空凭据具名账号认领全局会话文件里的他人令牌（跨账号泄漏）**。具名账号记录存在但凭据全空时 `credentialFingerprint` 返回 `""`，`accountSession` 走 `fp=""` 分支直读全局 `vibex-session.json`，绕过全部归属闸把他人令牌/身份缝进该账号（A 的工具静默烧 B 额度）。现空凭据且无 userId 时直接返回、绝不借全局会话；无账号库的全局兜底分支不受影响。
 - **修 P2：模型附件判据漏 pdf（1.3.13 回归）**。`hostModalities` 把 `file/document` 归一成 `pdf` 后，`boolBits` attachment 判据仍按原词检查，纯 PDF 模型 `attachment:false` 被静默关闭附件能力。现补 `pdf` 词，与模态归一同源。
@@ -20,8 +43,6 @@
 - **修 P3：serverRefresh shape 分支覆盖首域证据**。1.3.8 只守了 failure 分支，次域 shape 失败仍覆盖首域 500 真因。现 shape 分支同加 `!last.host && !last.json` 守卫。
 - **修 P3：本地导入 dedup 丢强证据 → 多账号排序选错**。同 token 先以裸 JWT weak 出现后，旧文件的 host+key 强证据被 skip，一键导入可能导入错账号。现遇强证据升级已有 weak 记录。
 - **修 P3：delete 兜底探针预算写死 45s 穿 ctx.budgetMs**。客户端钳制后删除兜底仍按硬编码 45s 计剩余，预算 6s 时总耗时穿到 14s。现按 `ctx.budgetMs` 计剩余，与 publish/generate 口径一致。
-- **修 P3：app_create/remix 成功信封形状漂移 fail-open + 嵌套 data 不解包**。`code:0 data:{}` 旧版 `ok:true appId:""`，嵌套 `data.data` 工具层不解包（免费通道解）。现对齐 `createDefaultApp` 解包路径，空 appId fail-closed。
-- **修 P3：publish slugCheck 失败不标 degraded、auth 被吞**。slugCheck 500/401 时 `ok:true` 无 degraded，令牌轮换竞态断自愈。现 slugCheck 失败计入 degraded/errors，`reason:"auth"` 直接 fail 让包装层刷新重跑。
 - **修 P3：vibex.call HTTP 层 auth 分支丢 Retry-After**。429/401 带 Retry-After 时 HTTP auth 分支不透传，工具层拿不到退避依据。现与其余三分支同源透传。
 
 ## 1.3.13 — 2026-12-11
