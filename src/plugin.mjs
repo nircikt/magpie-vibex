@@ -131,7 +131,10 @@ export function createVibexPlugin(options = {}, fetchImpl) {
             }
             return withExpires(merged, renewed)
           }
-          const candidate = scoped && scoped !== webToken ? scoped : str(pickBrowserToken()?.token)
+          // 1.3.9：对齐 llm.freshWebToken——只有「严格更新」的会话令牌才可作为候选；
+          // 旧版 scoped !== webToken 会把更旧的会话残留令牌当候选：终局 auth 时验真 401 被掩盖成瞬态（无限退避、
+          // 浏览器自愈永不尝试），或验真通过反而用 +1h 旧令牌覆盖宿主 +24h 新令牌（expires 倒退）。
+          const candidate = scoped && newerWebToken(scoped, webToken) !== webToken ? scoped : str(pickBrowserToken()?.token)
           // 拿不到更新令牌 = 本次续期没成功：返回 undefined 让宿主走 failedRenewal 的指数退避
           // （返回一个「令牌没变但假装成功」的对象会把失败掩盖掉，还会让宿主不停重试）。
           // 「每请求都续」的防护只加在成功路径上（下面 withExpires）。

@@ -95,7 +95,8 @@ async function galleryItems(client, { signal, fetchImpl } = {}) {
     galleryCache.inflight = (async () => {
       try {
         const result = await sharedClient.gallery(undefined, { timeout: 40_000 })
-        if (!result.ok) return { ok: false, error: result.error, reason: result.reason }
+        // 1.3.9：gallery 不走 fail()，429 的 status/retryAfter 旧版在此丢失——补透传。
+        if (!result.ok) return { ok: false, error: result.error, reason: result.reason, status: result.status, ...(result.retryAfter ? { retryAfter: result.retryAfter } : {}) }
         const items = Array.isArray(result.data?.items) ? result.data.items : []
         // 1.3.2：正常广场是 3700+ 条，空数组只可能是上游异常/字段改名。原来无条件写缓存，
         // 于是一次坏响应把「广场为空」钉死 5 分钟（后续 gallery/activities 全空且 ok:true）。
@@ -138,6 +139,11 @@ export async function refreshWebToken(ctx = {}) {
   // 1.3.7：续期透传取消信号与剩余预算（包装层算好的 refreshTimeout 旧版只用在验真上，
   // ensureFreshWeb 拿不到 → 双域默认可挂 24s，宿主 55s abort 后仍在跑）。failInfo 区分终局/瞬态。
   const failInfo = {}
+  // 1.3.9：续期链多腿（serverRefresh 双域 + access 回落 + verifyWebToken）旧版各拿全额 ctx.timeoutMs，
+  // 最坏 3× 穿预算（探针 timeoutMs1500 实测 3003ms）。按总预算分摊：每腿 ≤ 预算/3，验真吃剩余。
+  const totalBudget = numMs(ctx.timeoutMs, 12_000)
+  const refreshDeadline = Date.now() + totalBudget
+  const legMs = Math.max(1_000, Math.floor(totalBudget / 3))
   if (scopeToken) {
     const renewed = await ensureFreshWeb(ctx.directory, {
       webToken: scopeToken,
@@ -147,7 +153,7 @@ export async function refreshWebToken(ctx = {}) {
       userId: str(credential?.userId ?? "") || str(scopedSession.userId ?? ""),
       fetchImpl: ctx.fetchImpl,
       signal: ctx.signal,
-      timeoutMs: numMs(ctx.timeoutMs, 12_000),
+      timeoutMs: legMs,
       force: true,
       failInfo
     })
@@ -166,7 +172,7 @@ export async function refreshWebToken(ctx = {}) {
       error: `服务端续期被拒（${why}），本机浏览器里也没有可用的 RunningHub 登录态`
     }
   }
-  const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: numMs(ctx.timeoutMs, 15_000) })
+  const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: Math.max(1_000, refreshDeadline - Date.now()) })
   if (!verified.ok) return { ok: false, reason: verified.reason, error: verified.error }
   // R6/N4：有账号作用域时强制验归属——浏览器里可能登录的是 B，绝不能把 B 的令牌写进 A 的分会话
   // （与 llm.freshWebToken 同判据：双方 userId 必须已知且相等）。无作用域（fp=""）才放行全局兜底。
@@ -228,8 +234,10 @@ function errText(result, cap = 400) {
 // 上游可能已经建了任务并扣费，必须让调用方先核对而不是无脑重试。
 function ambiguousOf(result) {
   const reason = str(result?.reason)
-  // 1.3.7：502/503/504 经代理回包时上游可能已执行（旧 key 已失效/任务已建），同样「结果未知」。
-  if (reason === "http" && [502, 503, 504].includes(Number(result?.status))) return true
+  // 1.3.7502/503/504 经代理回包时上游可能已执行（旧 key 已失效/任务已建），同样「结果未知」。
+  // 1.3.9：扩到任何 5xx 与 408（CONTRACT §2.1 delete 要求任何 5xx/网络错查 deletion-status 兜底）——
+  // 500/524 同样可能已执行，旧版只认 502-504 会诱导重提 delete/重复写。
+  if (reason === "http" && (Number(result?.status) >= 500 || Number(result?.status) === 408)) return true
   // 1.3.8：DELETE 上游显式「删除结果未知/进行中」业务码（CONTRACT.md APP_DELETE_RESULT_UNKNOWN 等）——
   // 旧版只认传输层，200 信封带这些码被当普通失败重提 delete（可能产生第二个删除 job）。
   if (/APP_DELETE_RESULT_UNKNOWN|APP_DELETING|APP_DELETE_PENDING/u.test(str(result?.error))) return true
@@ -890,7 +898,7 @@ async function toolGallery(ctx, args = {}) {
   const { client, error } = clientFor(ctx, args)
   if (error) return error
   const loaded = await galleryItems(client, { signal: ctx.signal, fetchImpl: ctx.fetchImpl })
-  if (!loaded.ok) return { ok: false, error: loaded.error, reason: loaded.reason }
+  if (!loaded.ok) return { ok: false, error: loaded.error, reason: loaded.reason, ...(loaded.status ? { status: loaded.status } : {}), ...(loaded.retryAfter ? { retryAfter: loaded.retryAfter } : {}) }
   const query = str(args.query).toLowerCase()
   const category = str(args.category)
   const industry = str(args.industry)

@@ -55,7 +55,9 @@ export async function apiKeyStatus(token, { fetchImpl, signal, timeoutMs = 15_00
       reason: auth ? "auth" : str(result.reason) || "network",
       // 1.3.2：这是只读请求（POST /apiKey/get 不改状态），鉴权层拒绝可证明未执行——带上 authRejected
       // 包装层才允许「刷新令牌后重跑」，否则令牌轮换后连「查 key 状态」都永久失败。
-      ...(auth ? { authRejected: true } : {})
+      ...(auth ? { authRejected: true } : {}),
+      // 1.3.9：429 限流透传 Retry-After（旧版从不读 result.headers，api_key 三动作拿不到等待指引）。
+      ...(result.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {})
     }
   }
   const data = json.data ?? {}
@@ -88,7 +90,9 @@ function authTagged(result, json, error) {
     ok: false,
     error: error || str(result?.error) || "请求失败",
     status: result?.status,
-    ...(rejected ? { reason: "auth", authRejected: true } : { reason: transport && transport !== "ok" ? transport : "http" })
+    ...(rejected ? { reason: "auth", authRejected: true } : { reason: transport && transport !== "ok" ? transport : "http" }),
+    // 1.3.9：429 限流透传 Retry-After（create/reset 走 authTagged，旧版丢等待指引）。
+    ...(result?.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {})
   }
 }
 

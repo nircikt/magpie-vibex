@@ -647,7 +647,10 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     const cached = keyCache.get(fp ?? "")
     if (cached) return cached
     // 同账号首建单飞（跨模块实例共享）：createConsumer 的完整 key 只回一次，并发各建会互踩 301。
-    const keyTasks = (globalThis.__magpieVibexKeyTasks ??= new Map())
+    // 1.3.9：命名空间槽 + instanceof 守卫（对齐 renew.slotMap）——裸键 ??= 被他插件占成 truthy 非 Map 时
+    // keyTasks.get 直接 TypeError 穿透 loader.fetch。
+    const KEY_TASKS_SLOT = "magpie.vibex.keyTasks"
+    const keyTasks = globalThis[KEY_TASKS_SLOT] instanceof Map ? globalThis[KEY_TASKS_SLOT] : (globalThis[KEY_TASKS_SLOT] = new Map())
     const taskKey = fp ?? ""
     let task = keyTasks.get(taskKey)
     if (!task) {
@@ -876,7 +879,9 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
     // （重复扣额度、会话里出现两条相同提问），而且必然与第一轮的结果拼接。
     // 1.3.8：优先认桥已归一的 reason:"auth"；子串兜底加词边界——旧版裸 /412/ 会把瞬时断连
     // close code 4123/1412 误判鉴权，假刷新烧掉唯一一枚一次性 refresh_token，真 412 来时反无法自愈。
-    if (!result.ok && !result.deltasEmitted && !result.promptSent && (result.reason === "auth" || /\b412\b|TOKEN_INVALID|TOKEN_MISSION|令牌无效/u.test(String(result.error)))) {
+    // 1.3.9：\b412\b 仍会命中 "app-412"/"appId 412 not found"/"耗412毫秒"（- / CJK 是非词字符成边界）——
+    // 对齐 tools.isAuthFailure，412 只认「码前缀」形态（412 后紧跟冒号），杜绝 id/计数里的 412。
+    if (!result.ok && !result.deltasEmitted && !result.promptSent && (result.reason === "auth" || /TOKEN_INVALID|TOKEN_MISSION|令牌无效/u.test(String(result.error)) || /(?:^|[^\d])412\s*:/u.test(String(result.error)) || /code\s*412(?!\d)/u.test(String(result.error)))) {
       const refreshed = await freshWebToken?.(token)
       // 1.3.7：重试只拿首轮失败后的剩余预算（旧版重新授予全额 180s，首轮耗 100s 时总计 280s 拖穿宿主）；
       // 剩余不足一次有意义的请求（5s）就不再重试。

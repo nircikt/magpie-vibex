@@ -279,8 +279,8 @@ test("loadModels：先 CN 成功，再 HK 预算超时 → 不回 CN 目录", as
   assert.ok(!hk.some((m) => String(m.id).startsWith("cn/")), "HK 不得回 CN 缓存")
 })
 
-// ---- vibex：setAppLlmProvider body 含 llm_test ----
-test("vibex.setAppLlmProvider：body 含 provider_id + llm_test", async () => {
+// ---- vibex：setAppLlmProvider body 含 llm_test（1.3.9 改 true 激活代理路由） ----
+test("vibex.setAppLlmProvider：body 含 provider_id + llm_test:true", async () => {
   let body = null
   const client = createVibexClient({
     token: "fake-token",
@@ -289,7 +289,7 @@ test("vibex.setAppLlmProvider：body 含 provider_id + llm_test", async () => {
   await client.setAppLlmProvider("app-1", "free-x")
   const parsed = typeof body === "string" ? JSON.parse(body) : body
   assert.equal(parsed.provider_id, "free-x")
-  assert.equal(parsed.llm_test, false)
+  assert.equal(parsed.llm_test, true)
 })
 
 // ---- plugin.refresh：{key:"", access:<JWT>} 老记录不再静默空转 ----

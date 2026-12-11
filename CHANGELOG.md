@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## 1.3.9 — 2026-12-11
+
+**第九轮自检版**：四条并行审计线重过 1.3.8 + 交叉复核，修掉 14 处真实缺陷，重点在「宿主三行采样注入残留被当问题」「单飞失败死令牌被收养」「共享建 app 加入方超预算」「refresh 候选旧令牌覆盖新令牌」「刷新链穿预算」「限流 Retry-After 丢失」。229/229 单测绿 + `scripts/check.mjs` 离线通过 + 全库零 FFFD。
+
+- **修 P1 宿主采样注入漏剥时区行**：`INJECTION_LINE` 增 `Browser time zone for this request`；纯采样消息不再残留 `Browser time zone…` 被当本轮问题；`system-reminder` 开标签容许带属性。
+- **修 P2 renew 单飞加入方收养创建方死令牌**：创建方终局失败返还自己的旧 current，加入方 exp 更旧时会 `adoptable` 通过并把死令牌当新铸；先判 `inflight.reason`，失败即回填真因并返回自己的 current。
+- **修 P2 plugin.refresh 候选旧令牌覆盖新令牌**：`scoped !== webToken` 改 `newerWebToken(scoped, webToken) !== webToken`，与 llm.freshWebToken 同源；终局 auth 不再被旧令牌验真 401 掩盖，浏览器自愈可触发。
+- **修 P2 共享建 app 加入方超预算**：`resolveAppMeta` 的 `createAppOnce` 加入方按自己剩余预算独立竞速（不 abort 共享任务），到点 reason:timeout，不再跟创建方 8s deadline 等满 3s+。
+- **修 P2 刷新链穿预算**：`refreshWebToken` 多腿（双域续期 + access 回落 + 验真）按总预算分摊，每腿 ≤ 1/3、验真吃剩余；实测 1500ms 预算旧版 3003ms 的问题收敛。
+- **修 P3 412 判据误伤/漏判**：`llm.runWithRefresh` 的 `\b412\b` 改「412: 码前缀 + `code 412` 断连兜底 + TOKEN_*」，app-412/耗时412毫秒不误伤，真实 close 412 仍可自愈。
+- **修 P3 WS 建 app 缓存过期回落注入旧 app**：竞速期间池缓存过期时 base 改用 unshift 前的上游副本、写回存 slice；APP_DELETING 重取补 deadlineAt 链。
+- **修 P3 globalThis 裸键抢占**：llm keyTasks / ws appCreateInflight 改命名空间槽 + instanceof 守卫（对齐 renew.slotMap）。
+- **修 P3 限流 Retry-After 丢失**：gallery（galleryItems/toolGallery）、rh-key（apiKeyStatus/authTagged）、vibex.call 业务 HTTP 失败分支透传 `status/retryAfter`。
+- **修 P3 delete ambiguous 漏 5xx/408**：任何 5xx 或 408 均进 ambiguous，按 CONTRACT §2.1 查 deletion-status 兜底，不诱导重提 delete。
+- **修 P3 setAppLlmProvider 不激活路由**：body 的 `llm_test` 由 false 改 true（对齐 switchCodingModel 实测），app_action 切模型后网页端首聊不再 unsupported。
+
 ## 1.3.8 — 2026-12-11
 
 **第八轮自检版**：四条并行审计线重过 1.3.7，修掉 26 处真实缺陷，重点在「注入剥离不再丢真问题」「续期/用量令牌择优与 15s 宿主闸」「WS 预算地板与旧回合直播隔离」「并发建 app 单飞」「写操作结果未知/Retry-After 补齐」。229/229 单测绿（新增 `tests/round10-fixes-138.test.mjs` 18 条）+ `scripts/check.mjs` 离线通过。

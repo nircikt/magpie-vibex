@@ -226,18 +226,17 @@ function contentText(content) {
 // （DSH/magpie 系宿主常见形态）会被整条丢弃，本轮问题消失 → 模型答上一轮或回 input 错（502）。
 // 现改为「剥离注入内容、保留真问题」：删 system-reminder 块与行首 Time sampled/Elapsed 行，
 // 仅当剥离后为空才跳过该消息。
-const INJECTION_LINE = /^(?:Time sampled while preparing turn|Elapsed since)[^\n]*$/gimu
+// 1.3.9：真实宿主采样块是三行——Time sampled / Browser time zone for this request / Elapsed since。
+// 旧版漏掉中间那行，纯采样消息剥离后残留 "Browser time zone…" 被当本轮真问题（免费通道去答时区指令）。
+const INJECTION_LINE = /^(?:Time sampled while preparing turn|Browser time zone for this request|Elapsed since)[^\n]*$/gimu
 function stripHarnessInjection(text) {
   let value = str(text)
   if (!value) return ""
-  value = value.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/giu, "")
-  value = value.replace(/<system-reminder>[\s\S]*$/iu, "") // 未闭合的尾部 reminder 块
+  // 1.3.9：开标签容许带属性（<system-reminder type="x">）——真实宿主当前无此形态，预防漂移。
+  value = value.replace(/<system-reminder(?:\s[^>]*)?>[\s\S]*?<\/system-reminder>/giu, "")
+  value = value.replace(/<system-reminder(?:\s[^>]*)?>[\s\S]*$/iu, "") // 闭合的尾部 reminder 块
   value = value.replace(INJECTION_LINE, "")
   return value.replace(/\n{3,}/gu, "\n\n").trim()
-}
-
-function isHarnessInjection(text) {
-  return stripHarnessInjection(text) === "" && str(text).trim() !== ""
 }
 
 // 上游编码智能体对 prompt 总长有硬限（超长直接断连/报错），拍平时留出截断预算。
@@ -1125,15 +1124,32 @@ async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs, deadlineAt 
   if (!fetched.ok && (fetched.reason === "no_apps" || str(fetched.error).includes("没有 VibeX 项目"))) {
     // 1.3.8：复用按需建 app 的单飞锁——新账号 GUI 并发探测多个 free-* 模型时，各调用 metaCache 均 miss
     // → 各自 fetchAppMeta 得 no_apps → 各自 POST /apps，在用户账号里留下多余容器 app。
-    const created = await createAppOnce({ token, fetchImpl, timeoutMs: tl(), deadlineAt, key: accountKeyOf(token) })
+    // 1.3.9：共享任务按加入方自己的剩余预算独立竞速（不 abort 共享任务，别的调用方还在等它）——
+    // 旧版直接 await，加入方预算 500ms 却跟着创建方 8s deadline 等满 3s+（6× 预算，外层早已 504）。
+    const createBudget = tl()
+    const created = await raceCreate(createAppOnce({ token, fetchImpl, timeoutMs: createBudget, deadlineAt, key: accountKeyOf(token) }), createBudget)
+    if (!created) return { ok: false, error: "建 app 超出本调用剩余预算（共享任务仍在后台进行）", reason: "timeout" }
     if (!created.ok) return created
     fetched = await fetchAppMeta({ token, fetchImpl, signal, timeoutMs: tl() })
   }
   return fetched
 }
+// 1.3.9：共享建 app 任务的加入方竞速器（到点/异常回 null，不 abort 共享任务）。
+function raceCreate(task, ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), Math.max(0, ms))
+    if (timer.unref) timer.unref()
+    task.then(
+      (value) => { clearTimeout(timer); resolve(value) },
+      () => { clearTimeout(timer); resolve(null) }
+    )
+  })
+}
 // 按需建 app 的单飞锁（跨模块实例共享）：并发探测全忙时只建一个，绝不 check-then-act 各建各的超上限。
 // 共享任务不继承首个调用者的 signal——A 取消不连带 B；创建本身有 request 内部超时兜底。
-const appCreateInflight = (globalThis.__magpieVibexAppCreate ??= new Map())
+// 1.3.9：命名空间槽 + instanceof 守卫（对齐 renew.slotMap）——裸键 ??= 被他插件占成非 Map 时 .get 抛。
+const APP_CREATE_SLOT = "magpie.vibex.appCreate"
+const appCreateInflight = globalThis[APP_CREATE_SLOT] instanceof Map ? globalThis[APP_CREATE_SLOT] : (globalThis[APP_CREATE_SLOT] = new Map())
 // 1.3.8：meta 路径与池路径共用同一把单飞锁、同一返回形状（createDefaultApp 的 {ok,appId,meta}），
 // 避免两条路径各存形状不同的任务互相污染。
 function createAppOnce({ token, fetchImpl, timeoutMs, deadlineAt, key }) {
@@ -1243,6 +1259,10 @@ export async function codingChat({
     appPoolCache.set(key, { metas: metas.slice(), at: listed.ok ? Date.now() : Date.now() - APP_POOL_TTL_MS + 30_000 })
     capMap(appPoolCache)
   }
+  // 1.3.9：建 app 竞速回落用的「上游纯净列表」必须在 unshift 本地 appMeta 之前快照——否则竞速期间
+  // 池缓存过期时 base 回含 unshift 旧 app 的 metas 并以全新 60s TTL 写回，把已删/已停的 metaCache
+  // 旧 app 重新注入共享池（1.3.8 的副本修复在此分支重现）。
+  const upstreamBase = metas.slice()
   if (!metas.some((m) => str(m.app_id) === str(appMeta.app_id))) metas.unshift(appMeta)
   const idle = (m) => !freeGates.get(`${str(m.app_id)}:${key}`)?.active
   // 1.2.1：冷却中的 app（刚取消/刚 busy）优先避开——服务端回合可能还在跑，抢它只会悬挂。
@@ -1255,10 +1275,11 @@ export async function codingChat({
     const createdMeta = await raceBudget(createPooledApp({ token, fetchImpl, key }), remaining())
     if (createdMeta) {
       const hit = appPoolCache.get(key)
-      const base = hit && Date.now() - hit.at < APP_POOL_TTL_MS ? hit.metas.slice() : metas
+      // 1.3.9：缓存过期回落 upstreamBase（unshift 前的上游副本）而非含旧 app 的 metas；写回存 slice。
+      const base = hit && Date.now() - hit.at < APP_POOL_TTL_MS ? hit.metas.slice() : upstreamBase.slice()
       if (!base.some((m) => str(m.app_id) === str(createdMeta.app_id))) base.push(createdMeta)
       metas = base
-      appPoolCache.set(key, { metas, at: Date.now() })
+      appPoolCache.set(key, { metas: metas.slice(), at: Date.now() })
       capMap(appPoolCache)
       picked = metas.filter((m) => str(m.host_ip)).find(ready)
     }
@@ -1332,7 +1353,7 @@ export async function codingChat({
         })
         capMap(appPoolCache)
       }
-      const fresh = await resolveAppMeta({ token, fetchImpl, signal, timeoutMs: metaTimeout() })
+      const fresh = await resolveAppMeta({ token, fetchImpl, signal, timeoutMs: metaTimeout(), deadlineAt: startedAt + budgetMs })
       if (fresh.ok && str(fresh.meta.app_id) !== str(appMeta.app_id)) {
         const oldEntry = connectionPool.get(poolKey(token, appMeta))
         if (oldEntry) {

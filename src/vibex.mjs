@@ -44,10 +44,11 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
             authRejected: true,
             status: result.status,
             error: `VibeX 登录态无效或已过期（业务码 ${code}）`,
-            json: result.json
+            json: result.json,
+            ...(result.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {})
           }
         }
-        return { ok: false, reason: "http", status: result.status, error: describeError(result), json: result.json }
+        return { ok: false, reason: "http", status: result.status, error: describeError(result), json: result.json, ...(result.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {}) }
       }
       return { ok: true, reason: "ok", status: result.status, data: result.json ?? result.text }
     }
@@ -102,9 +103,10 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
     setAppLlmProvider: (appId, providerId) =>
       call(`/apps/${encodeURIComponent(appId)}/llm-provider`, {
         method: "PATCH",
-        // 1.3.8：对齐 CONTRACT.md §2 body {provider_id, llm_test}——旧版只发 provider_id，
-        // 上游若必填 llm_test 会 422。false=跳过前端模型测试步骤（激活路由由免费通道 switchCodingModel 负责）。
-        body: { provider_id: providerId, llm_test: false }
+        // 1.3.9：llm_test:true 才让服务端校验并激活该模型的代理路由（对齐 switchCodingModel 实测：
+        // 未激活时 prompt 报 VIBEX_CODING_PROXY_MODEL_UNSUPPORTED）。1.3.8 误发 false → app_action
+        // 切到从未激活的模型后 ok:true，网页端首聊报 unsupported。免费通道另有 true 激活愈环不受影响。
+        body: { provider_id: providerId, llm_test: true }
       }),
     // 回滚到检查点：CONTRACT.md §2.2 / CA@312510 `jh`（POST {commit}，上游逐字证据）
     rollback: (appId, commit) => call(`/apps/${encodeURIComponent(appId)}/rollback`, { method: "POST", body: { commit } }),

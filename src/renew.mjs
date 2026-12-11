@@ -192,10 +192,15 @@ export async function ensureFreshWeb(
     // 同键即同 seed，结果按理可用；仍过一遍收养闸——否则「同 seed 但手上已有更新令牌」的调用方
     // 会把别人那次续期的旧结果当成自己的续期结果（令牌降级）。
     const shared = await inflight.promise
+    // 1.3.9：创建方终局失败时共享结果是它自己的旧 current（死令牌）。加入方若手上令牌更旧，
+    // 旧版会过 adoptable（exp 更大、同 sub）把这把死令牌当「服务端新铸」返回 → plugin.refresh
+    // 免验真合并进宿记录、tools 报 ok:true，expired 被掩盖。先判 reason：失败即回填真因、返回自己的 current。
+    // 成功路径 slot.reason 恒 ""，不受影响。
+    if (inflight.reason) {
+      if (failInfo) failInfo.reason = inflight.reason
+      return current
+    }
     if (adoptable(shared, current, expected)) return shared
-    // 1.3.8：共享任务终局失败时把真因回填给加入方——旧版加入方 failInfo 不落值，
-    // plugin.refresh 当瞬态退避，本该本轮标 expired 却延迟一轮（下轮独飞才补判）。
-    if (failInfo && inflight.reason) failInfo.reason = inflight.reason
     return current
   }
 
