@@ -38,6 +38,44 @@ export function readSession(directory, fingerprint) {
   return parsed && typeof parsed === "object" ? parsed : {}
 }
 
+/**
+ * 列出该目录下所有「分账号」会话文件的指纹（vibex-session-<fp>.json）。
+ * 用途只有一个：指纹漂移时认领旧文件。指纹曾在 userId 与「凭据哈希」之间切换过
+ * （宿主改写/丢掉 metadata.userId、accounts import 少字段、升级前的老写法），
+ * 于是同一账号的会话可能躺在另一个名字下；不认领就会表现为「明明登录过却未登录」，
+ * 并在续期时重铸一枚 refresh_token 把 48h 窗口清零。
+ * 全局文件（vibex-session.json）与崩溃残留（.tmp-…）都不算。
+ */
+export function listSessionFingerprints(directory) {
+  const base = sessionPath(directory, "")
+  const stem = basename(base).replace(/\.json$/u, "")
+  let names = []
+  try {
+    names = readdirSync(dirname(base))
+  } catch {
+    return []
+  }
+  const out = []
+  for (const name of names) {
+    if (!name.startsWith(`${stem}-`) || !name.endsWith(".json") || name.includes(".tmp-")) continue
+    const fp = name.slice(stem.length + 1, -".json".length)
+    if (!/^[A-Za-z0-9_-]{1,64}$/u.test(fp)) continue
+    out.push(fp)
+  }
+  return out
+}
+
+// 迁移成功后删掉旧指纹文件（内容已完整写到新文件）。失败不影响本次读取。
+export function removeSession(directory, fingerprint) {
+  try {
+    unlinkSync(sessionPath(directory, fingerprint))
+    invalidateJsonCache(sessionPath(directory, fingerprint))
+    return true
+  } catch {
+    return false
+  }
+}
+
 // 崩溃残留的 .tmp-<pid>-<ms> 里是完整凭据：读取路径不会误读，但文件会一直躺着。写入前顺手清 1 小时前的。
 function sweepStaleTmp(path) {
   const dir = dirname(path)

@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## 1.3.4 — 2026-12-11
+
+**第四轮自检版**：清掉 1.3.3 遗留清单里的 4 个真实缺陷（WS 总预算 / close 真因 / 二进制帧 / 凭据缓存污染），外加会话指纹漂移认领与保活告警。168/168 单测绿（新增 `tests/round6-fixes-134.test.mjs` 7 条）+ `scripts/check.mjs` 离线通过。
+
+- **修 P1 WS 桥三段超时叠加**：`timeoutMs` 现在是**整条 `codingChat` 的总预算**（网关侧本来就是总超时），闸门排队（默认 120s）、部署等待（150s）、busy 排队、单次执行、MODEL_UNSUPPORTED 重试退避全部夹到「剩余预算」内；预算在排队前耗尽就直接回 `reason:"timeout"`，不再外层 504 之后内层还在排队/重连/替已取消的请求发 prompt（白扣额度）。实测：预算 400ms 的免费对话 1.4s 收口（`timeout`），旧写法各段独立计时可达数分钟。
+- **修 P1 `onerror` 抢在 `onclose` 前面收口**：WebSocket 规范里 error 先于 close，旧版在 error 里立刻 `finish("WebSocket 错误：连接失败")`，紧随其后的 `close{code:1002, reason:"DEPLOY_ERROR"}` 被 `settled` 吞掉 —— 部署等待重试的判据 `/DEPLOY_ERROR|code 1002/` 永远匹配不上，新建 app 的容器还没起来就直接红 ✗。现 error 只记原因并给 close 150ms 宽限，close 带 code/reason 收口；close 不来才用通用错误。
+- **修 P2 二进制帧静默丢弃**：`String(event.data)` 把 Blob/ArrayBuffer 变成 `[object Blob]` 再 `JSON.parse` 失败；上游若以二进制发 UTF-8 JSON 就表现为「永远没有输出」。现 ArrayBuffer/TypedArray 走 `TextDecoder`、Blob 走 `.text()` 解码；解析失败计入 `unparsedFrames` 并随失败结果交给上层，不再静默。
+- **修 P2 图片/多模态块静默丢弃**：`contentText` 原来把非文本 part 全部丢弃，纯图片消息变成空文本、本轮问题整条消失（模型答上一轮）；「文本+图片」的消息模型完全看不到有图。现补一句可见说明「原含 N 个非文本块…已忽略」，文本部分照常保留。
+- **修 P1 凭据缓存被就地改写**：`readJsonCached` 原来把缓存对象本身交给调用方（十来处读取点只要补个默认值就写进缓存），嵌套 `metadata` 也会被污染，2 秒 window 内所有调用方看到被改过的对象，甚至下次写盘把污染字段落进凭据库。现所有出口统一 `structuredClone`（Node <17 走 JSON 往返兜底），首次/命中读都只拿拷贝。
+- **修 P2 会话指纹漂移丢 48h refresh_token**：`credentialFingerprint` 优先用 `metadata.userId`，宿主改写/导入账号时字段一旦缺席就退化成凭据哈希，同一账号的会话文件「换了名字」，表现为登录过却未登录、续期时重铸令牌把 48h 窗口清零。现 `accountSession` 按「会话里的 userId → 凭据本体」两级认领旧文件，认出来迁到当前指纹名下并删旧文件；两级都对不上就不认（宁可重登也不串号）。
+- **修 P3 保活失败完全静默**：两处裸 catch 让令牌过期表现为「突然未登录」且日志无痕。现按「目录+账号+错误文本」限流 1 小时发一次 `VIBEX_RENEW_FAIL` 告警（令牌片段打码，测试进程不刷），不抛错、不打断其余账号。
+- **清理**：移除 WS 桥里的死变量 `deltaText`（只写不读，正文一直取自 `turnText`），相关注释同步校正。
+
+**已知遗留（仍在清单上）**：① `capabilities action=set` 只靠 `expectedConfigRevision` 防并发，没有 `confirm` 门（写操作，需显式确认才动）；② `budgetMs` 仍只有 `publish` 消费；③ Host 刷新路径的 `metadata` 改写仍可能触发一次指纹漂移认领写入（本轮已能自愈，但多一次写盘）。
+
 ## 1.3.3 — 2026-12-11
 
 **第三轮自检版**：从三条独立审计线（宿主契约 / 存储与续期 / WS 桥与工具）重新过一遍 1.3.2 的每条路径，修掉 5 个会把错误状态静默成成功的问题 + 一批竞态与泄漏。160/160 单测绿（新增 `tests/round5-fixes-133.test.mjs` 6 条）+ `scripts/check.mjs` 离线通过。

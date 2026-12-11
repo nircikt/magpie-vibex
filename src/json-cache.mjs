@@ -20,6 +20,20 @@ function sameFile(stat, hit) {
   return stat.mtimeMs === hit.mtimeMs && stat.size === hit.size && stat.ctimeMs === hit.ctimeMs && stat.ino === hit.ino
 }
 
+// 1.3.4：所有返回一律**深拷贝**（structuredClone，文件本来就是纯 JSON）。原来直接把缓存
+// 对象交出去，调用方（tools/usage 里读凭据、读会话的十来处）只要就地补一个默认值——包括
+// 嵌套的 metadata 字段——就会写进缓存，于是后续 2 秒内所有调用方都看到那个被污染的对象，
+// 甚至下次写盘把污染字段一起落进凭据库。浅拷贝挡不住嵌套改写，这里一步到位；
+// 两个小文件的克隆是微秒级，不构成热路径开销。
+function copyOut(data) {
+  try {
+    return structuredClone(data)
+  } catch {
+    // 极端环境没有 structuredClone（Node <17）：JSON 往返等价（数据源就是 JSON.parse）
+    return JSON.parse(JSON.stringify(data))
+  }
+}
+
 export function readJsonCached(path) {
   const now = Date.now()
   let stat = null
@@ -30,8 +44,8 @@ export function readJsonCached(path) {
   }
   const hit = cache.get(path)
   if (hit && now - hit.at < (hit.found ? HIT_TTL_MS : MISS_TTL_MS)) {
-    if (!stat && !hit.found) return hit.data
-    if (stat && hit.found && sameFile(stat, hit)) return hit.data
+    if (!stat && !hit.found) return copyOut(hit.data)
+    if (stat && hit.found && sameFile(stat, hit)) return copyOut(hit.data)
   }
   let data = {}
   let found = false
@@ -47,7 +61,8 @@ export function readJsonCached(path) {
     }
   }
   cache.set(path, { data, found, at: now, mtimeMs: stat?.mtimeMs ?? 0, size: stat?.size ?? 0, ctimeMs: stat?.ctimeMs ?? 0, ino: stat?.ino ?? 0 })
-  return data
+  // 首个调用方同样只拿拷贝——否则「第一个人改缓存、后面的人全中招」只是从第二次读取挪到了第一次。
+  return copyOut(data)
 }
 
 export function invalidateJsonCache(path) {

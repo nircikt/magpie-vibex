@@ -278,8 +278,10 @@ test("flattenMessages：system 最前 + 多轮交替 + 数组 content 拍平", (
   ]
   assert.equal(
     flattenMessages(messages),
-    "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。\n\n系统要求：\n你是编码助手\n\n对话历史：\n用户：你好\n助手：你好！\n\n用户：写个贪吃蛇"
+    "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。\n\n系统要求：\n你是编码助手\n\n对话历史：\n用户：你好\n助手：你好！\n\n用户：写个贪吃蛇\n[以下消息原含 1 个非文本块（图片/音频等），免费编码通道只支持文本，已忽略]"
   )
+  // 1.3.4：纯图片消息不再整条消失（旧写法 contentText 返回 ""，本轮问题被静默跳过）
+  assert.match(flattenMessages([{ role: "user", content: [{ type: "image_url", image_url: { url: "x" } }] }]), /用户：\[以下消息原含 1 个非文本块/u)
   assert.equal(flattenMessages([{ role: "user", content: "hi" }]), "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。\n\n用户：hi")
   assert.equal(flattenMessages([]), "")
   assert.equal(flattenMessages([{ role: "assistant", content: "x" }]), "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。\n\n对话历史：\n助手：x")

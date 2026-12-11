@@ -172,17 +172,24 @@ export async function createDefaultApp({ token, fetchImpl, signal } = {}) {
   }
 }
 
-// OpenAI 风格 content：字符串或 [{type:"text",text}] 数组，其他块（图片等）忽略。
+// OpenAI 风格 content：字符串或 [{type:"text",text}] 数组。
+// 1.3.4：非文本块（图片/音频）不再静默丢弃——只发「文本 + 图片」的请求原来会被当成空文本整条跳过，
+// 本轮问题直接消失（或模型答上一轮）；现在补一句说明，模型与用户都能看出「图没被看到」。
 function contentText(content) {
   if (typeof content === "string") return content
   if (Array.isArray(content)) {
-    return content
+    let dropped = 0
+    const text = content
       .map((part) => {
         if (typeof part === "string") return part
         if (part && typeof part === "object" && part.type === "text") return str(part.text)
+        if (part && typeof part === "object" && str(part.type)) dropped += 1
         return ""
       })
       .join("")
+    if (!dropped) return text
+    const note = `[以下消息原含 ${dropped} 个非文本块（图片/音频等），免费编码通道只支持文本，已忽略]`
+    return text ? `${text}\n${note}` : note
   }
   return ""
 }
@@ -448,9 +455,8 @@ async function runOnce({
     let settled = false
     let reused = null
     let sawDelta = false
-    let deltaText = ""
     // 全回合累计文本：一回合可能有多条 assistant 文本消息（工具调用前后各一段），
-    // message_start 只重置「当前消息」的 deltaText，绝不重置回合累计（否则兜底补发会重复吐字）。
+    // message_start 只重置「当前消息」的边界，绝不重置回合累计（否则兜底补发会重复吐字）。
     let turnText = ""
     let assistantText = ""
     let lastAssistantText = ""
@@ -482,6 +488,12 @@ async function runOnce({
     // 1.3.3：cancel 的 400ms 收尾定时器也要留在 cleanup 能清的槽里（原来是个匿名闭包变量，
     // 成功收口后仍会到点再调一次 finish，只靠 settled 兜住）。
     let cancelTimer = null
+    // 1.3.4：onerror 先于 onclose 到达（规范 fail 算法），立刻收口会把 1002/DEPLOY_ERROR 真因
+    // 压成「连接失败」。error 只记原因 + 短宽限，close 带着 code/reason 来收口。
+    let errorGraceTimer = null
+    let lastErrorMessage = ""
+    // 1.3.4：解析不了的帧计数（二进制/非 JSON）。静默丢弃会让「上游改协议」表现为一直无输出。
+    let unparsedFrames = 0
 
     const onAbort = () => cancelOut("已取消", "aborted")
 
@@ -510,6 +522,10 @@ async function runOnce({
         clearTimeout(cancelTimer)
         cancelTimer = null
       }
+      if (errorGraceTimer) {
+        clearTimeout(errorGraceTimer)
+        errorGraceTimer = null
+      }
       if (!keepOpen && pingTimer) {
         clearInterval(pingTimer)
         pingTimer = null
@@ -535,6 +551,8 @@ async function runOnce({
       if (value && !value.ok) {
         if (value.deltasEmitted === undefined) value.deltasEmitted = sawDelta
         if (value.promptSent === undefined) value.promptSent = promptSent
+        // 1.3.4：坏帧计数随失败结果交给上层（诊断用；成功回合不掺无关字段）
+        if (unparsedFrames > 0 && value.unparsedFrames === undefined) value.unparsedFrames = unparsedFrames
       }
       // 1.2.1：prompt 已发出后 aborted/timeout → 服务端回合可能还在跑，记冷却让调度避开这个 app；
       // busy（回合锁被别人占着）记短冷却；成功一轮说明回合已结束，立即解除冷却。
@@ -624,11 +642,10 @@ async function runOnce({
       turnText = ""
       sawDelta = false
       // 1.3.2（P1）：帧状态必须随每次 prompt 重置。busy 重发 / 会话重连时 turnStarted 与 textBlockOpen
-      // 仍是上一轮的 true，deltaText 里还留着上一轮正文——新一轮 message_start 之前到达的 delta 会被
-      // 当成本轮内容累计进兜底文本，用户看到「上一轮的回答 + 这一轮」粘在一起。
+      // 仍是上一轮的 true，新一轮 message_start 之前到达的 delta 会被当成本轮内容累计进兜底文本，
+      // 用户看到「上一轮的回答 + 这一轮」粘在一起。
       turnStarted = false
       textBlockOpen = false
-      deltaText = ""
       if (settleTimer) {
         clearTimeout(settleTimer)
         settleTimer = null
@@ -691,7 +708,6 @@ async function runOnce({
         if (inner?.type === "message_start") {
           turnStarted = true
           textBlockOpen = false
-          deltaText = ""
           // sawDelta/turnText 是回合级状态：多文本消息回合不重置（否则兜底补发重复吐字、deltasEmitted 误判）。
           return
         }
@@ -707,7 +723,6 @@ async function runOnce({
           const chunk = str(inner.delta.text)
           if (chunk && turnStarted && textBlockOpen) {
             sawDelta = true
-            deltaText += chunk
             turnText += chunk
             disarmFirstByte() // 首字节已到：换成空闲看门狗
             armIdle() // H4：真实 delta 才续期（keepalive/pong 不续）
@@ -832,22 +847,69 @@ async function runOnce({
       // pong / history_start / history_user / history_end / done：忽略。done 不是本轮结束标志。
     }
 
+    function parseFrame(raw) {
+      let frame = null
+      try {
+        frame = JSON.parse(raw)
+      } catch {
+        unparsedFrames += 1
+        return
+      }
+      handleFrame(frame)
+    }
+
     function attachHandlers() {
       ws.onmessage = (event) => {
-        let frame = null
-        try {
-          const raw = typeof event?.data === "string" ? event.data : String(event?.data ?? "")
-          frame = JSON.parse(raw)
-        } catch {
+        const data = event?.data
+        if (typeof data === "string") {
+          parseFrame(data)
           return
         }
-        handleFrame(frame)
+        // 1.3.4：二进制帧按 UTF-8 JSON 试解。旧写法 String(data) 把 Blob/ArrayBuffer 变成
+        // "[object Blob]" 再静默丢弃——上游若以二进制发 JSON，表现为「永远没有输出」。
+        if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+          try {
+            parseFrame(new TextDecoder().decode(data))
+          } catch {
+            unparsedFrames += 1
+          }
+          return
+        }
+        if (data && typeof data.text === "function") {
+          data.text().then(
+            (text) => {
+              if (!settled) parseFrame(text)
+            },
+            () => {
+              unparsedFrames += 1
+            }
+          )
+          return
+        }
+        if (data !== undefined && data !== null) unparsedFrames += 1
       }
       ws.onerror = (event) => {
-        finish({ ok: false, error: `WebSocket 错误：${str(event?.message, "连接失败")}`, reason: "network" })
+        // 1.3.4：error 先于 close（规范 fail 算法）且不带 code。旧写法在这里立刻收口，
+        // 把随后 close 的 1002/DEPLOY_ERROR 真因压成「连接失败」——部署等待重试的判据
+        // /DEPLOY_ERROR|code 1002/ 永远匹配不上，新建 app 直接红 ✗ 而不是等容器就绪。
+        // 现在只记原因 + 150ms 宽限，让 close 带 code/reason 收口；close 不来才用通用错误。
+        lastErrorMessage = str(event?.message, "") || lastErrorMessage
+        if (errorGraceTimer || settled) return
+        errorGraceTimer = setTimeout(() => {
+          errorGraceTimer = null
+          finish({ ok: false, error: `WebSocket 错误：${lastErrorMessage || "连接失败"}`, reason: "network" })
+        }, 150)
+        if (errorGraceTimer.unref) errorGraceTimer.unref()
       }
       ws.onclose = (event) => {
-        finish({ ok: false, error: `连接已关闭（code ${num(event?.code, 0)}）`, reason: "closed" })
+        if (errorGraceTimer) {
+          clearTimeout(errorGraceTimer)
+          errorGraceTimer = null
+        }
+        const code = num(event?.code, 0)
+        const reason = str(event?.reason, "")
+        const detail = reason ? `: ${reason}` : lastErrorMessage ? `: ${lastErrorMessage}` : ""
+        finish({ ok: false, error: `连接已关闭（code ${code}${detail}）`, reason: "closed" })
       }
     }
 
@@ -999,8 +1061,7 @@ export async function codingChat({
   firstByteMs,
   busyWaitMs,
   gateWaitMs,
-  // 1.3.2：app 部署等待要能透传（llm 会把它压到宿主 55s 预算内），否则 codingChat 内部的重试
-  // 一律按默认 150s 判定「还要不要等」，外层被取消后里层还在重连。
+  // 1.3.2：app 部署等待要能透传；1.3.4 起不再依赖调用方自己夹预算 —— 见下方 budgetMs。
   deployWaitMs,
   onDelta,
   onPromptSent,
@@ -1010,6 +1071,17 @@ export async function codingChat({
 } = {}) {
   let appMeta = meta
   const key = accountKeyOf(token)
+  // 1.3.4：timeoutMs 从「单次 runOnce 硬上限」升级为**整条 codingChat 的总预算**（网关侧本来就是总超时）。
+  // 旧写法里 meta 拉取、闸门排队 120s、部署等待 150s、单轮执行 180s 各自独立计时，串起来可达数分钟，
+  // 而宿主/网关只给几十秒~180s：外层已经 504 取消，里层还在排队重连、甚至替已取消的请求发 prompt（白扣额度）。
+  // 现在统一算一次剩余预算，闸门排队、部署等待、单轮执行、busy 排队一律夹到剩余时间内，耗尽立即如实返回。
+  const budgetMs = numMs(timeoutMs, 180_000)
+  const startedAt = Date.now()
+  const remaining = () => Math.max(0, budgetMs - (Date.now() - startedAt))
+  const perCallTimeout = () => Math.max(1_000, Math.min(numMs(timeoutMs, 180_000), remaining()))
+  const gateBudget = () => Math.min(numMs(gateWaitMs, 120_000), remaining())
+  const deployBudget = () => Math.min(numMs(deployWaitMs, 150_000), remaining())
+  const busyBudget = () => Math.min(numMs(busyWaitMs, BUSY_WAIT_CAP_MS), remaining())
   if (!appMeta || !str(appMeta.app_id)) {
     const hit = metaCache.get(key)
     if (hit && Date.now() - hit.at < META_TTL_MS) {
@@ -1072,11 +1144,17 @@ export async function codingChat({
   // 1.3.3：排队期间客户端可能已经取消（流式取消很常见）。不接取消 = 请求白挂到闸门 120s 到期，
   // 更糟的是闸门轮到自己后还会替一个已取消的请求发 prompt（白扣额度）。
   if (signal?.aborted) return { ok: false, error: "已取消", reason: "aborted" }
-  const acquired = await acquireFreeGate(gateKey, numMs(gateWaitMs, 120_000), signal)
+  // 1.3.4：总预算在排队前就耗尽（meta 拉取/建池吃掉）→ 如实超时，不再白排 120s 闸门。
+  if (remaining() <= 0) {
+    return { ok: false, error: `免费通道总预算（${Math.round(budgetMs / 1000)} 秒）在排队前已耗尽`, reason: "timeout" }
+  }
+  const acquired = await acquireFreeGate(gateKey, gateBudget(), signal)
   if (!acquired) {
     return signal?.aborted
       ? { ok: false, error: "已取消", reason: "aborted" }
-      : { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
+      : remaining() <= 0
+        ? { ok: false, error: `免费通道总预算（${Math.round(budgetMs / 1000)} 秒）已耗尽：等不到项目空闲`, reason: "timeout" }
+        : { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
   }
   heldGateKey = gateKey
   try {
@@ -1089,11 +1167,11 @@ export async function codingChat({
       // 1.3.3：连接池在过去是死代码——只有测试传 reuse，生产入口从不传，于是每轮都重新
       // TLS + init_root + new_session（注释宣称省下的那 3-5 秒从未省下）。
       reuse: true,
-      timeoutMs,
+      timeoutMs: perCallTimeout(),
       idleTimeoutMs,
       firstByteMs,
-      busyWaitMs,
-      deployWaitMs,
+      busyWaitMs: busyBudget(),
+      deployWaitMs: deployBudget(),
       onDelta,
       onPromptSent,
       onUpstreamError,
@@ -1129,7 +1207,7 @@ export async function codingChat({
         releaseFreeGate(heldGateKey)
         heldGateKey = null
         gateKey = `${str(fresh.meta.app_id)}:${key}`
-        const reacquired = await acquireFreeGate(gateKey, numMs(gateWaitMs, 120_000))
+        const reacquired = await acquireFreeGate(gateKey, gateBudget())
         if (!reacquired) {
           result = { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
         } else {
@@ -1143,11 +1221,11 @@ export async function codingChat({
             text: prompt,
             providerId,
             signal,
-            timeoutMs,
+            timeoutMs: perCallTimeout(),
             idleTimeoutMs,
             firstByteMs,
-            busyWaitMs,
-            deployWaitMs,
+            busyWaitMs: busyBudget(),
+            deployWaitMs: deployBudget(),
             onDelta,
             onPromptSent,
             onUpstreamError,
@@ -1170,7 +1248,11 @@ export async function codingChat({
       providerId;
       attempt += 1
     ) {
-      if (attempt > 0) await sleep(3000)
+      // 1.3.4：每轮都吃 3s 退避 + 一次执行，总预算管住这条循环（否则 3 次重试能把 180s 预算拖穿）。
+      if (attempt > 0) {
+        if (remaining() <= 1_000) break
+        await sleep(Math.min(3_000, remaining()))
+      }
       const act = await switchCodingModel({ token, appId: appMeta.app_id, providerId, llmTest: true, fetchImpl, signal })
       if (!act.ok) break
       result = await runCodingPrompt({
@@ -1179,11 +1261,11 @@ export async function codingChat({
         text: prompt,
         providerId,
         signal,
-        timeoutMs,
+        timeoutMs: perCallTimeout(),
         idleTimeoutMs,
         firstByteMs,
-        busyWaitMs,
-        deployWaitMs,
+        busyWaitMs: busyBudget(),
+        deployWaitMs: deployBudget(),
         onDelta,
         onPromptSent,
         onUpstreamError,

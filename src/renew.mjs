@@ -257,6 +257,28 @@ export async function seedRefreshToken(
   return renewed.accessToken
 }
 
+// 1.3.4：保活失败原来是两处裸 catch 全静默——令牌过期后表现成「突然未登录」，
+// 日志里一点线索都没有（1.3.2 的续期契约注释也提到过这个盲区）。定时器不能抛（会崩宿主），
+// 但按「目录 + 账号 + 错误文本」限流告警：同一原因 1 小时内只说一次，测试进程不刷。
+const warnedRenew = (globalThis.__magpieVibexRenewWarned ??= new Map())
+
+function redactRenewError(error) {
+  const raw = String(error?.message ?? error ?? "未知错误")
+  // 错误文本里可能带整段 URL/响应体，把长令牌片段抹掉再进日志
+  return raw.replace(/[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}/gu, "<token>").slice(0, 300)
+}
+
+function warnRenew(directory, accountKey, error) {
+  if (process.env.NODE_TEST_CONTEXT) return
+  const key = `${str(directory)}|${str(accountKey)}`
+  const message = redactRenewError(error)
+  const last = warnedRenew.get(key)
+  if (last && last.message === message && Date.now() - last.at < 3_600_000) return
+  warnedRenew.set(key, { message, at: Date.now() })
+  while (warnedRenew.size > 32) warnedRenew.delete(warnedRenew.keys().next().value)
+  process.emitWarning?.(`VibeX 令牌保活失败（${str(accountKey) || "默认账号"}）：${message}`, { code: "VIBEX_RENEW_FAIL" })
+}
+
 /**
  * 保活定时器：按 directory 各装一份（多账号/多目录互不串），每 intervalMs 巡检该目录当前账号，
  * access 剩 < aheadMs 就服务端续。unref 不拖住宿主退出；装载即先跑一次。
@@ -305,12 +327,14 @@ export function startKeepalive({
             fetchImpl,
             aheadMs
           })
-        } catch {
-          // 单个账号失败不影响其他账号
+        } catch (error) {
+          // 单个账号失败不影响其他账号（1.3.4：至少留一条限流告警）
+          warnRenew(directory, accountKey, error)
         }
       }
-    } catch {
-      // 保活失败静默：下次巡检或请求路径再续
+    } catch (error) {
+      // 保活失败静默不致命：下次巡检或请求路径再续；但要留线索
+      warnRenew(directory, "", error)
     }
   }
   const timer = setInterval(tick, intervalMs)

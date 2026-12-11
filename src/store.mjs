@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { PROVIDER } from "./context.mjs"
 import { isJwt } from "./auth.mjs"
 import { readJsonCached } from "./json-cache.mjs"
-import { readSession } from "./session.mjs"
+import { listSessionFingerprints, readSession, removeSession, writeSession } from "./session.mjs"
 
 // 和 magpie 自己的凭据库对齐：Linux/mac 走 XDG_CONFIG_HOME，Windows 走 %USERPROFILE%\.config。
 export const CONFIG_HOME = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
@@ -71,18 +71,55 @@ export function credentialFingerprint({ webToken, apiKey, userId } = {}) {
 /**
  * 按账号读会话（C3）：只认本账号指纹的分文件；分文件不存在时才考虑旧全局文件，
  * 且仅当 userId 一致或凭据指纹一致才收养（升级迁移），绝不把别的账号的会话拿过来。
+ *
+ * 1.3.4：再加一层「指纹漂移认领」。指纹来自 `credentialFingerprint()`，它优先用
+ * `metadata.userId`，缺失时退化成凭据哈希——而宿主那边 userId 是会变的输入
+ * （`accounts import` 少带字段、GUI 编辑 metadata、插件升级前后的老写法）。
+ * 一旦 userId 在某次读取里缺席，同一账号的会话就换了名字，表现为「登录过却未登录」，
+ * 续期时还会重铸一枚 refresh_token（48h 窗口清零、旧文件变孤儿）。
+ * 所以按「会话里记的 userId」→「会话里记的凭据本体」两级比对认领，认出来就迁到
+ * 当前指纹名下并清掉旧文件；两级都对不上就不认（宁可重登，也不跨账号串号）。
  */
 export function accountSession(directory, credential = {}) {
-  const fp = credentialFingerprint(credential)
+  let fp = credentialFingerprint(credential)
   if (!fp) return { fingerprint: "", session: readSession(directory) }
+  const empty = (s) => !s || (!s.webToken && !s.apiKey && !s.userId && !s.refreshToken)
   let session = readSession(directory, fp)
-  if (!session.webToken && !session.apiKey && !session.userId) {
+  const userId = String(credential.userId ?? "")
+  const webToken = String(credential.webToken ?? "").trim()
+  const apiKey = String(credential.apiKey ?? "").trim()
+  if (empty(session)) {
+    // 旧全局文件（无指纹）也一样：userId 或凭据本体对得上才认
     const legacy = readSession(directory)
     const legacyUserId = String(legacy.userId ?? "")
-    const userId = String(credential.userId ?? "")
-    const legacyFp = credentialFingerprint({ webToken: legacy.webToken, apiKey: legacy.apiKey })
-    if ((legacyUserId && userId && legacyUserId === userId) || (legacyFp && legacyFp === fp)) {
-      session = legacy
+    const sameUser = Boolean(legacyUserId && userId && legacyUserId === userId)
+    const sameToken = Boolean(
+      (webToken && String(legacy.webToken ?? "").trim() === webToken) ||
+        (apiKey && String(legacy.apiKey ?? "").trim() === apiKey)
+    )
+    if (!empty(legacy) && (sameUser || sameToken)) session = legacy
+  }
+  if (empty(session)) {
+    for (const other of listSessionFingerprints(directory)) {
+      if (other === fp) continue
+      const candidate = readSession(directory, other)
+      if (empty(candidate)) continue
+      const candidateUserId = String(candidate.userId ?? "")
+      const sameUser = Boolean(candidateUserId && userId && candidateUserId === userId)
+      // 凭据本体相同 = 就是这枚令牌/这把 key 的会话（轮换后对不上，所以只当第二证据）
+      const sameToken = Boolean(
+        (webToken && String(candidate.webToken ?? "").trim() === webToken) ||
+          (apiKey && String(candidate.apiKey ?? "").trim() === apiKey)
+      )
+      if (!sameUser && !sameToken) continue
+      session = candidate
+      // sameUser 时当前指纹已是对的；sameToken 时用会话里的 userId 把指纹钉正（比哈希稳，令牌轮换后也不变）
+      const pinned = sameUser ? fp : credentialFingerprint({ userId: candidateUserId, webToken: candidate.webToken, apiKey: candidate.apiKey })
+      if (pinned && pinned !== other && writeSession(directory, candidate, pinned).ok) {
+        removeSession(directory, other)
+        fp = pinned
+      }
+      break
     }
   }
   return { fingerprint: fp, session }
