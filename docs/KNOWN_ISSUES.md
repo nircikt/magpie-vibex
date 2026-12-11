@@ -1,4 +1,4 @@
-# KNOWN_ISSUES — magpie-vibex 已知限制（1.2.1）
+# KNOWN_ISSUES — magpie-vibex 已知限制（1.2.2）
 
 如实记录，按影响排序。每条注明验证方式与绕行办法。
 
@@ -190,3 +190,32 @@ Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
 
 ### 注意
 冷容器（`not_created`）部署窗口仍可能让个别请求慢（⑮ 的 8s/150s 退避覆盖）；这是上游容器就绪延迟，与回合锁悬挂是两回事。账号常驻 5 个热 app 后正常对话不受影响。
+
+## ⑳ 第二轮全面自检：tools 功能面缺陷（1.2.2 已修 P0/P1/P2/P3，余量留档）
+
+### 现象与修复（1.2.2）
+- **P0 凭据泄漏**：`needToken` 未登录分支把完整凭据对象（明文 `apiKey`/`webToken`）塞进 14 个 `clientFor` 工具的 `account` 返回体 → 进模型上下文。修：只回白名单身份字段。回归 `round4-fixes` P0。
+- **P1 api_key 写盘假成功**：`create`/`reset` 不检查 `writeSession` 返回值，写盘失败仍 `ok:true`，一次性 key 丢失（reset 旧 key 已废更重）。修：检查返回值，失败如实 `ok:false`。回归 P1（失败+对照）。
+- **P1 publish 吞鉴权**：静态策略/URL 能力/就绪度 `reason:"auth"` 被吞成 `ok:true`，包装层见 `ok:true` 放行 → 412 轮换后永不刷新。修：鉴权失败 `fail()` 触发刷新重跑。回归 P1（静态+就绪度）。
+- **P2 刷新+重跑超预算**：刷新按剩余预算收紧验真超时、重跑按 `remaining` 钳制 `budgetMs`。
+- **P2 generate 大结果**：`results`/`raw` 经 `capPayload` 截断（8k/2k），status/taskId 缺失补根因。回归 P2。
+- **P2 favorites 默认写**：传 appId 不传 action 默认 `add`（写）→ 改默认 `list`，未知 action 显式报错。回归 P2。
+- **P3 412 误判**：`isAuthFailure` 的 412 锚定码前缀 `412:`，不命中 app-412/1412。回归 P3。
+- **P3 凭据分类分歧**：`store.readCredential` 改用 `auth.isJwt` 单一判据。
+
+### 留档未改（有意设计或低危）
+- **P2 fetchCatalog 共享 inflight 绑首个调用方 signal**：一人取消全体降级兜底表（`FELL_BACK`）。宿主 55s abort + 30s 失败短缓存兜底，且 `toolModels` 未标降级。后续可改为内部超时不绑调用方 signal（参照 gallery raceSignal 隔离）。
+- **P3 gallery 共享缓存用首调用方 token**：广场是公开数据、trimmed 无账号私有字段、auth 失败不落缓存，跨账号共享可接受。
+- **P3 部分工具非鉴权降级 ok:true+null 无 degraded 标记**：account/stats/activities/app_detail 的 `codingUsage7d:null` 等模型无法区分「没数据」与「查失败」。后续可附 `degraded:[...]`。
+- **P3 pickBrowserToken 同步全量扫 leveldb**：不可中断、阻塞事件循环；刷新路径每次全量扫。后续可限量/缓存 mtime。
+- **P3 错误约定**：全插件失败统一 `{ok:false,error}` 而非 throw；纯参数校验错不带 status。语义明确，记风格偏离。
+
+### 复发检测
+```powershell
+$node="D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe"
+Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
+& $node --test tests/round4-fixes.test.mjs   # 9 项应绿
+```
+
+### 活体自检注记（2026-12-11 14:49）
+本轮活体复测时存储的网页令牌已过期（exp 06:37Z，复测 06:49Z），本机浏览器无 RunningHub 登录态可供刷新 → 免费通道如实 401 `TOKEN_INVALID`（直接调 loader 流式/非流式均 401，证明插件不假 ✓）；付费网关 API Key 仍有效但余额空 → 429 文案命中 creditWords/brokeWords。这是凭据过期环境态，非代码缺陷；需在浏览器重新登录 VibeX 刷新令牌后免费通道恢复。

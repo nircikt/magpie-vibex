@@ -3,6 +3,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 import { PROVIDER } from "./context.mjs"
+import { isJwt } from "./auth.mjs"
 import { readJsonCached } from "./json-cache.mjs"
 import { readSession } from "./session.mjs"
 
@@ -37,10 +38,11 @@ export function readCredential(auth) {
   // 契约 B3：key 优先（续期写回顶层 key 后，旧 access 不得压掉新值）；与 llm.mjs 读取器同序。
   const top = String(auth?.key ?? auth?.access ?? "").trim()
   const webToken = String(metadata.vibexToken ?? "").trim()
-  const isJwt = /^eyJ[A-Za-z0-9_-]{8,}\./u.test(top)
+  // P3：与 auth.mjs/llm.mjs 用同一个 isJwt 判据（三段各 ≥8 字符），消除「store 认 web、loader 认 apiKey」的分类分歧。
+  const isWeb = isJwt(top)
   return {
-    webToken: webToken || (isJwt ? top : ""),
-    apiKey: isJwt ? "" : top,
+    webToken: webToken || (isWeb ? top : ""),
+    apiKey: isWeb ? "" : top,
     userId: String(metadata.userId ?? "").trim(),
     name: String(metadata.displayName ?? metadata.name ?? "").trim(),
     plan: String(metadata.plan ?? "").trim(),

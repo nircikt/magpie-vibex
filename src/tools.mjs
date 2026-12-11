@@ -1,6 +1,6 @@
 import { API_KEY_PAGE, BALANCE_HINT, DEFAULT_REGION, LLM_REGIONS, OPENAPI, VIBEX_HOME } from "./context.mjs"
 import { verifyWebToken } from "./auth.mjs"
-import { request, str, num } from "./http.mjs"
+import { request, str, num, numMs } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { fetchCatalog } from "./llm.mjs"
 import { apiKeyStatus, resetOpenapiKey, resolveChatKey } from "./rh-key.mjs"
@@ -26,6 +26,16 @@ function optNum(value) {
   if (value === undefined || value === null) return undefined
   const parsed = num(value, Number.NaN)
   return Number.isFinite(parsed) ? parsed : undefined
+}
+
+// P2：generate 的 results/raw 可能是 base64 图像/音频或大数组，整块进模型上下文会爆。
+// 超过上限就截断成预览 + 大小标记，绝不原样透出大字节。
+function capPayload(value, maxChars = 8_000) {
+  if (value === null || value === undefined) return value
+  let text
+  try { text = JSON.stringify(value) } catch { return { error: "结果无法序列化" } }
+  if (text.length <= maxChars) return value
+  return { truncated: true, size: text.length, preview: text.slice(0, maxChars), hint: "结果过大已截断；完整结果请到 RunningHub 控制台查看。" }
 }
 
 function trimmed(item) {
@@ -107,7 +117,7 @@ export function clearGalleryCache() {
 export async function refreshWebToken(ctx = {}) {
   const picked = pickBrowserToken(ctx.roots ? { roots: ctx.roots } : {})
   if (!picked?.token) return { ok: false, error: "本机浏览器里没有可用的 RunningHub 登录态" }
-  const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal })
+  const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: numMs(ctx.timeoutMs, 15_000) })
   if (!verified.ok) return { ok: false, reason: verified.reason, error: verified.error }
   // C3：写进该账号自己的分会话（无账号作用域时 fp="" 走旧全局文件），不污染别的账号
   const credential = currentCredential(ctx.directory, ctx.accountKey)
@@ -119,7 +129,7 @@ export async function refreshWebToken(ctx = {}) {
   if (fp && (!expected || !got || expected !== got)) {
     return { ok: false, reason: "auth", error: "本机浏览器登录态与当前账号不一致，已拒绝刷新（避免串号烧错账号额度）" }
   }
-  writeSession(
+  const saved = writeSession(
     ctx.directory,
     {
       webToken: picked.token,
@@ -129,6 +139,7 @@ export async function refreshWebToken(ctx = {}) {
     },
     fp
   )
+  if (!saved?.ok) return { ok: false, error: `刷新令牌写盘失败：${saved?.error ?? "未知错误"}` }
   return { ok: true, token: picked.token, verified }
 }
 
@@ -137,12 +148,20 @@ function isAuthFailure(result) {
   if (result.reason === "auth") return true
   // M7：只认确切的鉴权业务码（旧正则里的“已过期”会把 "model requires premium token expired"
   // 这类模型级错误误判成登录失效，触发无意义刷新+重跑）
-  return /TOKEN_INVALID|TOKEN_MISSION|412/u.test(str(result.error))
+  // P3：412 只认「码前缀」形态（412 后紧跟冒号，如 "412: TOKEN_INVALID"），避免命中 appId/计数里的 "412"（app-412、1412）。
+  return /TOKEN_INVALID|TOKEN_MISSION/u.test(str(result.error)) || /(?:^|[^\d])412\s*:/u.test(str(result.error))
 }
 
 function needToken(ctx = {}, accountKey) {
   const credential = currentCredential(ctx.directory, accountKey)
-  if (!credential?.webToken) return { error: { ...NOT_LOGGED_IN, account: credential ?? null } }
+  if (!credential?.webToken) {
+    // P0：未登录分支绝不把完整凭据对象塞进返回体——apiKey/webToken 是明文密钥，进模型上下文即泄漏。
+    // 只回白名单身份字段（账号键/用户 id/昵称/套餐/对话就绪），供模型判断该登录哪个账号。
+    const account = credential
+      ? { accountKey: credential.accountKey, userId: credential.userId, name: credential.name, plan: credential.plan, chatReady: credential.chatReady }
+      : null
+    return { error: { ...NOT_LOGGED_IN, account } }
+  }
   return { credential }
 }
 
@@ -287,14 +306,22 @@ async function toolApiKey(ctx, args = {}) {
           : {})
       }
     }
-    writeSession(ctx?.directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp)
+    const saved = writeSession(ctx?.directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp)
+    if (!saved?.ok) {
+      // P1：完整 key 上游只回一次，写盘失败必须如实报错（否则 ok:true 假成功 → key 永久丢失）。
+      return { ok: false, error: `API Key 已创建但写盘失败：${saved?.error ?? "未知错误"}。请用 action=reset + confirm:true 重新生成并保存。`, keyPreview: keyPreview(resolved.key) }
+    }
     return { ok: true, created: true, keyPreview: keyPreview(resolved.key), hint: "对话已可用" }
   }
   if (action === "reset") {
     if (args.confirm !== true) return { ok: false, error: "重置会让旧 API Key 立即失效", needConfirm: true }
     const reset = await resetOpenapiKey(credential.webToken, opts)
     if (!reset.ok) return { ok: false, error: reset.error, status: reset.status }
-    writeSession(ctx?.directory, { apiKey: reset.key, chatKeySource: "auto:reset" }, fp)
+    const saved = writeSession(ctx?.directory, { apiKey: reset.key, chatKeySource: "auto:reset" }, fp)
+    if (!saved?.ok) {
+      // P1：旧 key 已在上游立即失效，新 key 没落盘 = 凭据净丢失，绝不能报 ok:true「对话已可用」。
+      return { ok: false, error: `旧 API Key 已失效，但新 key 写盘失败：${saved?.error ?? "未知错误"}。请立即再用 action=reset + confirm:true 重新生成。`, keyPreview: keyPreview(reset.key) }
+    }
     return { ok: true, reset: true, keyPreview: keyPreview(reset.key), hint: "对话已可用（旧 key 已失效）" }
   }
   return { ok: false, error: `不支持的 action: ${action}（status | create | reset）` }
@@ -593,6 +620,9 @@ async function toolPublish(ctx, args = {}) {
     ])
     policy = policyResult.ok ? policyResult.data : null
     urlCapability = urlResult.ok ? urlResult.data : null
+    // P1：鉴权失败绝不吞成 ok:true（否则包装层 isAuthFailure 见 ok:true 放行，412 轮换后永不刷新自愈）。
+    if (!policyResult.ok && policyResult.reason === "auth") return fail(policyResult)
+    if (!urlResult.ok && urlResult.reason === "auth") return fail(urlResult)
     if (policyResult.ok && urlResult.ok) publishStatics.set(fp, { at: Date.now(), policy, urlCapability })
     if (!policyResult.ok && policyResult.reason === "timeout" && !appId) {
       return { ok: false, timed_out: true, error: policyResult.error, policy, urlCapability }
@@ -636,6 +666,10 @@ async function toolPublish(ctx, args = {}) {
   if (!readiness.ok && readiness.reason === "timeout") {
     // 超时不再 ok:true 内嵌 error：如实 ok:false + timed_out，附已拿到的部分数据
     return { ok: false, timed_out: true, ...partial, error: readiness.error }
+  }
+  // P1：就绪度鉴权失败同样如实 ok:false + reason:auth，触发包装层刷新重跑（不吞成 ok:true）。
+  if (!readiness.ok && readiness.reason === "auth") {
+    return { ...fail(readiness), ...partial }
   }
   return {
     ok: true,
@@ -731,7 +765,11 @@ async function toolFavorites(ctx, args = {}) {
   const { client, error } = clientFor(ctx, args)
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
-  const action = str(args.action || (appId ? "add" : "list")).toLowerCase()
+  // P2：默认 action 与 schema 描述一致（默认 list）——旧版传 appId 不传 action 会静默触发 add 写操作。
+  const action = str(args.action || "list").toLowerCase()
+  if (action !== "list" && action !== "add" && action !== "remove") {
+    return { ok: false, error: `不支持的 action: ${action}（list | add | remove）` }
+  }
   if (action === "add" || action === "remove") {
     if (!appId) return { ok: false, error: "收藏/取消收藏需要 appId" }
     const result = action === "add" ? await client.favorite(appId) : await client.unfavorite(appId)
@@ -849,8 +887,9 @@ async function toolGenerate(ctx, args = {}) {
       taskId,
       status: status || "unknown",
       done: ["SUCCESS", "FAILED", "CANCEL"].includes(status),
-      results: result.json?.results ?? result.json?.data ?? null,
-      raw: status === "FAILED" ? result.json : undefined
+      results: capPayload(result.json?.results ?? result.json?.data ?? null),
+      raw: status === "FAILED" ? capPayload(result.json, 2_000) : undefined,
+      ...(status ? {} : { error: "上游未返回任务状态（status 缺失），请稍后重试 query 或核对 taskId。" })
     }
   }
   const endpoint = str(args.endpoint).trim()
@@ -896,7 +935,8 @@ async function toolGenerate(ctx, args = {}) {
     taskId: taskId || undefined,
     status: str(result.json?.status) || "submitted",
     next: taskId ? "用 action=query + taskId 轮询（建议 5 秒一次，别超过 30 分钟）" : undefined,
-    raw: taskId ? undefined : result.json
+    raw: taskId ? undefined : capPayload(result.json, 2_000),
+    ...(taskId ? {} : { error: "上游未返回 taskId，提交可能未成功；请核对 endpoint 与 input 后重试。" })
   }
 }
 
@@ -1184,7 +1224,10 @@ export function buildTools(ctx = {}) {
         // RH 令牌按 epoch 轮换：先从本机浏览器就地刷新一次，成功才重跑（只重试一次）
         const accountKey = str(args.account_key).trim() || undefined
         const doRefresh = typeof merged.refreshWebToken === "function" ? merged.refreshWebToken : refreshWebToken
-        const refreshed = await doRefresh({ ...merged, accountKey })
+        // P2：刷新本身也吃总预算——按剩余时间收紧验真超时，避免「刷新 30s + 重跑 30s」超宿主 55s 硬限。
+        const beforeRefresh = budgetMs - (Date.now() - startedAt)
+        const refreshTimeout = Math.max(3_000, Math.min(15_000, beforeRefresh - 5_000))
+        const refreshed = await doRefresh({ ...merged, accountKey, timeoutMs: refreshTimeout })
         if (!refreshed?.ok) return result
         // 预算钳制：刷新耗掉的时间算进总预算，剩余不够一次有意义的请求（5s）就不再重跑
         const remaining = budgetMs - (Date.now() - startedAt)
@@ -1197,7 +1240,8 @@ export function buildTools(ctx = {}) {
               .join(" ")
           }
         }
-        const second = await definition.execute(merged, args)
+        // P2：重跑按剩余预算收紧（预算感知工具如 publish 据此钳制各轮超时），不再用满默认 30–40s。
+        const second = await definition.execute({ ...merged, budgetMs: remaining }, args)
         if (second?.ok === false) {
           return {
             ...second,

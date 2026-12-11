@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## 1.2.2 — 2026-12-11
+
+全面自检（第二轮，覆盖 tools 功能面 + 凭据/额度/传输层）后的缺陷修复版。129/129 单测绿 + `scripts/check.mjs` 完全离线通过。本轮重点是一个 P0 凭据泄漏与两个 P1 数据丢失/静默失效。
+
+- **修 P0 凭据泄漏（needToken）**：14 个 `clientFor` 工具的「未登录」分支旧版把 `currentCredential()` 完整对象（含明文 `apiKey`/`webToken`）塞进 `account` 返回体，直接进模型上下文。改为只回白名单身份字段（`accountKey/userId/name/plan/chatReady`），密钥绝不外露。
+- **修 P1 api_key 写盘假成功**：`create`/`reset` 旧版不检查 `writeSession` 返回值——完整 key 上游只回一次，写盘失败仍报 `ok:true`「对话已可用」，key 永久丢失（reset 更重：旧 key 已废、新 key 没存）。改为写盘失败如实 `ok:false` + 重试指引；`refreshWebToken` 写盘同样检查。
+- **修 P1 publish 吞鉴权失败**：静态策略/URL 能力/就绪度的 `reason:"auth"` 旧版被吞成 `ok:true` 内嵌 null/error，包装层 `isAuthFailure` 见 `ok:true` 放行，412 令牌轮换后永不刷新自愈。改为鉴权失败如实 `fail()`（`ok:false`+`reason:auth`），触发刷新重跑。
+- **修 P2 刷新+重跑超预算**：包装层刷新按剩余预算收紧验真超时，重跑按 `remaining` 钳制 `budgetMs`，不再「刷新 30s + 重跑 30s」超宿主 55s 硬限。
+- **修 P2 generate 大结果不设防**：`query` 的 `results`/`raw` 与 `submit` 的 `raw` 经 `capPayload` 截断（默认 8k/2k 字符），base64 图像/音频不整块进上下文；status/taskId 缺失补一句话根因。
+- **修 P2 favorites 默认写**：传 `appId` 不传 `action` 旧版默认 `add`（PUT 写），与 schema「默认 list」不符；改为默认 `list`，未知 action 显式报错。
+- **修 P3 412 误判**：`isAuthFailure` 的 `412` 锚定为码前缀（`412:`），不再命中 appId/计数里的 "412"（app-412、1412）触发无意义刷新。
+- **修 P3 凭据分类分歧**：`store.readCredential` 改用 `auth.mjs` 同一个 `isJwt`（三段各 ≥8 字符），消除「store 认 web、loader 认 apiKey」的分类不一致。
+
+**测试**：120 → 129（新增 round4-fixes 共 9：P0 泄漏 / P1 写盘失败+对照 / P1 publish 静态+就绪度鉴权 / P2 favorites 默认 list+未知 action / P2 generate 截断 / P3 412 锚定）。
+
+**留档未改（有意设计或低危，见 KNOWN_ISSUES ⑳）**：`fetchCatalog` 共享 inflight 绑首个调用方 signal（P2，宿主 55s abort + 30s 失败短缓存兜底）；gallery 共享缓存用首调用方 token（公开数据、auth 失败不落缓存）；部分工具非鉴权降级 `ok:true`+null 无 `degraded` 标记；`pickBrowserToken` 同步全量扫 leveldb。
+
 ## 1.2.1 — 2026-12-11
 
 1.2.0 留档项收尾版（取消后悬挂 / SSE 跨块 / 登录备份目录），120/120 单测绿 + `scripts/check.mjs` 完全离线通过 + 网关取消竞态活体复测（3 轮取消后下一请求全 200、零 90s 悬挂、零跨回合污染）。
