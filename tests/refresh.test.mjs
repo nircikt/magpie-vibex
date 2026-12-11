@@ -189,12 +189,21 @@ test("refreshWebToken：roots 注入假 leveldb + mock 验真 → 写 session", 
   }
 })
 
-test("refreshWebToken：本机没有登录态时给出明确错误", async () => {
+test("refreshWebToken：本机没有登录态时给出明确错误（且不做无意义的服务端续期）", async () => {
   const dir = tempDir()
   try {
-    const result = await refreshWebToken({ roots: [["Chrome", join(dir, "nothing")]] })
+    let called = 0
+    const result = await refreshWebToken({
+      directory: dir,
+      roots: [["Chrome", join(dir, "nothing")]],
+      fetchImpl: async () => {
+        called += 1
+        throw new Error("无可用令牌时不该打网络")
+      }
+    })
     assert.equal(result.ok, false)
     assert.match(result.error, /本机浏览器/u)
+    assert.equal(called, 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

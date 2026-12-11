@@ -54,6 +54,9 @@
 - **根因**：JWT 载荷带 `epoch` 字段，服务端按账号最新 epoch 校验；浏览器会话刷新触发轮换，旧 epoch 的令牌副本即被拒。
 - **修复**：插件 1.1.0 起，站点工具遇 412 自动从本机浏览器 Local Storage 读最新 www 域 `Rh-Accesstoken` 并重试一次（非破坏，不改 magpie 账号库）。
 - **绕行**：重新粘贴最新令牌；或让本机浏览器保持 RunningHub 登录态（插件可自动取到最新令牌）。
+- **服务端续期（1.3.0 起）**：`POST https://www.runninghub.cn/uc/token/refresh`（vibex 域等价）**只认 `Authorization: Bearer <seed>`**，返回 `{data:{access_token, refresh_token, expire_in}}`（实测 access +24h、refresh +48h）；**body / `grant_type` / `rh-client-type` / GET-vs-POST 都不参与鉴权**——无 Authorization → `{"code":403,"msg":"TOKEN_MISSION"}`，伪 Bearer → `{"code":412,"msg":"TOKEN_INVALID"}`，两域结果一致（故鉴权拒绝不应跨域重试，只在网络/5xx 时换域）。`/uc/openapi/refresh` 不存在，前端 bundle 也没有 refresh 实现，别再找"官方 OAuth 刷新"。
+- **1.3.1 边界（务必如实告知用户）**：refresh_token 可作 Bearer 自举，48h 内续过一次即可滚动维持；但 `epoch` 是**服务端**的账号级计数，插件无法从本地 JWT 判断自己是否已落后——**同一账号在别处（浏览器、另一台机器、GUI 里重新登录）先刷新过，本地副本会立刻 412，即使本地 `exp` 还没到**。这时「不需要浏览器」只在没人抢先用同一账号刷新时成立；412 后仍回落到浏览器取最新令牌，取不到才需要手动重登。
+- **复发检测**：`node --test tests/renew-131.test.mjs`（单飞不串号 / 令牌降级防护 / 写盘失败不谎报 / 保活按目录隔离 / 登录即铸 refresh_token）。
 
 ## ⑩ LLM 网关对话 401 → 个人 API Key 方案（get 永远只回掩码）
 

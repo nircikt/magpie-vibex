@@ -42,14 +42,14 @@ test("serverRefresh：Bearer 带 access → 解析 access_token/refresh_token/ex
   assert.equal(called, 1)
 })
 
-test("serverRefresh：主站 code!=0 → 自动换 vibex 域重试", async () => {
+test("serverRefresh：非鉴权失败（5xx）→ 自动换 vibex 域重试", async () => {
   const access = mkToken("42", 86400)
   const urls = []
   const result = await serverRefresh("seed", {
     fetchImpl: async (url) => {
       urls.push(String(url))
       return urls.length === 1
-        ? new Response(JSON.stringify({ code: 412, msg: "TOKEN_INVALID" }), { status: 200 })
+        ? new Response(JSON.stringify({ code: 500, msg: "MAINTENANCE" }), { status: 200 })
         : new Response(envelope(access, ""), { status: 200 })
     }
   })
@@ -58,6 +58,22 @@ test("serverRefresh：主站 code!=0 → 自动换 vibex 域重试", async () =>
   assert.equal(urls.length, 2)
   assert.match(urls[0], /^https:\/\/www\.runninghub\.cn\/uc\/token\/refresh$/u)
   assert.match(urls[1], /^https:\/\/vibex\.runninghub\.cn\/uc\/token\/refresh$/u)
+})
+
+// 两域共用同一鉴权层（实测：无 Authorization→403 TOKEN_MISSION，伪 Bearer→412 TOKEN_INVALID，换域结果一致），
+// 明确鉴权拒绝再换域只是白打一次，必须立刻收口并保留首域证据。
+test("serverRefresh：412 鉴权拒绝 → 不跨域重试，保留首域证据", async () => {
+  const urls = []
+  const result = await serverRefresh("seed", {
+    fetchImpl: async (url) => {
+      urls.push(String(url))
+      return new Response(JSON.stringify({ code: 412, msg: "TOKEN_INVALID" }), { status: 200 })
+    }
+  })
+  assert.equal(result.ok, false)
+  assert.equal(urls.length, 1, "鉴权拒绝不该跨域重试")
+  assert.match(result.host, /^https:\/\/www\.runninghub\.cn\/uc$/u)
+  assert.equal(result.json.msg, "TOKEN_INVALID")
 })
 
 test("serverRefresh：双域都失败 → ok:false 不抛", async () => {

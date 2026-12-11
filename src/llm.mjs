@@ -5,7 +5,7 @@ import { num, numMs, pickFetch, request, str } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { FREE_CODING_MODELS, isFreeCodingModel } from "./models.mjs"
 import { resolveChatKey } from "./rh-key.mjs"
-import { ensureFreshWeb, serverRefresh } from "./renew.mjs"
+import { ensureFreshWeb } from "./renew.mjs"
 import { readSession, writeSession } from "./session.mjs"
 import { accountSession, currentCredential } from "./store.mjs"
 import { codingChat } from "./ws-bridge.mjs"
@@ -404,8 +404,25 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
       if (typeof getAuth === "function") return { webToken: "", apiKey: "", fp: "", userId: "" }
       const stored = currentCredential(directory)
       const fp = str(stored?.fingerprint ?? "")
-      const webToken = str(stored?.webToken ?? "") || webCache.get(fp) || ""
+      const scopedSession = accountSession(directory, {
+        webToken: str(stored?.webToken ?? ""),
+        apiKey: str(stored?.apiKey ?? ""),
+        userId: str(stored?.userId ?? "")
+      })
+      let webToken =
+        str(scopedSession.session.webToken ?? "").trim() || str(stored?.webToken ?? "") || webCache.get(fp) || ""
       const apiKey = cleanApi(stored?.apiKey) || cleanApi(keyCache.get(fp)) || ""
+      // 1.3.1：工具路径（无 getAuth）同样必须自动续期——旧版漏了这一条，工具调用会拿过期令牌先失败一次。
+      if (webToken) {
+        const fresh = await ensureFreshWeb(directory, {
+          webToken,
+          refreshToken: str(scopedSession.session.refreshToken ?? ""),
+          fp: scopedSession.fingerprint || fp,
+          userId: str(stored?.userId ?? "") || str(scopedSession.session.userId ?? ""),
+          fetchImpl
+        })
+        if (fresh && fresh !== webToken) webToken = fresh
+      }
       if (webToken) webCache.set(fp, webToken)
       if (apiKey) keyCache.set(fp, apiKey)
       return { webToken, apiKey, fp, userId: str(stored?.userId ?? "") }
@@ -438,24 +455,23 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     const scoped = fp ? readSession(directory, fp) : {}
     // 自动续期（1.3.0）：412 时先走服务端 /uc/token/refresh（refresh_token 48h 窗口），
     // 成功即写回分会话，完全不需要浏览器；失败才回落「分会话新令牌 / 本机浏览器」。
-    const seed = str(scoped.refreshToken).trim() || str(scoped.webToken).trim() || token
-    const renewed = await serverRefresh(seed, { fetchImpl, timeoutMs: 12_000 })
-    if (renewed.ok) {
-      const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
-      const expected = str(userId || scoped.userId || "")
-      if (!expected || !got || expected === got) {
-        writeSession(
-          directory,
-          {
-            webToken: renewed.accessToken,
-            refreshToken: renewed.refreshToken || str(scoped.refreshToken),
-            userId: got || expected
-          },
-          fp
-        )
-        webCache.set(fp ?? "", renewed.accessToken)
-        return renewed.accessToken
-      }
+    // 1.3.1：改走 ensureFreshWeb(force)——它带归属闸（新令牌必须有 sub 且与账号一致）、
+    // 写盘失败不谎报成功、且与保活/请求路径共享单飞与 60s 复用，避免三条路径互踩轮换。
+    const seedToken = str(scoped.webToken).trim() || token
+    const renewed = await ensureFreshWeb(directory, {
+      webToken: seedToken,
+      // 只传真正的 refresh_token（缺失时 ensureFreshWeb 内部回落 seedToken）
+      refreshToken: str(scoped.refreshToken).trim(),
+      fp,
+      userId: str(userId || scoped.userId || ""),
+      fetchImpl,
+      force: true
+    })
+    // 只有「服务端真的铸了新令牌」（≠ 传进去的 seed）才直接采纳；
+    // seed 只是分会话里已有的令牌时，下面仍走验真 + 归属闸。
+    if (renewed && renewed !== seedToken) {
+      webCache.set(fp ?? "", renewed)
+      return renewed
     }
     const candidate =
       scoped.webToken && scoped.webToken !== token ? { token: scoped.webToken } : pickBrowserToken()

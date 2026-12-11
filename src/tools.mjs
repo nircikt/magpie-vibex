@@ -4,6 +4,7 @@ import { request, str, num, numMs } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { fetchCatalog } from "./llm.mjs"
 import { apiKeyStatus, resetOpenapiKey, resolveChatKey } from "./rh-key.mjs"
+import { ensureFreshWeb } from "./renew.mjs"
 import { readSession, writeSession } from "./session.mjs"
 import { currentCredential } from "./store.mjs"
 import { createVibexClient } from "./vibex.mjs"
@@ -115,13 +116,34 @@ export function clearGalleryCache() {
 // RH 网页令牌按 epoch 轮换：旧 token 立刻 412 TOKEN_INVALID，而浏览器 leveldb 里总存着最新的。
 // 这里就地取最新令牌 → 验真 → 写进插件自有会话缓存（不碰 magpie 的 plugin-auth.json）。
 export async function refreshWebToken(ctx = {}) {
-  const picked = pickBrowserToken(ctx.roots ? { roots: ctx.roots } : {})
-  if (!picked?.token) return { ok: false, error: "本机浏览器里没有可用的 RunningHub 登录态" }
-  const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: numMs(ctx.timeoutMs, 15_000) })
-  if (!verified.ok) return { ok: false, reason: verified.reason, error: verified.error }
   // C3：写进该账号自己的分会话（无账号作用域时 fp="" 走旧全局文件），不污染别的账号
   const credential = currentCredential(ctx.directory, ctx.accountKey)
   const fp = credential?.fingerprint ?? ""
+  // 1.3.1：服务端续期优先（/uc/token/refresh，refresh_token 48h 窗口）——不需要浏览器、不需要用户操作。
+  // 旧版只扫浏览器，导致「refresh_token 明明有效」时也报「浏览器里没有登录态」，文案误导。
+  const scopedSession = readSession(ctx.directory, fp || undefined)
+  const scopeToken = str(scopedSession.webToken).trim() || str(credential?.webToken).trim()
+  if (scopeToken) {
+    const renewed = await ensureFreshWeb(ctx.directory, {
+      webToken: scopeToken,
+      // 只传真正的 refresh_token（缺失时 ensureFreshWeb 内部回落 scopeToken）
+      refreshToken: str(scopedSession.refreshToken).trim(),
+      fp: fp || undefined,
+      userId: str(credential?.userId ?? "") || str(scopedSession.userId ?? ""),
+      fetchImpl: ctx.fetchImpl,
+      force: true
+    })
+    if (renewed && renewed !== scopeToken) return { ok: true, token: renewed, source: "server-refresh" }
+  }
+  const picked = pickBrowserToken(ctx.roots ? { roots: ctx.roots } : {})
+  if (!picked?.token) {
+    return {
+      ok: false,
+      error: `服务端续期被拒（${scopeToken ? "令牌与 refresh_token 均失效" : "本账号没有可续的网页令牌"}），本机浏览器里也没有可用的 RunningHub 登录态`
+    }
+  }
+  const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: numMs(ctx.timeoutMs, 15_000) })
+  if (!verified.ok) return { ok: false, reason: verified.reason, error: verified.error }
   // R6/N4：有账号作用域时强制验归属——浏览器里可能登录的是 B，绝不能把 B 的令牌写进 A 的分会话
   // （与 llm.freshWebToken 同判据：双方 userId 必须已知且相等）。无作用域（fp=""）才放行全局兜底。
   const expected = str(credential?.userId ?? "")

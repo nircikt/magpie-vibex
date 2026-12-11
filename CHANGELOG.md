@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## 1.3.1 — 2026-12-11
+
+自动续期的**审计修复版**：1.3.0 的续期方向对，但三只独立审计代理交叉核对出 5 个 HIGH + 6 个 MEDIUM 缺陷，全部在本版修掉。150/150 单测绿（新增 `tests/renew-131.test.mjs` 12 条）+ `scripts/check.mjs` 离线通过。
+
+- **修 HIGH 单飞键串号（最严重）**：`ensureFreshWeb` 旧版单飞键是 `fp`（无账号作用域时为空串），且 1.3.1 修前版本还退化成 `seed` 尾段——JWT 尾部是签名，同签名/同前缀会把**别的账号**正在续的那把令牌当成本账号的续期结果返回（实测：分会话里已有更新令牌时，宿主 refresh 被降级回旧令牌）。现改为 `目录|账号指纹|完整 seed`，并在返回前过**收养闸**。
+- **新 `adoptable()` 收养闸**：候选令牌必须 ①≠现有令牌 ②带 `sub` 且与账号作用域一致 ③`exp` 不得比手上那把更小。单飞复用 / 60s 复用 / 服务端续期三条路径统一过闸，杜绝令牌降级。
+- **修 HIGH 保活绑死第一个账号**：`startKeepalive` 旧版用单个 `globalThis` 定时器闭包捕获首个 `directory/fetchImpl`，多账号/多目录进程只会续第一个账号。现改为按 `directory` 分装的注册表 + `stopKeepalive()`。
+- **修 HIGH `globalThis` 裸键**：`__magpieVibexKeepalive` / `__magpieVibexRenewTasks` 改为命名空间键（`magpie.vibex.*`）并校验 `instanceof Map`，别的插件占用同名键不再让 `unref`/`Map` 操作抛。
+- **修 HIGH 工具路径不续期**：`llm.credentials()` 的无 `getAuth` 分支（工具调用）旧版完全跳过 `ensureFreshWeb`，第一次工具调用必然拿过期令牌先失败一次。现已接上，并优先读本账号分会话的最新令牌。
+- **修 HIGH 登录不存 refresh_token**：`successOf()` 旧版只写 `webToken`，48h 窗口要等到「剩 30min 首次续期」才成立。新 `seedRefreshToken()` 在登录/导入成功时立刻铸一枚并落盘（一次请求，失败不阻塞登录），且登录返回值同步用服务端新铸的 access。
+- **修 MEDIUM 写盘失败谎报**：三条续期路径旧版忽略 `writeSession` 返回值——内存以为换过、磁盘仍是旧令牌，下次再续又消耗一次轮换。现落盘失败一律回旧令牌。
+- **修 MEDIUM 双域瞎重试**：实测两域共用同一鉴权层（无 Authorization→403 `TOKEN_MISSION`，伪 Bearer→412 `TOKEN_INVALID`，换域结果一致），旧版遇 412 仍跨域再打一次且丢掉首域证据。现只在**非鉴权失败**（网络/超时/5xx/维护）时换域，并保留首域 `host/json`。
+- **修 MEDIUM `plugin.refresh` 写宿主记录**：旧版把 `vibexRefreshToken` 塞进合并 metadata，会被宿主写进 `plugin-auth.json`，与「不写 plugin-auth.json」的说明矛盾。refresh_token 现在只落插件自有分会话。
+- **修 MEDIUM `refreshWebToken` 文案误导**：旧版只扫本机浏览器，refresh_token 明明有效也报「本机浏览器里没有可用登录态」。现服务端续期优先（`source: "server-refresh"`），失败才扫浏览器，并按实际原因给文案。
+- **修 MEDIUM 过期无 refresh 徒劳请求**：access 过期 >5min 且没有 refresh_token 时直接返回（服务端必 412），省两次无用往返。
+- **`src/renew.mjs` 注释按实测收紧**：`/uc/token/refresh` 只认 `Authorization: Bearer <seed>`，body / `grant_type` / `rh-client-type` / method 均不参与鉴权。
+- **文档**：`docs/KNOWN_ISSUES.md` 补 `epoch` 轮换语义——外部浏览器刷新会让本地副本立刻失效，即使本地 `exp` 未到；「48h 窗口内续过一次就无需浏览器」只在没人抢先用同一账号刷新时成立。
+
 ## 1.3.0 — 2026-12-11
 
 自动续期版：**不再需要每天点浏览器**。发现 RH 站点存在 `/uc/token/refresh`（www 与 vibex 双域实测都挂同一套），Bearer 带有效 access 或 refresh_token 即回新 access（+24h）与新 refresh_token（+48h）；每次续期滚动刷新 48h 窗口，只要插件在窗口内跑过一次即可无限续。137/137 单测绿（新增 8 条 renew-auto）+ `scripts/check.mjs` 离线通过 + 真令牌活体验证。

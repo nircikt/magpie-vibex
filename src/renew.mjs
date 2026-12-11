@@ -4,19 +4,58 @@ import { request, str } from "./http.mjs"
 import { writeSession } from "./session.mjs"
 import { accountSession, currentCredential } from "./store.mjs"
 
-// 自动续期（1.3.0）：RH 的 /uc/token/refresh 接受「仍有效的 access」或「refresh_token」作 Bearer，
-// 回 {access_token, refresh_token, expire_in}（实测 access +24h、refresh +48h）。
-// 过期 access 会被鉴权层 412 拒（无宽限），所以必须在过期前主动续；refresh_token 把窗口拉到 48h。
-// 每次续期都回新的 refresh_token，只要插件在 48h 内续过一次就永不再需要浏览器。
+// 自动续期（1.3.0/1.3.1）：RH 的 /uc/token/refresh 只认一个鉴权通道 —— Authorization: Bearer <seed>。
+// 实测（无凭据/伪凭据探针，2026-12-11）：不带 Authorization → 200 {"code":403,"msg":"TOKEN_MISSION"}；
+// 伪 Bearer → 200 {"code":412,"msg":"TOKEN_INVALID"}；加 rh-client-type / body / form / grant_type
+// 都不改变结果，GET 与 POST 结果一致 → method 与 body 不参与该端点鉴权。
+// 有效 seed 回 {data:{access_token, refresh_token, expire_in}}（实测 access +24h、refresh +48h），
+// 每次续期都会滚一个新的 refresh_token，所以「48h 内续过一次」即可无限自维持。
 export const RENEW_AHEAD_MS = 30 * 60 * 1000 // 请求路径：剩 <30min 就顺手续
 export const KEEPALIVE_INTERVAL_MS = 30 * 60 * 1000 // 保活巡检间隔
 export const KEEPALIVE_AHEAD_MS = 12 * 60 * 60 * 1000 // 保活：剩 <12h 就续（空闲也自维持）
+const RECENT_MS = 60 * 1000 // 刚续过（跨路径共享）就复用，避免三条触发点互踩轮换
+const EXPIRED_GRACE_MS = 5 * 60 * 1000 // 过期超过此值且无 refresh_token → 服务端必 412，别徒劳打网络
 
-/** 服务端续期：Bearer 可以是有效 access 或 refresh_token。失败永不抛，返回 {ok:false,...}。 */
+// globalThis 键统一加插件命名空间并校验类型：裸键（__magpieVibexKeepalive 之类）可能被别的插件占用，
+// 拿到非预期类型会让 unref/Map 操作直接抛。
+const TASKS_SLOT = "magpie.vibex.renewTasks"
+const RECENT_SLOT = "magpie.vibex.renewRecent"
+const KEEPALIVE_SLOT = "magpie.vibex.keepalive"
+
+function slotMap(slot) {
+  const current = globalThis[slot]
+  if (current instanceof Map) return current
+  const made = new Map()
+  globalThis[slot] = made
+  return made
+}
+const taskMap = () => slotMap(TASKS_SLOT)
+const recentMap = () => slotMap(RECENT_SLOT)
+
+function keepaliveRegistry() {
+  const current = globalThis[KEEPALIVE_SLOT]
+  if (current instanceof Map) return current
+  const made = new Map()
+  globalThis[KEEPALIVE_SLOT] = made
+  return made
+}
+
+/** 明确表示「这把 seed 不被接受」的业务码：同域鉴权层共享，换域没有意义。 */
+function isAuthReject(result) {
+  const code = Number(result?.json?.code)
+  const msg = str(result?.json?.msg)
+  if (code === 401 || code === 403 || code === 412) return true
+  if (result?.status === 401 || result?.status === 403 || result?.status === 412) return true
+  return msg === "TOKEN_INVALID" || msg === "TOKEN_MISSION"
+}
+
+/**
+ * 服务端续期：Bearer 可以是有效 access 或 refresh_token。失败永不抛，返回 {ok:false, reason, status, json}。
+ * 双域兜底只用于「非鉴权失败」（网络/超时/5xx/维护）：两域共用同一鉴权层，412/403 换域只是白打一次。
+ */
 export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_000, host = UC } = {}) {
   const seed = str(token).trim()
   if (!seed) return { ok: false, reason: "empty" }
-  // 双域兜底：www 主站失败时换 vibex 域（两域实测都挂同一套 /uc；某域被维护/限流不至于阻断续期）。
   const hosts = [...new Set([str(host).trim() || UC, `${WEB_ORIGIN}/uc`])]
   let last = { ok: false, reason: "auth" }
   for (const base of hosts) {
@@ -34,17 +73,21 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
     })
     const json = result.json
     if (!result.ok || !json || Number(json.code) !== 0) {
-      last = { ok: false, reason: "auth", status: result.status, json }
+      const failure = { ok: false, reason: "auth", host: base, status: result.status, json }
+      if (!last.host && !last.json) last = failure // 保留首域证据（别被第二域覆盖成"看不出来源"）
+      if (isAuthReject(result)) return failure
+      last = failure
       continue
     }
     const data = json.data ?? {}
     const accessToken = str(data.access_token)
     if (!accessToken) {
-      last = { ok: false, reason: "shape", json }
+      last = { ok: false, reason: "shape", host: base, json }
       continue
     }
     return {
       ok: true,
+      host: base,
       accessToken,
       refreshToken: str(data.refresh_token),
       expireIn: Number(data.expire_in) || null,
@@ -55,48 +98,135 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
   return last
 }
 
-// 同账号并发只续一次（跨模块实例共享），避免请求洪峰把续期端点打爆 / 互相踩轮换。
-const renewTasks = (globalThis.__magpieVibexRenewTasks ??= new Map())
+/**
+ * 收养闸（1.3.1）：一把「候选新令牌」要替换现有令牌，必须同时满足
+ *   ① 与现有令牌不同；② 归属可判（有 sub）且与账号作用域一致；③ 不比你手上那把更旧（exp 不得变小）。
+ * ③ 专治单飞/复用把「同 seed 的旧结果」当成本次续期结果返回（跨路径串号 + 令牌降级）。
+ */
+function adoptable(candidate, current, expected) {
+  const next = str(candidate).trim()
+  if (!next) return false
+  if (next === current) return false
+  const got = str(decodeJwt(next)?.sub ?? "")
+  if (!got) return false
+  if (expected && expected !== got) return false
+  const nextExp = jwtExpiry(next)
+  const curExp = jwtExpiry(str(current).trim())
+  if (nextExp !== null && curExp !== null && nextExp <= curExp) return false
+  return true
+}
 
 /**
  * 主动续期：access 剩余寿命 > aheadMs 时原样返回（不打网络）；否则用 refresh_token（优先）
- * 或 access 本身去服务端续，成功写回本账号分会话并返回新 access。归属不符（sub 对不上）拒绝收养。
+ * 或 access 本身去服务端续，成功写回本账号分会话并返回新 access。
+ * @param force 忽略剩余寿命直接续（宿主判定令牌已废时的显式续期）
  */
 export async function ensureFreshWeb(
   directory,
-  { webToken, refreshToken, fp, userId, fetchImpl, aheadMs = RENEW_AHEAD_MS } = {}
+  { webToken, refreshToken, fp, userId, fetchImpl, aheadMs = RENEW_AHEAD_MS, force = false } = {}
 ) {
   const current = str(webToken).trim()
+  const refresh = str(refreshToken).trim()
   const expiry = jwtExpiry(current)
-  if (expiry !== null && expiry - Date.now() > aheadMs) return current
-  const seed = str(refreshToken).trim() || current
+  const remaining = expiry === null ? null : expiry - Date.now()
+  if (!force && remaining !== null && remaining > aheadMs) return current
+  const seed = refresh || current
   if (!seed) return current
-  const taskKey = str(fp)
-  const inflight = renewTasks.get(taskKey)
-  if (inflight) return inflight
+  // access 已死且没有 refresh_token：服务端一定 412，省掉两次无用往返，把失败原因留给调用方判。
+  if (!refresh && remaining !== null && remaining < -EXPIRED_GRACE_MS) return current
+
+  const scope = str(fp).trim()
+  const expected = str(userId).trim()
+  const tasks = taskMap()
+  // 单飞键 = 目录 + 账号作用域 + 完整 seed。fp 为空（无账号作用域）时不能把不同账号并成一个任务；
+  // 更不能用 seed 的尾段做键——JWT 尾部是签名（测试里同签名、生产里同哈希前缀都可能撞），
+  // 一旦撞键就会把别的账号正在续的那把令牌当成本账号的续期结果返回（串号）。
+  const taskKey = `${str(directory)}|${scope}|${seed}`
+  const inflight = tasks.get(taskKey)
+  if (inflight) {
+    // 同键即同 seed，结果按理可用；仍过一遍收养闸——否则「同 seed 但手上已有更新令牌」的调用方
+    // 会把别人那次续期的旧结果当成自己的续期结果（令牌降级）。
+    const shared = await inflight
+    return adoptable(shared, current, expected) ? shared : current
+  }
+
   const task = (async () => {
+    // 三条触发点（请求前 / 保活 / 宿主 refresh）× 多实例可能同时续同一个账号：
+    // 60s 内刚续过且新令牌仍够用就复用，避免拿同一个 refresh_token 二次轮换被 412。
+    const recent = recentMap().get(`${scope}|${str(directory)}`)
+    if (recent?.access && Date.now() - recent.at < RECENT_MS && adoptable(recent.access, current, expected)) {
+      const live = jwtExpiry(recent.access)
+      if (live === null || live - Date.now() > aheadMs) {
+        const saved = writeSession(
+          directory,
+          { webToken: recent.access, refreshToken: recent.refresh || refresh, userId: recent.userId },
+          scope || undefined
+        )
+        if (saved?.ok) return recent.access
+      }
+    }
     const renewed = await serverRefresh(seed, { fetchImpl })
     if (!renewed.ok) return current
     const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
-    const expected = str(userId).trim()
-    if (expected && got && expected !== got) return current
-    writeSession(
+    // 归属闸：新令牌必须带 sub；有账号作用域时 sub 必须相等。任一方缺失一律拒绝收养
+    // （令牌无 sub 无法归属，收养它等于把不可辨识的凭据写进别的账号会话）。
+    if (!got) return current
+    if (expected && expected !== got) return current
+    if (!adoptable(renewed.accessToken, current, expected)) return current
+    const nextRefresh = renewed.refreshToken || refresh
+    const saved = writeSession(
       directory,
-      {
-        webToken: renewed.accessToken,
-        refreshToken: renewed.refreshToken || str(refreshToken).trim(),
-        userId: got || expected
-      },
-      fp || undefined
+      { webToken: renewed.accessToken, refreshToken: nextRefresh, userId: got },
+      scope || undefined
     )
+    // 写盘失败不能谎报续期成功：否则内存以为换过，磁盘仍是旧令牌，下次再续又消耗一次轮换。
+    if (!saved?.ok) return current
+    recentMap().set(`${scope}|${str(directory)}`, {
+      access: renewed.accessToken,
+      refresh: nextRefresh,
+      userId: got,
+      at: Date.now()
+    })
     return renewed.accessToken
-  })().finally(() => renewTasks.delete(taskKey))
-  renewTasks.set(taskKey, task)
+  })().finally(() => tasks.delete(taskKey))
+
+  tasks.set(taskKey, task)
   return task
 }
 
 /**
- * 保活定时器：进程内只装一份（globalThis 守卫），每 intervalMs 巡检当前账号，
+ * 登录/导入后立刻铸一枚 refresh_token 并落盘（1.3.1）：不依赖「等到剩 30min 才续」，
+ * 账号从第一天起就有 48h 窗口。返回可用的最新 access（铸成功就是服务端新铸的那把）。
+ */
+export async function seedRefreshToken(
+  directory,
+  { webToken, userId, fp, refreshToken, fetchImpl, signal, timeoutMs = 12_000 } = {}
+) {
+  const current = str(webToken).trim()
+  if (!current) return current
+  const renewed = await serverRefresh(str(refreshToken).trim() || current, { fetchImpl, signal, timeoutMs })
+  if (!renewed.ok) return current
+  const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
+  const expected = str(userId).trim()
+  if (!got) return current
+  if (expected && expected !== got) return current
+  const saved = writeSession(
+    directory,
+    { webToken: renewed.accessToken, refreshToken: renewed.refreshToken || str(refreshToken), userId: got },
+    str(fp).trim() || undefined
+  )
+  if (!saved?.ok) return current
+  recentMap().set(`${str(fp).trim()}|${str(directory)}`, {
+    access: renewed.accessToken,
+    refresh: renewed.refreshToken || str(refreshToken),
+    userId: got,
+    at: Date.now()
+  })
+  return renewed.accessToken
+}
+
+/**
+ * 保活定时器：按 directory 各装一份（多账号/多目录互不串），每 intervalMs 巡检该目录当前账号，
  * access 剩 < aheadMs 就服务端续。unref 不拖住宿主退出；装载即先跑一次。
  */
 export function startKeepalive({
@@ -105,7 +235,11 @@ export function startKeepalive({
   intervalMs = KEEPALIVE_INTERVAL_MS,
   aheadMs = KEEPALIVE_AHEAD_MS
 } = {}) {
-  if (globalThis.__magpieVibexKeepalive) return globalThis.__magpieVibexKeepalive
+  const registry = keepaliveRegistry()
+  const key = str(directory)
+  const existing = registry.get(key)
+  if (existing?.timer) return existing.timer
+
   const tick = async () => {
     try {
       const stored = currentCredential(directory)
@@ -130,7 +264,18 @@ export function startKeepalive({
   }
   const timer = setInterval(tick, intervalMs)
   if (timer.unref) timer.unref()
-  globalThis.__magpieVibexKeepalive = timer
+  registry.set(key, { timer, ctx: { directory, fetchImpl, intervalMs, aheadMs } })
   tick()
   return timer
+}
+
+/** 停掉某个 directory 的保活（插件卸载/测试收尾）；不传 directory 则全停。 */
+export function stopKeepalive(directory) {
+  const registry = keepaliveRegistry()
+  const keys = directory === undefined ? [...registry.keys()] : [str(directory)]
+  for (const key of keys) {
+    const entry = registry.get(key)
+    if (entry?.timer?.clear) clearInterval(entry.timer)
+    registry.delete(key)
+  }
 }

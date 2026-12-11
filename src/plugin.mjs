@@ -1,12 +1,11 @@
 import { DEFAULT_REGION, MAX_CONCURRENCY, PROVIDER, PROVIDER_ICON, PROVIDER_NAME, PROVIDER_WEBSITE } from "./context.mjs"
-import { credentialKind, decodeJwt, verifyWebToken } from "./auth.mjs"
+import { credentialKind, decodeJwt, jwtExpiry, verifyWebToken } from "./auth.mjs"
 import { str } from "./http.mjs"
 import { createLoader, fetchCatalog } from "./llm.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { methodsHook, optionApiKey } from "./methods.mjs"
 import { configureProvider, freeCodingEntries, loadModels, modelEntries } from "./models.mjs"
-import { serverRefresh, startKeepalive } from "./renew.mjs"
-import { writeSession } from "./session.mjs"
+import { ensureFreshWeb, startKeepalive } from "./renew.mjs"
 import { accountSession } from "./store.mjs"
 import { buildTools } from "./tools.mjs"
 import { usageHook } from "./usage.mjs"
@@ -75,34 +74,34 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           const userId = str(metadata.userId) || str(decodeJwt(webToken)?.sub ?? "")
           const { fingerprint: fp, session } = accountSession(options.directory, { webToken, userId })
           const scoped = str(session.webToken)
-          // 自动续期（1.3.0）：宿主调度续期时先走服务端 /uc/token/refresh（refresh_token 优先），
-          // 无需浏览器；成功写回分会话 + 合并 metadata（R2：不覆盖顶层真 API Key）。
-          const seed = str(session.refreshToken) || scoped || webToken
-          const renewed = await serverRefresh(seed, { fetchImpl: doFetch, timeoutMs: 12_000 })
-          if (renewed.ok) {
-            const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
-            if (userId && got && userId !== got) return undefined
-            writeSession(
-              options.directory,
-              {
-                webToken: renewed.accessToken,
-                refreshToken: renewed.refreshToken || str(session.refreshToken),
-                userId: got || userId
-              },
-              fp || undefined
-            )
+          // 自动续期（1.3.0/1.3.1）：宿主调度续期时走 ensureFreshWeb(force)——服务端 /uc/token/refresh
+          // （refresh_token 优先），带归属闸 + 写盘校验 + 与保活/请求路径共享单飞与 60s 复用。
+          // R2：不覆盖顶层真 API Key；refresh_token 只落插件自有分会话，绝不写回宿主账号记录。
+          const seedToken = scoped || webToken
+          const renewed = await ensureFreshWeb(options.directory, {
+            webToken: seedToken,
+            // 只传真正的 refresh_token：拿旧 access 当 refresh_token 传会让 seed 指向旧令牌，
+            // 续期结果反而比手上的更旧（seed 缺失时 ensureFreshWeb 内部本来就会回落 current）。
+            refreshToken: str(session.refreshToken).trim(),
+            fp: fp || undefined,
+            userId,
+            fetchImpl: doFetch,
+            force: true
+          })
+          // 只有「服务端真的铸了新令牌」（≠ 传进去的 seed）才算续期成功；
+          // seed 只是分会话里已有的令牌时，下面仍要走验真 + 归属闸才敢收养。
+          if (renewed && renewed !== seedToken) {
             const topKey = str(record?.key ?? record?.access ?? "")
             const merged = {
               metadata: {
                 ...metadata,
-                vibexToken: renewed.accessToken,
-                vibexExpiresAt: renewed.expiresAt ?? metadata.vibexExpiresAt ?? null,
-                vibexRefreshToken: renewed.refreshToken || str(metadata.vibexRefreshToken)
+                vibexToken: renewed,
+                vibexExpiresAt: jwtExpiry(renewed) ?? metadata.vibexExpiresAt ?? null
               }
             }
             if (credentialKind(topKey) !== "apiKey") {
-              merged.key = renewed.accessToken
-              merged.access = renewed.accessToken
+              merged.key = renewed
+              merged.access = renewed
             }
             return merged
           }

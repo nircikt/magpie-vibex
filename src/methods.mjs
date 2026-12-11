@@ -1,9 +1,10 @@
 import { API_KEY_PAGE, SSO_LOGIN, VIBEX_HOME } from "./context.mjs"
-import { accountLabel, credentialKind, isExpired, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
+import { accountLabel, credentialKind, isExpired, jwtExpiry, normalizeKey, verifyWebToken, vibexHeaders } from "./auth.mjs"
 import { pickFetch, request, str } from "./http.mjs"
 import { LOCAL_IMPORT_HINT, pickBrowserToken, scanLocalApiKey, scanLocalTokens } from "./local-import.mjs"
+import { seedRefreshToken } from "./renew.mjs"
 import { resolveChatKey } from "./rh-key.mjs"
-import { writeSession } from "./session.mjs"
+import { readSession, writeSession } from "./session.mjs"
 import { credentialFingerprint } from "./store.mjs"
 import { API } from "./context.mjs"
 
@@ -63,9 +64,43 @@ async function upgradeChat(chat, webToken, { fetchImpl, signal, timeoutMs, direc
   return { chat: auto.chat ?? chat, needsReset: auto.needsReset }
 }
 
-function successOf({ webToken, userId, name, plan, chatKey, source, expiresAt, extra = {}, directory }) {
+async function successOf({
+  webToken,
+  userId,
+  name,
+  plan,
+  chatKey,
+  source,
+  expiresAt,
+  extra = {},
+  directory,
+  fetchImpl,
+  signal,
+  fp: presetFp
+}) {
+  // 1.3.1：登录/导入成功即铸一枚 refresh_token 落盘（一次请求），账号从第一天起就有 48h 自维持窗口，
+  // 不再依赖「等到剩 30min 才首次续期」。铸造失败（网络/上游拒绝）不阻塞登录，回落浏览器原令牌。
+  const fp0 = str(presetFp) || credentialFingerprint({ webToken, userId })
+  let token = str(webToken)
+  let refreshToken = ""
+  try {
+    const seeded = await seedRefreshToken(directory, {
+      webToken: token,
+      userId: str(userId),
+      fp: fp0,
+      fetchImpl,
+      signal,
+      timeoutMs: 8_000
+    })
+    if (seeded && seeded !== token) {
+      token = seeded
+      refreshToken = str(readSession(directory, fp0 || undefined).refreshToken ?? "")
+    }
+  } catch {
+    // 铸 refresh_token 失败不影响登录：保活/请求路径稍后仍会续
+  }
   const record = {
-    access: chatKey || webToken,
+    access: chatKey || token,
     accountId: accountLabel({ name, userId }),
     metadata: {
       userId: str(userId),
@@ -73,22 +108,32 @@ function successOf({ webToken, userId, name, plan, chatKey, source, expiresAt, e
       plan: plan || "",
       source,
       chatReady: Boolean(chatKey) && !/^eyJ/u.test(str(chatKey)),
-      vibexToken: str(webToken),
-      vibexExpiresAt: expiresAt ?? null,
+      vibexToken: token,
+      vibexExpiresAt: jwtExpiry(token) ?? expiresAt ?? null,
       ...extra
     },
     // key 放顶层；type 必须最后写（防 recordOf 用 type:"oauth" 覆盖）
-    key: chatKey || webToken
+    key: chatKey || token
   }
   // B1：登录成功即写完整自持备份（webToken+userId+apiKey，按账号指纹分文件）——
   // 宿主重启抹号后可据此恢复；只写 apiKey 的旧备份恢复不了站点登录态。
   // R1：apiKey 槽只写真 API Key——chatKey 是网页 JWT（web-token 源）时绝不写进 apiKey，
   // 否则 llm 把 JWT 当 API Key 出网必 401，且 ensureApiKey 自愈被 truthy 的假 key 堵死。
   try {
-    const fp = credentialFingerprint({ webToken, apiKey: chatKey, userId })
+    const fp = credentialFingerprint({ webToken: token, apiKey: chatKey, userId })
     const backupApiKey = credentialKind(chatKey) === "apiKey" ? str(chatKey) : ""
     // 1.2.1：备份写到宿主给的插件目录（与 tools/usage 同一份会话文件），不再固定落 CONFIG_HOME。
-    writeSession(directory, { webToken: str(webToken), apiKey: backupApiKey, userId: str(userId), name: str(name) }, fp || undefined)
+    writeSession(
+      directory,
+      {
+        webToken: token,
+        apiKey: backupApiKey,
+        userId: str(userId),
+        name: str(name),
+        ...(refreshToken ? { refreshToken } : {})
+      },
+      fp || undefined
+    )
   } catch {
     // 备份失败不阻塞登录
   }
@@ -163,6 +208,8 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
               source,
               expiresAt: verified.expiresAt,
               directory,
+              fetchImpl: doFetch,
+              signal,
               extra: {
                 chatKeySource: chat.source,
                 capabilities: verified.capabilities,
@@ -231,6 +278,8 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                   source: `sso:${candidate.browser}`,
                   expiresAt: verified.expiresAt,
                   directory,
+                  fetchImpl: doFetch,
+                  signal,
                   extra: { chatKeySource: chat.source, ...(needsReset ? { apiKeyNeedsReset: true } : {}) }
                 })
               }
@@ -285,6 +334,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           source: "paste:web-token",
           expiresAt: verified.expiresAt,
           directory,
+          fetchImpl: doFetch,
           extra: {
             chatKeySource: base.source,
             verified: verified.unverified !== true
