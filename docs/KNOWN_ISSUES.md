@@ -416,3 +416,22 @@ Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
 验证：426/426 单测绿（新增 `tests/round18-{cred,tools,stream,lead}-1316.test.mjs` 共 85 条：44/6/19/16）+ check.mjs 离线通过（35 模型/17 工具/4 登录）+ 全库零 FFFD。cred/lead 路以 HEAD `2c3c836` 快照跑同一夹具取修前红/修后绿对照（rh-key 7 红→16 绿；local-import 错账号→真账号）。
 
 **记录不改（接受项）**：stream 路 19 探针全绿，1.3.15 已修项保持；`ws-bridge.accountKeyOf` 的 `decodeJwt(...)?.sub` 用于哈希指纹（非收养身份），保留。
+
+## BUG #357 / 1.3.17：第十七轮全面自检修复 5 处（P2×3、P3×2）
+
+三路并行审计 + lead 主线程全读 tools.mjs（1999 行）与横切契约核查。stream 路 3 处、cred 路 2 处；工具面无功能缺陷。工作区 KNOWN_ISSUES.md BUG #437。
+
+**P2（3 处）**：
+- **SSE DONE 块尾 `$` 锚定误判终止符吞后续正文**：块边界≠行边界，`data: [DONE]` 落块尾而后续块还有正文时旧正则 `$` 锚误判终止 → 提前 cancel 半截答案记 200。现块内只认真实换行锚，无换行完整 DONE 行只在真正 EOF 经 tail 承认。修前输出仅 DONE、AFTER-PREFIX 丢失 → 修后正文完整。
+- **WS Blob 帧异步解码乱序**：各 Blob 独立 `.text()` 竞速，慢 message_start 晚到致真输出被边界守卫丢弃（空回答）。现帧处理顺序队列串行，onerror/onclose 同队保序，单帧异常不毒化队列。修前 `text=''` → 修后 ordered-output。
+- **usage.buildWindows reported() 裸 Number 编造读数**：`[]/false/" "` 强转 0 → 编造 used=0/balance=0/"0 point"/≈¥0.00（1.3.16 修成功码时漏此同族）。现走 bizCodeOf，畸形省略、真实 0/"0"/0.5 照报；cost_yuan aside 同守。修前 7 红 → 修后全绿。
+
+**P3（2 处）**：
+- **半行断流 error 帧拼进残行**：idle/cancel/truncated 三注入点直接 enqueue，残 data 行拼成坏 JSON、残注释行吞掉 error 帧。现 injectError 前置 `\n\n` 终结残行。修前 lineAnchoredErrorFrame=false → 修后 true。
+- **plugin.refresh scoped 会话令牌未 trim**：带空白令牌 Bearer 头含空格被严格上游 401（有效新令牌被丢）、写回污染、jwtExpiry 解不出 → 6h 假到期。现补 trim，四读取器 + freshWebToken 范式全对齐。修前 `Bearer   <JWT>  ` → undefined → 修后正常回写。
+
+另修 tools.mjs:269 注释笔误（1.3.7502/503/504 → 1.3.7：502/503/504）。
+
+验证：450/450 单测绿（新增 `tests/round19-{stream,cred}-1317.test.mjs` 共 24 条：5/19）+ check.mjs 离线通过（35 模型/17 工具/4 登录）+ 全库零 FFFD。HEAD `69df991` 快照红绿对照：stream 4 红→5 绿；cred 8 红→19 绿（lead 独立复核 usage 回退 7 红→19 绿）。
+
+**记录不改（接受项）**：gallery 读工具失败分支不带 authRejected（读工具重试门只认 reason:"auth"，不影响自愈）；methods 并发路径推演无可实证竞态；store currentCredential 未 cleanApi 属防御纵深；usage userId 指纹漂移候选被探针证伪（fingerprint 内部已 trim）。

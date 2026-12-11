@@ -86,7 +86,11 @@ async function fetchLiteUsage({ token, fetchImpl, signal }) {
 
 function buildWindows({ lite, points }) {
   // ③：显式 null/空串视为「厂商未报」（Number(null)=0 会误判报了 0 → 画假 0）。
-  const reported = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))
+  // 1.3.17：改走 bizCodeOf 单一来源（与 auth/renew/http/rh-key 的 fail-closed 同口径）——旧版裸 Number(v)
+  // 把 []/false/" " 强转成 0（Number([])=0、Number(false)=0、Number(" ")=0 全有限），畸形值被当「厂商报了 0」
+  // → used=0 / balance=0 / display "0 point" 全是编造读数（契约6：未报数值省略不编造）。bizCodeOf 对
+  // 非数字非空白数字串一律 NaN，{} 本就 NaN，真实 0/"0" 仍 finite 照报。
+  const reported = (v) => Number.isFinite(bizCodeOf(v))
   // /me/lite-usage 的字段可能在信封顶层，也可能在 data 里：两种都认，避免额度卡整块空白
   const liteData = lite && typeof lite === "object" && lite.data && typeof lite.data === "object" ? lite.data : lite
   const windows = []
@@ -114,7 +118,7 @@ function buildWindows({ lite, points }) {
         display: hasUsed
           ? `${(used / 10_000).toFixed(1)} 万${hasLimit ? ` / ${(limit / 10_000).toFixed(0)} 万` : ""} tokens`
           : undefined,
-        aside: liteData.cost_yuan ? `≈¥${num(liteData.cost_yuan).toFixed(2)}` : undefined,
+        aside: reported(liteData.cost_yuan) ? `≈¥${num(liteData.cost_yuan).toFixed(2)}` : undefined,
         // 1.3.2：别用 str() 把 epoch 数字变成字符串——宿主 when() 只对 number 做「秒→毫秒」换算，
         // 字符串 "1765900000" 会走 Date 构造 → Invalid Date → 整条重置时间被丢掉。
         resetsAt: toWhen(liteData.reset_at)

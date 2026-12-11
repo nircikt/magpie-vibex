@@ -266,7 +266,7 @@ function errText(result, cap = 400) {
 // 上游可能已经建了任务并扣费，必须让调用方先核对而不是无脑重试。
 function ambiguousOf(result) {
   const reason = str(result?.reason)
-  // 1.3.7502/503/504 经代理回包时上游可能已执行（旧 key 已失效/任务已建），同样「结果未知」。
+  // 1.3.7：502/503/504 经代理回包时上游可能已执行（旧 key 已失效/任务已建），同样「结果未知」。
   // 1.3.9：扩到任何 5xx 与 408（CONTRACT §2.1 delete 要求任何 5xx/网络错查 deletion-status 兜底）——
   // 500/524 同样可能已执行，旧版只认 502-504 会诱导重提 delete/重复写。
   if (reason === "http" && (Number(result?.status) >= 500 || Number(result?.status) === 408)) return true

@@ -100,7 +100,10 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           if (!webToken) return undefined
           const userId = str(metadata.userId).trim() || jwtSubject(webToken)
           const { fingerprint: fp, session } = accountSession(options.directory, { webToken, userId })
-          const scoped = str(session.webToken)
+          // 1.3.17：与 store/llm/usage 四读取器同口径 trim——旧版 str(session.webToken) 不 trim，
+          // 分会话令牌带前后空白时 candidate 原样进 verifyWebToken（Bearer 头含空格被严格上游 401）
+          // 且写回宿主记录污染、jwtExpiry 解不出 exp → withExpires 回落 6h 假到期（契约9 同源对齐）。
+          const scoped = str(session.webToken).trim()
           // 自动续期（1.3.0/1.3.1）：宿主调度续期时走 ensureFreshWeb(force)——服务端 /uc/token/refresh
           // （refresh_token 优先），带归属闸 + 写盘校验 + 与保活/请求路径共享单飞与 60s 复用。
           // R2：不覆盖顶层真 API Key；refresh_token 只落插件自有分会话，绝不写回宿主账号记录。

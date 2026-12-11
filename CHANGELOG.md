@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 1.3.17 — 2026-12-12
+
+**第十七轮全面自检版**：三路并行审计（传输流式与免费通道 / 凭据登录续期与装配层 / 工具与写路径）+ lead 主线程全读 tools.mjs（1999 行）与横切契约核查，修掉 5 处真实缺陷（P2×3、P3×2）另修 1 处注释笔误。450/450 单测绿（新增 `tests/round19-{stream,cred}-1317.test.mjs` 共 24 条回归：stream 5 / cred 19）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。两路均以 HEAD `69df991` 快照跑同一夹具取修前红/修后绿对照（stream 4 红→5 绿；cred 8 红→19 绿，lead 独立复核 usage 回退 7 红→19 绿）。工具面本轮无功能缺陷。
+
+- **修 P2：SSE DONE 块尾 `$` 锚定误判终止符，吞掉后续正文**。`wrapGatewaySseIdle` 的 DONE 正则旧版允许文本末尾（`$`）作行尾锚——块边界不是行边界，`data: [DONE]` 恰好落在块尾而后续块还有正文时被误判终止 → 提前 cancel、半截答案静默记 200。现块内只认真实换行锚（`[\r\n]`），无换行的完整 DONE 行只在真正 EOF 时经 tail 缓冲承认（`/^data:[ \t]*\[DONE\][ \t]*$/`）。修前探针输出仅 `data: [DONE]`、AFTER-PREFIX 丢失 → 修后正文完整。
+- **修 P2：WS Blob 帧异步解码乱序，真输出被边界守卫丢弃**。`runOnce.attachHandlers` 旧版各 Blob 独立 `.text()` 竞速，慢的 `message_start` 可晚于后续 delta/result 落地，真输出被「未开始」边界守卫丢弃（表现为空回答）。现帧处理入顺序队列（`frameQueue` 串行），onerror/onclose 同队保序（close 的真因须在所有 message 之后落地）；单帧异常不毒化队列。修前探针 `text=''` → 修后 `ordered-output`。
+- **修 P2：`usage.buildWindows` reported() 裸 Number 强转编造读数**。`Number([])=0`、`Number(false)=0`、`Number(" ")=0` 全有限 → 畸形 `tokens_weighted`/`balancePoint`/`cost_yuan` 被当「厂商报了 0」→ 编造 `used=0 / balance=0 / display "0 point" / aside ≈¥0.00`（契约6）。1.3.16 已修成功码但 reported() 漏修（同族残留）。现走 `bizCodeOf` 单一来源，畸形值全部省略；真实 `0`/`"0"`/`0.5` 仍照报。cost_yuan aside 同守。修前 7 条红 → 修后全绿。
+- **修 P3：半行断流时 error 帧拼进残行，截断信号丢失**。idle/cancel/truncated 三注入点旧版直接 enqueue `data: {...}`——上游残留半条 data 行时拼成坏 JSON、残留半条注释行时把 error 帧整段吞成注释，下游解析器看不见截断/超时/取消信号。现统一 `injectError` 前置 `\n\n` 终结残行（对已在帧边界的流无害，空事件被忽略）。修前 `lineAnchoredErrorFrame=false`（两例）→ 修后 `true`。
+- **修 P3：`plugin.refresh` 读分会话令牌未 trim（四读取器同源最后一处）**。`scoped = str(session.webToken)` 不 trim——分会话令牌带前后空白时 candidate 原样进 `verifyWebToken`（Bearer 头含空格被严格上游 401，有效新令牌被丢），且写回宿主记录污染、`jwtExpiry` 解不出 exp → `withExpires` 回落 6h 假到期。现补 `.trim()`，与 store/llm/usage 及 llm.freshWebToken 范式对齐。修前探针 `Bearer   <JWT>  ` → result undefined → 修后 `Bearer <JWT>`、真实到期回写。
+- **注释修复**：tools.mjs:269「1.3.7502/503/504」笔误修为「1.3.7：502/503/504」。
+- **记录不改（接受项）**：工具面 1999 行全读无功能缺陷（gallery 读工具失败分支不带 authRejected 不影响自愈——读工具重试门只认 reason:"auth"）；methods seedingTasks/autoChatKey/successOf 并发逐路径推演无可实证竞态；store currentCredential 未 cleanApi 属防御纵深（所有写入方已守卫）；usage userId 指纹漂移候选被探针证伪（credentialFingerprint 内部已 trim）。
+
 ## 1.3.16 — 2026-12-12
 
 **第十六轮全面自检版**：三路并行审计（传输流式与免费通道 / 站点客户端与工具面 / 凭据存储与装配层）+ lead 主线程复核装配层（plugin/methods/models/vibex/rh-key/json-cache/context/index）与同族残留收口，修掉 17 处真实缺陷（凭据 7 / 工具 4 / lead 6）。426/426 单测绿（新增 `tests/round18-{cred,tools,stream,lead}-1316.test.mjs` 共 85 条回归：cred 44 / tools 6 / stream 19 / lead 16）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。stream 路逐契约 19 探针全绿判定 PASS 无缺陷；cred 路与 lead 路均以 HEAD 快照跑同一夹具取修前红/修后绿对照（rh-key 修前 16 中 7 红 → 修后 16 绿；local-import 修前误导入错账号 → 修后正确账号）。

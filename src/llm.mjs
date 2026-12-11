@@ -525,20 +525,22 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
   let detachAbort = () => {}
   const stream = new ReadableStream({
     start(controller) {
+      // R19：注入 error 帧前先终结可能存在的上游残行（半条 data 行/半条注释行）——
+      // 旧版直接拼在残行后：半 data 行变坏 JSON、半注释行把 error 帧整段吞成注释，
+      // 截断/超时/取消信号对下游解析器不可见。前置空行对已在帧边界的流无害（空事件被忽略）。
+      const injectError = (payload) => {
+        try {
+          controller.enqueue(encoder.encode(`\n\ndata: ${JSON.stringify(payload)}\n\n`))
+        } catch {
+          // 流已关闭
+        }
+      }
       const arm = () => {
         if (timer) clearTimeout(timer)
         timer = setTimeout(() => {
           closed = true
           detachAbort()
-          try {
-            controller.enqueue(
-              encoder.encode(
-                `data: ${JSON.stringify({ error: { message: `VibeX 网关流空闲超时（${Math.round(idleMs / 1000)}s 无数据帧）`, type: "vibex_gateway_idle_timeout" } })}\n\n`
-              )
-            )
-          } catch {
-            // 流已关闭
-          }
+          injectError({ error: { message: `VibeX 网关流空闲超时（${Math.round(idleMs / 1000)}s 无数据帧）`, type: "vibex_gateway_idle_timeout" } })
           try {
             controller.close()
           } catch {
@@ -555,15 +557,7 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
         closed = true
         if (timer) clearTimeout(timer)
         detachAbort()
-        try {
-          controller.enqueue(
-            encoder.encode(
-              `data: ${JSON.stringify({ error: { message: "客户端已取消，VibeX 网关流已中止", type: "vibex_gateway_cancelled" } })}\n\n`
-            )
-          )
-        } catch {
-          // 流已关闭
-        }
+        injectError({ error: { message: "客户端已取消，VibeX 网关流已中止", type: "vibex_gateway_cancelled" } })
         try {
           controller.close()
         } catch {
@@ -583,7 +577,11 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
         try {
           while (!closed) {
             const { done, value } = await reader.read()
-            if (done) break
+            if (done) {
+              // R19：块尾不是行尾；只在真正 EOF 才承认无换行的完整 DONE 行。
+              if (!sawDone) sawDone = /^data:[ \t]*\[DONE\][ \t]*$/u.test(tail)
+              break
+            }
             if (closed) break
             const decoded = decoder.decode(value, { stream: true })
             const prefixChars = tail.length
@@ -597,7 +595,7 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
             // 1.3.14：必须整行锚定——旧版在整块文本里子串匹配，模型正文回显 "data:[DONE]"
             // （JSON 字符串里含该子串）会被误判成终止符 → 提前 cancel、半截答案静默记 200。
             // 行首（^/\n/\r）+ 行尾（\n/\r/文本末尾）双锚定；跨块半行由 tail 缓冲拼回。
-            const doneMatch = /(?:^|[\r\n])data:[ \t]*\[DONE\][ \t]*(?:[\r\n]|$)/u.exec(text)
+            const doneMatch = /(?:^|[\r\n])data:[ \t]*\[DONE\][ \t]*[\r\n]/u.exec(text)
             if (doneMatch) {
               // R15：DONE 之后的同块残帧不再透传——旧版先 enqueue 整块再识别 DONE，
               // 终止符后面的杂帧（上游复用连接的下一响应/垃圾）已交给下游解析器。
@@ -619,15 +617,7 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
             // R4：上游中途断开/提前结束且未收到 [DONE] → 注入 error 帧再收尾，
             // 不让半截正文静默记 200（duckai BUG #165 同款截断假成功）。
             if (!sawDone) {
-              try {
-                controller.enqueue(
-                  encoder.encode(
-                    `data: ${JSON.stringify({ error: { message: "VibeX 网关流提前结束（未收到 [DONE]，正文可能不完整）", type: "vibex_gateway_truncated" } })}\n\n`
-                  )
-                )
-              } catch {
-                // 流已关闭
-              }
+              injectError({ error: { message: "VibeX 网关流提前结束（未收到 [DONE]，正文可能不完整）", type: "vibex_gateway_truncated" } })
             }
             try {
               controller.close()

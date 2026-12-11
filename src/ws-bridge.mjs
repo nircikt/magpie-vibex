@@ -1146,57 +1146,70 @@ async function runOnce({
     }
 
     function attachHandlers() {
+      // R19：Blob.text() 是异步的；同一帧的 JSON.parse / handleFrame 仍须按 WS 到达顺序执行。
+      // 旧版各 Blob 独立竞速，慢的 message_start 可晚于后续 delta/result 落地，真输出被边界守卫丢弃。
+      // onerror/onclose 也入同一队列：真实 WS 的 close 在所有 message 之后，坏帧计数/真因须先落地。
+      let frameQueue = Promise.resolve()
+      const enqueue = (fn) => {
+        frameQueue = frameQueue.then(fn).catch(() => {
+          // 单帧处理异常不得毒化顺序队列（后续帧仍须按序处理）。
+          unparsedFrames += 1
+        })
+      }
       ws.onmessage = (event) => {
         const data = event?.data
-        if (typeof data === "string") {
-          parseFrame(data)
-          return
-        }
-        // 1.3.4：二进制帧按 UTF-8 JSON 试解。旧写法 String(data) 把 Blob/ArrayBuffer 变成
-        // "[object Blob]" 再静默丢弃——上游若以二进制发 JSON，表现为「永远没有输出」。
-        if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-          try {
-            parseFrame(new TextDecoder().decode(data))
-          } catch {
-            unparsedFrames += 1
+        enqueue(async () => {
+          if (settled) return
+          if (typeof data === "string") {
+            parseFrame(data)
+            return
           }
-          return
-        }
-        if (data && typeof data.text === "function") {
-          data.text().then(
-            (text) => {
-              if (!settled) parseFrame(text)
-            },
-            () => {
+          // 1.3.4：二进制帧按 UTF-8 JSON 试解；同步 ArrayBuffer/TypedArray 也走同一顺序队列。
+          if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+            try {
+              parseFrame(new TextDecoder().decode(data))
+            } catch {
               unparsedFrames += 1
             }
-          )
-          return
-        }
-        if (data !== undefined && data !== null) unparsedFrames += 1
+            return
+          }
+          if (data && typeof data.text === "function") {
+            try {
+              parseFrame(await data.text())
+            } catch {
+              unparsedFrames += 1
+            }
+            return
+          }
+          if (data !== undefined && data !== null) unparsedFrames += 1
+        })
       }
       ws.onerror = (event) => {
         // 1.3.4：error 先于 close（规范 fail 算法）且不带 code。旧写法在这里立刻收口，
         // 把随后 close 的 1002/DEPLOY_ERROR 真因压成「连接失败」——部署等待重试的判据
         // /DEPLOY_ERROR|code 1002/ 永远匹配不上，新建 app 直接红 ✗ 而不是等容器就绪。
         // 现在只记原因 + 150ms 宽限，让 close 带 code/reason 收口；close 不来才用通用错误。
-        lastErrorMessage = str(event?.message, "") || lastErrorMessage
-        if (errorGraceTimer || settled) return
-        errorGraceTimer = setTimeout(() => {
-          errorGraceTimer = null
-          finish({ ok: false, error: `WebSocket 错误：${lastErrorMessage || "连接失败"}`, reason: "network" })
-        }, 150)
-        if (errorGraceTimer.unref) errorGraceTimer.unref()
+        enqueue(() => {
+          lastErrorMessage = str(event?.message, "") || lastErrorMessage
+          if (errorGraceTimer || settled) return
+          errorGraceTimer = setTimeout(() => {
+            errorGraceTimer = null
+            finish({ ok: false, error: `WebSocket 错误：${lastErrorMessage || "连接失败"}`, reason: "network" })
+          }, 150)
+          if (errorGraceTimer.unref) errorGraceTimer.unref()
+        })
       }
       ws.onclose = (event) => {
-        if (errorGraceTimer) {
-          clearTimeout(errorGraceTimer)
-          errorGraceTimer = null
-        }
-        const code = num(event?.code, 0)
-        const reason = str(event?.reason, "")
-        const detail = reason ? `: ${reason}` : lastErrorMessage ? `: ${lastErrorMessage}` : ""
-        finish({ ok: false, error: `连接已关闭（code ${code}${detail}）`, reason: "closed" })
+        enqueue(() => {
+          if (errorGraceTimer) {
+            clearTimeout(errorGraceTimer)
+            errorGraceTimer = null
+          }
+          const code = num(event?.code, 0)
+          const reason = str(event?.reason, "")
+          const detail = reason ? `: ${reason}` : lastErrorMessage ? `: ${lastErrorMessage}` : ""
+          finish({ ok: false, error: `连接已关闭（code ${code}${detail}）`, reason: "closed" })
+        })
       }
     }
 
