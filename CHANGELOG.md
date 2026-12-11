@@ -34,6 +34,7 @@
 - **修 P3 `flattenMessages` 回退到上一轮问题**：只过滤后 `turns` 里的最后一条 user，一旦那条被跳过（空文本 / harness 注入）就静默用**上一轮的问题**当本轮问题。现只有原始最后一条 user 真的进了上下文才算本轮问题，否则宁可不猜。
 - **修 P3 `usage` 的 `used` 塞进 raw token 数**：宿主契约里 `used` 是 **0–100 百分比**（份额计算/进度条），`amount/limit/unit` 才是窗口自己的计数。旧版把 `tokens_weighted` 直接塞进 `used` → 进度条爆表。现百分比进 `used`、token 数进 `amount/limit/unit`（数据一点没丢）。
 - **修 P3 最终文本与已推增量对账**：最终 `text` 与已推 `pushedBuffer` 既不是前缀也不是后缀时会重复整段拼接；现按「前缀/后缀/去空白前缀」三种关系精确补齐，只补差量。
+- **修 P3 积分窗口把「池分组键」当单位**：`/uc/point/summary` 的 `balanceUnit` 实测是 `"30000"` 这类分组键（`activityUnit` 同为 `"30000"`、`paidUnit` 为 `"0"`），不是单位名 —— 旧版照抄进 `unit`，卡片印出「30 30000」，宿主按余额排序时也会把它当不同单位的钱包。现单位固定 `point`，并把真正有用的 `nearestExpireTime` 接成 `resetsAt`（48h 到期积分）。
 - **修 P3 `sameStorePath` 只比全等**：符号链接/不同分隔符写法会被判成「不是同一路径」，导致会话文件被写到第二份位置。现再按 basename 兜一层。
 
 **已知遗留（下一轮）**：① WS 桥尚无全局 deadline，`gateWait + deployWait + timeout` 叠加可能超宿主 55s 预算（llm 侧未透传这几个参数）；② 二进制/非 JSON 帧仍按「丢弃」处理，只记录不解析；③ 多模态输入里的 image block 仍被静默丢弃（模型看不到图）；④ `capabilities action=set` 只靠 `expectedConfigRevision` 防并发，没有 `confirm` 门；⑤ `budgetMs` 仍只有 `publish` 消费；⑥ `store.accountSession` 的指纹在 `userId` 与凭据哈希之间切换，宿主改写 `metadata.userId` 后旧会话文件会读不到；⑦ `json-cache` 返回缓存对象本身（调用方可改到缓存）且会把 `found:false` 缓存 2s。

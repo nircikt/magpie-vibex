@@ -127,6 +127,37 @@ test("favorites：limit/offset 可翻页，不再只能看到前 50 条", async 
   }
 })
 
+test("usage：积分窗口的单位固定 point，不把上游的池分组键 balanceUnit 当单位印出来", async () => {
+  const { usageHook } = await import("../src/usage.mjs")
+  const token = jwt("321")
+  // 上游 /uc/point/summary 实测形状：balanceUnit/activityUnit 是「积分池分组键」（值形如 "30000"），
+  // 不是单位名。旧实现把它当单位 → 卡片显示「30 30000」。
+  const fetchImpl = async (url) => {
+    const target = String(url)
+    if (target.includes("/point/summary")) {
+      return json({
+        code: 0,
+        data: {
+          billingVersion: "NEW",
+          balancePoint: 30,
+          balanceUnit: "30000",
+          activityUnit: "30000",
+          nearestExpireTime: "2026-12-11T16:00:00.000+00:00"
+        }
+      })
+    }
+    return json({ code: 0 })
+  }
+  const value = await usageHook({ fetchImpl })(async () => ({ key: token, metadata: { vibexToken: token } }))
+  const points = value.windows.find((item) => item.id === "vibex-points")
+  assert.equal(points.balance, 30)
+  assert.equal(points.unit, "point")
+  assert.equal(points.display, "30 point")
+  assert.equal(points.used, undefined, "预付费钱包不给 used（0 会被读成已用尽）")
+  // 最近过期时间是用户真正需要的信息（48h 到期积分）；接受毫秒数字或可解析 ISO，两者宿主都认
+  assert.equal(new Date(points.resetsAt).toISOString(), "2026-12-11T16:00:00.000Z")
+})
+
 test("raceSignal：取消句柄没有事件接口时当不可取消处理，不抛错", async () => {
   const dir = webStore()
   try {

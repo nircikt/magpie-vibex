@@ -118,17 +118,27 @@ function buildWindows({ lite, points }) {
     // 厂商没报余额就不画「0 point」（缺数省略，不编造）。
     const hasBalance = reported(points.balancePoint)
     const balance = num(points.balancePoint)
+    // 1.3.3：上游 `balanceUnit` **不是单位名**，是「积分池分组键」（实测 balanceUnit:"30000"、
+    // paidUnit:"0"，而 activityUnit 同为 "30000"），当单位显示会印出「30 30000」。单位固定 point，
+    // 分组键不进展示；最近过期时间才是用户真需要的信息（48h 到期积分）。
+    const expireAt = toWhen(points.nearestExpireTime)
     windows.push(
       windowOf({
         id: "vibex-points",
         label: "RunningHub 积分余额",
         // 契约：预付费钱包没有总量 → 用 balance + unit（宿主据此在账号间按余额排序，plugins#3950）
         balance: hasBalance ? balance : undefined,
-        unit: hasBalance ? (str(points.balanceUnit) || "point") : undefined,
+        unit: hasBalance ? "point" : undefined,
+        resetsAt: expireAt,
         display: hasBalance
-          ? `${balance.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} ${str(points.balanceUnit) || "point"}`
+          ? `${balance.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} point`
           : undefined,
-        aside: points.billingVersion ? `计费版本 ${str(points.billingVersion)}` : undefined
+        aside: [
+          points.billingVersion ? `计费版本 ${str(points.billingVersion)}` : "",
+          expireAt ? "最近一批积分即将到期" : ""
+        ]
+          .filter(Boolean)
+          .join(" · ") || undefined
       })
     )
   }
