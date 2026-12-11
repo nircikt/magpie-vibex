@@ -1,8 +1,8 @@
 # VibeX（RunningHub）for magpie
 
-一句话：一个 magpie 插件封装 VibeX（RunningHub 出品的 AI 应用构建器，https://vibex.runninghub.cn/）的全部站点功能 + RunningHub LLM 网关对话模型 + 免费编码对话通道（free-*，吃每日免费额度）+ RunningHub OpenAPI 图像/视频/音频/3D 任务——登录一次，卡片里就能免费聊天、选模型、管项目、逛广场、跑生图生视频。
+一句话：一个 magpie 插件封装 VibeX（RunningHub 出品的 AI 应用构建器，https://vibex.runninghub.cn/）的站点主要功能（17 个工具，覆盖 93 个非管理端契约操作里的 35 个）+ RunningHub LLM 网关对话模型 + 免费编码对话通道（free-*，吃每日免费额度）+ RunningHub OpenAPI 全任务通道（submit/query/upload，借上传解锁 271 个需媒体的 endpoint）——登录一次，卡片里就能免费聊天、选模型、管项目、逛广场、跑生图生视频。
 
-- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.3.9）
+- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.3.10）
 - 开发反哺：本插件实战补出的 6 条 dsh-plugin-dev 技能原没有的模式（应用池并发/异步激活/role 宽限帧/多账号指纹隔离等）见 [docs/SKILL-LESSONS.md](docs/SKILL-LESSONS.md)，已合入技能 `battle-tested.md` N 章。
 - 前置条件：Node ≥ 20；同一账号在 VibeX 网页登录过一次最方便
 
@@ -85,12 +85,14 @@
 | `favorites` | 收藏列表 / add / remove（add 走上游实证的 PUT + `{source:"gallery"}`） | `appId`、`action`(list/add/remove)、`account_key` |
 | `comments` | 某作品下的评论：list（默认）读 / post 发评论 | `appId`、`action`(list/post)、`content`(post 必填)、`limit`(默认20)、`account_key` |
 | `stats` | 创作者数据：收益（浏览量/激励/分成）+ 创作者资料 | `account_key` |
-| `generate` | RunningHub OpenAPI v2 任务：submit→query；图像/视频/音频/3D 同一通道（见下） | `action`(submit/query)、`endpoint`、`input`、`taskId`、`account_key`；需 API Key |
+| `generate` | RunningHub OpenAPI v2 任务：submit→query→upload；图像/视频/音频/3D 同一通道（见下） | `action`(submit/query/upload)、`endpoint`、`input`、`taskId`、`filePath`、`fileType`、`account_key`；需 API Key |
 | `api_key` | 个人对话 API Key 管理（1.1.0 新增）：status 查状态（get 只回掩码 `xxxx****xxxx`）、create 首次创建返回完整 key（已存在则 301）、reset 重置返回新 key 且**旧 key 立即失效** | `action`(status/create/reset)、`confirm`(reset 必须 true)、`account_key` |
 
 ### generate 的音频与 3D 覆盖（无专用工具）
 
 `generate action=submit` 是 RunningHub OpenAPI v2 的通用任务通道，**不止图像/视频**：上游模型注册表（`vibex-re/data/model-registry.public.json`，546 个 endpoint，counts_by_output_type 实测）里还有 **43 个音频端点**（MiniMax speech/音乐、豆包语音/TTS、Qwen3-TTS 等）与 **48 个 3D 生成端点**（HiTem3D 等）。插件不做专用 TTS/3D 工具——`endpoint` 传对（「厂商/模型」slug，最多三段，如 `bytedance/doubao-seed-tts-2.0`、`minimax/music-2.6`、`hitem3d-portrait-v15/image-to-3d`）+ `input` 按该模型文档传参即可，submit→query 两段式与图像/视频完全一致。endpoint 做了形状校验（拒绝路径遍历 `..`、绝对 URL、反斜杠、超过三段）。
+
+媒体入参怎么来：注册表 546 个 endpoint 里 271 个带必填媒体字段，上游只认可公网访问的 URL。`generate action=upload` 用站点同一条通道（`POST /openapi/v2/media/upload/binary`，multipart `file` + `fileType` + `apiKey`，证据见 `vibex-re` 里站点资产 `aigc.pb.js` 的 `/api/aigc/upload`）把本机文件换成 `downloadUrl`，再原样填进 `input` 的媒体字段（`imageUrl` / `videoUrl` / `audioUrl` 等）。上限 64MB，类型按扩展名推断（image/audio/video/zip），无需自建图床。
 
 ### Backlog（对照 vibex-re/CONTRACT.md，未封装的功能面）
 
@@ -101,6 +103,11 @@
 | 源码写/上传 zip | `POST /apps/{id}/source/*`（§2.2，需 writer_session_id/fencing_token） | **backlog**：写会话/围栏令牌交互未证实，且属完整建站工作流（建议网页操作） |
 | 删评论 | `DELETE /gallery/{id}/comments/{cid}`（§2.4） | **backlog**：低频破坏性操作，暂只封装读+发 |
 | 小程序发布链路 / Agent 渠道 / markup 定价 / 改创作者资料 / admin 端点 | §2.5-2.9 | **backlog**：低频/强交互/管理员专属 |
+| 任务报价预览 | `GET /openapi/v2/price-preview/{endpoint}` | **backlog**：契约里只有 submit/query/upload 三条被站点资产直接引用；报价字段形状未逐字核对，先按余额+实测扣费判断 |
+| 项目改名 / 改描述 | `PATCH /apps/{id}` | **backlog**：写入字段与乐观锁版本号交互未证实（1.3.10 已先消除创建时开能力的这条 PATCH） |
+| 项目封面 / 附件 / 诊断 | `POST /apps/{id}/cover`、`/attachments`、`/diagnostics`、`/memory`、`/oom-witness`、`/refresh-cc-server`、`/ensure-llm-settings` | **backlog**：容器运维面，动到运行中实例，先看网页端行为 |
+| 广场搜索策略 | `GET /gallery?view=search-policy` | **backlog**：只影响搜索权重展示，`gallery` 已支持关键词/排序 |
+| 目录能力位细分 | `video` / `document` / `audioOutput` / `webSearch` / `structuredOutputs` / `contextCache` | **backlog**：目录里有这些位，但插件只暴露 vision/tools/reasoning 三个过滤维度；补过滤是纯枚举扩展，等确有模型靠这些位区分时再加 |
 
 已封装的闭环动作（1.1.11 tools 层修复新增，契约逐字核对）：`app_action action=rollback`（POST `{commit}`，CA@312510）、`app_action action=remix`（POST `{name, llm_provider_id}`，CA@309110）、`capabilities action=set`（PUT `{enabled, expected_config_revision}`，CA@305940）、`comments action=post`（POST `{content}`，CA@322341）。
 

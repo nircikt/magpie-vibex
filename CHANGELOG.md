@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 1.3.10 — 2026-12-11
+
+**第十轮「功能面」自检版**：这一轮不修崩溃，补的是「能用但够不到」的功能缺口——媒体上传入口、创建即开能力、并发上限识别，外加验真链省两次 RTT。247/247 单测绿（新增 `tests/round12-fixes-1310.test.mjs` 12 条）+ `scripts/check.mjs` 离线通过 + 全库零 FFFD。
+
+- **新增 `generate` action=upload（解锁 271 个 endpoint）**：`POST {OPENAPI}/media/upload/binary`，multipart 字段 `file` + `fileType` + `apiKey`，头只带 `Authorization`（boundary 交给 fetch）。证据：站点自身资产 `aigc.pb.js` 的 `/api/aigc/upload` 处理器逐字如此调用，并读 `data.download_url`。此前注册表 546 个 endpoint 里 271 个带必填媒体参数（142 视频 / 67 图像 / 26 3D / 9 音频）只能传公网 URL——没有图床时图生视频、图生 3D、语音克隆全部不可用。工具层做路径解析（相对路径按工作目录）、64MB 上限、扩展名推断类型、`download_url` 缺失即失败，返回里直接给「下一步把 downloadUrl 填进 input」。
+- **修 `http.request` 把 FormData/Blob 当普通对象 `JSON.stringify`**：非字符串 body 一律序列化成 `"{}"`，上传请求体被清空且看不出原因（上游只回 400）。现 multipart / Blob / ArrayBuffer / TypedArray / ReadableStream 原样透传，且不替调用方写 `content-type`（手写会丢 boundary）。
+- **新增 `app_create` 直接带 `enabled_capabilities` / `pinnedHostIp`**：旧路只有「先建项目 → 再 PATCH 能力」，中间那次 PATCH 要带配置版本号，并发写入 409 乐观锁失败后项目已建、能力未开，调用方容易误判创建失败而重duplicate建项目（白占免费配额）。现一次写进创建体；能力项去空去重截 16 条，`pinnedHostIp` 只收 IP 字面量。
+- **修 delete 的 deletion-status 兜底只写在文档里**：1.3.9 的 CHANGELOG/CONTRACT §2.1 声称「查 deletion-status 证伪重试」，代码实际只标 `ambiguous` 就返回。现按剩余预算（≤8s）真查一次 `/apps/{id}/deletion-status`：`deleted/done/succeeded/…` → 直接 `ok:true + verified`（别重试）；`deleting/pending/running/…` → 保留 ambiguous 并回 `deletionState/jobId`；探针本身失败则回 `deletionProbeError`。状态判定用集合精确匹配——`deleting` 含子串 `delet`，子串判据会把「正在删」误判成「已删」。
+- **修并发上限被当普通失败**：RunningHub 同账号并发 1，超额回 `TASK_QUEUE_MAXED` / `code 421` / `code 1520` / `Concurrency limit reached`。旧版落进通用 hint（空），模型当参数错立刻重提 → 队列越排越长、白烧一轮额度。现无论出现在 HTTP 失败还是 200 信封，统一回 `status:429 + retryAfter + 「上一个任务还在生成中，别连续重提」`，且上游自己给的 `Retry-After` 优先于写死的 60s。
+- **效率：`verifyWebToken` 加 `light` 模式**：纯验真（refresh 候选收养、浏览器兜底取令牌、刷新后校验）只要「这个令牌还有效吗」，旧版每次额外付 `/me/wallet-balance` + `/uc/getUserInfo` 两个 RTT，还要在 13s/45s 预算里抢时间。现 `light:true` 只打一条 `/vc/api/capabilities`（三条调用点已切换），显示名仍从 JWT claims 取；登录主流程（一键导入 / 粘贴令牌）保持全量，账号标签与余额不退化。
+- **文档纠偏**：1.3.9 条目里「查 deletion-status」按实际实现改回「5xx/408 一律进 ambiguous」，真正的探针落到本版；README 首句「全部站点功能」改为按实测覆盖面表述（17 个工具 / 93 个非管理端契约操作中的 35 个 + OpenAPI 任务通道）。
+
 ## 1.3.9 — 2026-12-11
 
 **第九轮自检版**：四条并行审计线重过 1.3.8 + 交叉复核，修掉 14 处真实缺陷，重点在「宿主三行采样注入残留被当问题」「单飞失败死令牌被收养」「共享建 app 加入方超预算」「refresh 候选旧令牌覆盖新令牌」「刷新链穿预算」「限流 Retry-After 丢失」。229/229 单测绿 + `scripts/check.mjs` 离线通过 + 全库零 FFFD。
@@ -13,7 +25,7 @@
 - **修 P3 WS 建 app 缓存过期回落注入旧 app**：竞速期间池缓存过期时 base 改用 unshift 前的上游副本、写回存 slice；APP_DELETING 重取补 deadlineAt 链。
 - **修 P3 globalThis 裸键抢占**：llm keyTasks / ws appCreateInflight 改命名空间槽 + instanceof 守卫（对齐 renew.slotMap）。
 - **修 P3 限流 Retry-After 丢失**：gallery（galleryItems/toolGallery）、rh-key（apiKeyStatus/authTagged）、vibex.call 业务 HTTP 失败分支透传 `status/retryAfter`。
-- **修 P3 delete ambiguous 漏 5xx/408**：任何 5xx 或 408 均进 ambiguous，按 CONTRACT §2.1 查 deletion-status 兜底，不诱导重提 delete。
+- **修 P3 delete ambiguous 漏 5xx/408**：任何 5xx 或 408 均进 ambiguous，不诱导重提 delete（deletion-status 探针见 1.3.10）。
 - **修 P3 setAppLlmProvider 不激活路由**：body 的 `llm_test` 由 false 改 true（对齐 switchCodingModel 实测），app_action 切模型后网页端首聊不再 unsupported。
 
 ## 1.3.8 — 2026-12-11

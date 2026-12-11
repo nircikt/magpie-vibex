@@ -633,7 +633,7 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     const candidate =
       scoped.webToken && newerWebToken(scoped.webToken, token) !== token ? { token: scoped.webToken } : pickBrowserToken()
     if (!candidate?.token || candidate.token === token) return null
-    const verified = await verifyWebToken(candidate.token, { fetchImpl, timeoutMs: 12_000 })
+    const verified = await verifyWebToken(candidate.token, { fetchImpl, timeoutMs: 12_000, light: true })
     if (!verified.ok) return null
     const expected = str(userId || scoped.userId || "")
     const got = str(verified.userId ?? "")

@@ -83,14 +83,27 @@ export async function request(options) {
   try {
     const init = { method, headers, signal: guard.signal }
     if (body !== undefined) {
-      init.body = typeof body === "string" ? body : JSON.stringify(body)
-      // 1.3.6：对象 body 自动 stringify 时补 content-type（fetch 对字符串 body 默认 text/plain）。
-      // 站点写操作客户端（vibex.mjs）原先没补，上游若强校验会 415/422；调用方显式给的优先。
-      if (typeof body !== "string") {
-        const h = new Headers(headers ?? {})
-        if (!h.has("content-type")) {
-          h.set("content-type", "application/json")
-          init.headers = h
+      // 1.3.10：multipart / 二进制 body 必须原样透传。旧版非字符串一律 JSON.stringify，
+      // FormData 会变成 "{}"、Blob 变成 "{}" —— 媒体上传（openapi/v2/media/upload/binary）
+      // 直接 400 且看不出原因。也不许补 content-type：boundary 由 fetch 自己生成。
+      const binary =
+        body instanceof FormData ||
+        (typeof Blob !== "undefined" && body instanceof Blob) ||
+        body instanceof ArrayBuffer ||
+        ArrayBuffer.isView(body) ||
+        (typeof ReadableStream !== "undefined" && body instanceof ReadableStream)
+      if (binary) {
+        init.body = body
+      } else {
+        init.body = typeof body === "string" ? body : JSON.stringify(body)
+        // 1.3.6：对象 body 自动 stringify 时补 content-type（fetch 对字符串 body 默认 text/plain）。
+        // 站点写操作客户端（vibex.mjs）原先没补，上游若强校验会 415/422；调用方显式给的优先。
+        if (typeof body !== "string") {
+          const h = new Headers(headers ?? {})
+          if (!h.has("content-type")) {
+            h.set("content-type", "application/json")
+            init.headers = h
+          }
         }
       }
     }

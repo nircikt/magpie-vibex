@@ -98,6 +98,11 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
     createApp: (body) => call("/apps", { method: "POST", body }),
     startApp: (appId) => call(`/apps/${encodeURIComponent(appId)}/start`, { method: "POST", body: {} }),
     deleteApp: (appId) => call(`/apps/${encodeURIComponent(appId)}`, { method: "DELETE" }),
+    // 删除结果兜底查询：CONTRACT.md §2.1 / CA@313691（GET {app_id, job_id, state}）。
+    // 1.3.10：delete 命中 5xx/408/超时/断网时上游可能已经建了删除 job，旧版只标 ambiguous 不查证，
+    // 用户只能自己去网页看。这里按剩余预算单次查询，把 job 真相带回工具结果。
+    deletionStatus: (appId, opts = {}) =>
+      call(`/apps/${encodeURIComponent(appId)}/deletion-status`, { timeout: opts.timeout }),
     appCapabilities: (appId, locale) =>
       call(`/apps/${encodeURIComponent(appId)}/capabilities`, { query: { locale } }),
     setAppLlmProvider: (appId, providerId) =>

@@ -3,6 +3,8 @@ import { newerWebToken, verifyWebToken } from "./auth.mjs"
 import { request, str, num, numMs } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { fetchCatalog } from "./llm.mjs"
+import { readFile } from "node:fs/promises"
+import { basename, extname, isAbsolute, resolve as resolvePath } from "node:path"
 import { apiKeyStatus, resetOpenapiKey, resolveChatKey } from "./rh-key.mjs"
 import { ensureFreshWeb } from "./renew.mjs"
 import { readSession, writeSession } from "./session.mjs"
@@ -172,7 +174,7 @@ export async function refreshWebToken(ctx = {}) {
       error: `服务端续期被拒（${why}），本机浏览器里也没有可用的 RunningHub 登录态`
     }
   }
-  const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: Math.max(1_000, refreshDeadline - Date.now()) })
+  const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: Math.max(1_000, refreshDeadline - Date.now()), light: true })
   if (!verified.ok) return { ok: false, reason: verified.reason, error: verified.error }
   // R6/N4：有账号作用域时强制验归属——浏览器里可能登录的是 B，绝不能把 B 的令牌写进 A 的分会话
   // （与 llm.freshWebToken 同判据：双方 userId 必须已知且相等）。无作用域（fp=""）才放行全局兜底。
@@ -627,6 +629,26 @@ async function toolAppCreate(ctx, args = {}) {
   const appType = str(args.appType || args.app_type || "web")
   const body = { name, app_type: appType, flow: appType }
   if (args.llmProviderId) body.llm_provider_id = str(args.llmProviderId)
+  // 1.3.10：创建时直接带上能力开关 / 钉住的出口 IP。
+  // 旧路只有「先建 → 再 PATCH」两步，中间那次 PATCH 要带版本号，并发写入会 409 乐观锁失败，
+  // 且失败后项目已经建好、能力却没开，调用方容易误以为创建失败而重复建项目（白占免费配额）。
+  const caps = Array.isArray(args.enabled_capabilities)
+    ? args.enabled_capabilities
+    : Array.isArray(args.capabilities)
+      ? args.capabilities
+      : null
+  if (caps) {
+    const clean = caps.map((item) => str(item).trim()).filter(Boolean).slice(0, 16)
+    if (clean.length) body.enabled_capabilities = clean
+  }
+  const pinned = str(args.pinnedHostIp || args.pinned_host_ip).trim()
+  if (pinned) {
+    // 只接受 IP 字面量：这条会写进项目配置影响域名解析，别把任意字符串透传给上游。
+    if (!/^[0-9a-fA-F:.]{3,64}$/u.test(pinned)) {
+      return { ok: false, error: `pinnedHostIp 不是合法 IP 字面量：${pinned.slice(0, 60)}` }
+    }
+    body.pinned_host_ip = pinned
+  }
   const result = await client.createApp(body)
   if (!result.ok) {
     const extra = /FREE_PROJECT_LIMIT_REACHED/u.test(str(result.error))
@@ -656,9 +678,34 @@ async function toolAppAction(ctx, args = {}) {
   }
   if (action === "delete") {
     if (args.confirm !== true) return { ok: false, error: "删除项目不可撤销：确认请传 confirm: true" }
+    const startedAt = Date.now()
     const result = await client.deleteApp(appId)
-    // 1.3.3：删除结果未知时标 ambiguous —— 否则模型会重试删除，第二次命中「项目不存在」被当成新错误
-    if (!result.ok) return { ...fail(result), ...ambiguousFields(result) }
+    if (!result.ok) {
+      // 1.3.9：删除结果未知时标 ambiguous —— 否则模型会重试删除，第二次命中「项目不存在」被当成新错误
+      const failed = { ...fail(result), ...ambiguousFields(result) }
+      if (!ambiguousOf(result)) return failed
+      // 1.3.10：兑现 CHANGELOG/CONTRACT §2.1 的 deletion-status 兜底——旧版只标 ambiguous 不查证。
+      // 按剩余预算（总 45s 里已用掉的扣掉，至少留 1s）单次查询，把上游真 state 带回结果。
+      const left = Math.max(1_000, Math.min(8_000, 45_000 - (Date.now() - startedAt)))
+      const probe = await client.deletionStatus(appId, { timeout: left })
+      const state = str(probe.ok ? probe.data?.state : "").toLowerCase()
+      const jobId = str(probe.ok ? probe.data?.job_id : "")
+      // 用集合精确匹配，不用子串：`deleting` 含 "delet"，子串判据会把「正在删」误判成「已删除」。
+      const DONE_STATES = new Set(["deleted", "done", "succeeded", "success", "completed", "complete", "gone", "removed", "ok"])
+      const BUSY_STATES = new Set(["pending", "running", "deleting", "deletion_pending", "deletion_in_progress", "queued", "in_progress", "progress", "busy", "processing"])
+      if (probe.ok && DONE_STATES.has(state)) {
+        return { ok: true, action, appId, verified: true, deletionState: state, ...(jobId ? { jobId } : {}), note: "初次 DELETE 响应丢失，但 deletion-status 证实删除已执行（不要重试）" }
+      }
+      if (probe.ok && BUSY_STATES.has(state)) {
+        return { ...failed, ambiguous: true, deletionState: state, ...(jobId ? { jobId } : {}), hint: "删除任务已在上游排队/执行中，不要重试；稍后用 apps 列表确认该项消失" }
+      }
+      // 查不到或状态未知：保留 ambiguous，但把上游原文带上，别让调用方凭猜测重试
+      return {
+        ...failed,
+        ...(probe.ok && state ? { deletionState: state } : {}),
+        ...(probe.ok ? {} : { deletionProbeError: str(probe.error).slice(0, 200) || "deletion-status 查询失败" })
+      }
+    }
     return { ok: true, action, appId }
   }
   if (action === "llm-provider") {
@@ -1101,6 +1148,19 @@ function quotaHint(text) {
   return /insufficient_quota|insufficient|余额不足|余额|balance/u.test(str(text)) ? BALANCE_HINT : undefined
 }
 
+// 1.3.10：RunningHub 并发上限（同账号同时只能跑一个任务）。
+// 证据：站点自身资产 aigc.pb.js 的 /api/aigc/submit 处理器把 TASK_QUEUE_MAXED / code 421 / code 1520 /
+// "Concurrency limit reached" 单独映射成 429 +「上一个任务还在生成中, 请等它完成后再试」。
+// 旧版本插件把这类错当普通业务失败（hint 为空），模型会立刻重提 → 队列越排越长、白扣一轮额度。
+const QUEUE_MAXED_RE = /TASK_QUEUE_MAXED|Concurrency limit reached|"code"\s*:\s*421\b|"code"\s*:\s*1520\b|任务队列已满|并发上限/u
+function queueMaxedHint(text) {
+  return QUEUE_MAXED_RE.test(str(text)) ? "上一个任务还在生成中（同账号并发上限 1）：等它跑完再提交，别连续重提。" : undefined
+}
+function queueMaxedOf(text) {
+  if (!QUEUE_MAXED_RE.test(str(text))) return {}
+  return { status: 429, retryAfter: "60", hint: queueMaxedHint(text) }
+}
+
 function openApiBizError(json) {
   const code = json?.errorCode ?? json?.code
   const message = str(json?.errorMessage ?? json?.msg)
@@ -1108,11 +1168,15 @@ function openApiBizError(json) {
   // 豁免码与 vibex.mjs 站点客户端统一：0 与 200 都是成功信封
   if (Number(code) === 0 || Number(code) === 200) return null
   const text = `${code} ${message}`.trim()
+  // 1.3.10：并发上限在 200 信封里同样出现（code 421/1520 或 msg=TASK_QUEUE_MAXED），此时不是参数错。
+  const queued = queueMaxedOf(text)
   return {
     ok: false,
     code: String(code),
     error: text,
+    ...(queued.status ? { status: queued.status, retryAfter: queued.retryAfter } : {}),
     hint:
+      queued.hint ??
       quotaHint(text) ??
       (/APIKEY|API_KEY|806|1602/u.test(text)
         ? "API Key 无效或无模型 API 权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true），或到 https://www.runninghub.cn/user-center/api-key 手动复制企业级-共享 key。"
@@ -1125,8 +1189,8 @@ async function toolGenerate(ctx, args = {}) {
   // （qurey / poll / cancel）都会落进下面的 submit 分支 —— 也就是「真提交一个付费任务」。
   // 先校验参数还有个好处：缺 key 时不会用「缺少 API Key」盖掉「action 写错了」。
   const action = str(args.action || "submit").toLowerCase()
-  if (action !== "submit" && action !== "query") {
-    return { ok: false, error: `不支持的 action: ${action}（只接受 submit | query）` }
+  if (action !== "submit" && action !== "query" && action !== "upload") {
+    return { ok: false, error: `不支持的 action: ${action}（只接受 submit | query | upload）` }
   }
   const credential = currentCredential(ctx?.directory, str(args.account_key).trim() || undefined)
   if (!credential?.apiKey) {
@@ -1182,6 +1246,89 @@ async function toolGenerate(ctx, args = {}) {
       ...(status ? {} : { error: "上游未返回任务状态（status 缺失），请稍后重试 query 或核对 taskId。" })
     }
   }
+  // ---- upload：媒体上传（1.3.10 新增）------------------------------------
+  // 证据：站点自身资产 aigc.pb.js 的 /api/aigc/upload 处理器逐字调用
+  //   POST https://www.runninghub.cn/openapi/v2/media/upload/binary
+  //   multipart 字段 file + apiKey，头 Authorization: Bearer <RH key>
+  //   → {code, data:{download_url|downloadUrl, fileName|filename, size, type}}
+  // 为什么必须有：注册表 546 个 endpoint 里 271 个带必填媒体参数（142 video / 67 image / 26 3d / 9 audio），
+  // 没有本机上传就只能传公网 URL —— 图生视频、图生 3D、语音克隆在没有图床时全不可用。
+  if (action === "upload") {
+    const rawPath = str(args.filePath || args.file).trim()
+    if (!rawPath) return { ok: false, error: "upload 需要 filePath（本机文件路径；相对路径按工作目录解析）" }
+    const abs = isAbsolute(rawPath) ? rawPath : resolvePath(str(ctx?.directory) || process.cwd(), rawPath)
+    let bytes
+    try {
+      bytes = await readFile(abs)
+    } catch (error) {
+      return { ok: false, error: `读不到文件：${abs}（${str(error?.code) || str(error?.message) || "未知错误"}）` }
+    }
+    if (!bytes.length) return { ok: false, error: `文件为空：${abs}` }
+    // 上游处理大文件很慢，且宿主工具预算只有 55s：超过 64MB 直接拒绝，别把预算耗在读盘+上传上。
+    if (bytes.length > 64 * 1_024 * 1_024) {
+      return { ok: false, error: `文件过大：${(bytes.length / 1_048_576).toFixed(1)}MB（上限 64MB）` }
+    }
+    const ext = extname(abs).toLowerCase()
+    const AUDIO_EXT = new Set([".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"])
+    const VIDEO_EXT = new Set([".mp4", ".mov", ".webm", ".mkv", ".avi"])
+    const ZIP_EXT = new Set([".zip"])
+    const fileType = str(args.fileType || args.file_type).trim().toLowerCase() ||
+      (AUDIO_EXT.has(ext) ? "audio" : VIDEO_EXT.has(ext) ? "video" : ZIP_EXT.has(ext) ? "zip" : "image")
+    if (!["image", "audio", "video", "zip"].includes(fileType)) {
+      return { ok: false, error: `fileType 只能是 image | audio | video | zip（收到 ${fileType}）` }
+    }
+    const form = new FormData()
+    const name = basename(abs) || `upload${ext || ""}`
+    form.append("file", new Blob([bytes]), name)
+    form.append("fileType", fileType)
+    form.append("apiKey", credential.apiKey)
+    const result = await request({
+      url: `${OPENAPI}/media/upload/binary`,
+      method: "POST",
+      // 不写 content-type：让 fetch 自己带 multipart boundary（手写会把 boundary 写丢 → 上游 400）。
+      headers: { Authorization: `Bearer ${credential.apiKey}` },
+      body: form,
+      timeoutMs: genTimeout(40_000),
+      fetchImpl: ctx.fetchImpl,
+      signal: ctx.signal
+    })
+    if (!result.ok) {
+      const text = errText(result)
+      return {
+        ok: false,
+        status: result.status,
+        reason: result.reason,
+        error: text,
+        ...retryAfterOf(result),
+        hint:
+          /APIKEY|API_KEY|806|1602|TOKEN_INVALID/u.test(text)
+            ? "API Key 无效或无上传权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true）。"
+            : quotaHint(text),
+        // 上传不产生计费任务，但重传可能留下孤儿文件；如实标注而不是让调用方当成普通失败。
+        ...(ambiguousOf(result) ? { ambiguous: true } : {})
+      }
+    }
+    const data = result.json?.data && typeof result.json.data === "object" ? result.json.data : result.json ?? {}
+    const downloadUrl = str(data.download_url || data.downloadUrl || data.url)
+    if (!downloadUrl) {
+      return {
+        ok: false,
+        status: result.status,
+        error: "上游未返回 download_url（上传可能未成功）",
+        raw: capPayload(result.json, 1_500)
+      }
+    }
+    return {
+      ok: true,
+      action,
+      filePath: abs,
+      type: str(data.type) || fileType,
+      fileName: str(data.fileName || data.filename) || name,
+      size: str(data.size) || String(bytes.length),
+      downloadUrl,
+      next: "把 downloadUrl 原样填进 generate action=submit 的 input 里对应媒体字段（如 imageUrl / videoUrl / audioUrl）"
+    }
+  }
   const endpoint = str(args.endpoint).trim()
   if (!endpoint) {
     return {
@@ -1229,6 +1376,9 @@ async function toolGenerate(ctx, args = {}) {
   })
   if (!result.ok) {
     const ambiguous = ambiguousOf(result)
+    // 1.3.10：并发上限（TASK_QUEUE_MAXED / 421 / 1520）优先判，别落进通用 hint——否则模型把它当参数错无限重提。
+    const queued = queueMaxedOf(errText(result))
+    const upstreamRetry = retryAfterOf(result)
     return {
       ok: false,
       status: result.status,
@@ -1238,8 +1388,11 @@ async function toolGenerate(ctx, args = {}) {
       ...(ambiguous ? { ambiguous: true } : {}),
       error: errText(result),
       // 1.3.7：429 限流透传 Retry-After（契约「429 带 Retry-After」）。
-      ...retryAfterOf(result),
+      ...upstreamRetry,
+      // 上游自己给了 Retry-After 就用它的，别被写死的 60 盖掉。
+      ...(queued.status ? { status: queued.status, ...(upstreamRetry.retryAfter ? {} : { retryAfter: queued.retryAfter }) } : {}),
       hint:
+        queued.hint ??
         quotaHint(errText(result)) ??
         (ambiguous
           ? "提交结果未知（请求已发出但没读到响应）：先到 RunningHub 控制台或 vault 里核对是否已生成任务，别直接重提。"
@@ -1360,13 +1513,20 @@ export const TOOL_DEFINITIONS = {
     execute: toolApps
   },
   app_create: {
-    description: "新建一个 VibeX 项目（网站/小程序/自定义）。会启动容器，返回项目 id 与预览地址。",
+    description:
+      "新建一个 VibeX 项目（网站/小程序/自定义）。会启动容器，返回项目 id 与预览地址。可选 enabled_capabilities / pinnedHostIp 一次写进创建体（省掉「建完再 PATCH 开能力」的 3 步，也避开 PATCH 的乐观锁版本竞态）。",
     args: {
       type: "object",
       properties: {
         name: { type: "string", description: "项目名" },
         appType: { type: "string", enum: ["web", "mini_program", "custom"], description: "默认 web" },
         llmProviderId: { type: "string", description: "编码模型 id（先用 code_models 工具查，如 free-deepseek-v4.1-flash）" },
+        enabled_capabilities: {
+          type: "array",
+          items: { type: "string" },
+          description: "创建时即开启的站点能力（如 data_storage、user_login、file_upload），最多 16 条"
+        },
+        pinnedHostIp: { type: "string", description: "绑定自定义域名时钉住的出口 IP（IPv4/IPv6 字面量）" },
         account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
@@ -1518,14 +1678,16 @@ export const TOOL_DEFINITIONS = {
   },
   generate: {
     description:
-      "用 RunningHub OpenAPI v2 跑任务型模型：action=submit 传 endpoint + input 提交任务拿 taskId，action=query 用 taskId 查状态与结果。除图像/视频外，同一 submit 通道也可达上游音频（MiniMax speech/豆包语音/Qwen3-TTS 等 43 个语音端点）与 3D 生成（48 个端点）——无专用工具，endpoint 传对即可。需 API Key（个人 key 可过鉴权，按量计费）。",
+      "用 RunningHub OpenAPI v2 跑任务型模型：action=submit 传 endpoint + input 提交任务拿 taskId，action=query 用 taskId 查状态与结果，action=upload 先把本机图片/音频/视频/zip 上传拿 downloadUrl（注册表里 271 个 endpoint 的媒体入参必须是可访问 URL，没有 upload 就只能靠公网图床）。除图像/视频外，同一 submit 通道也可达上游音频（MiniMax speech/豆包语音/Qwen3-TTS 等 43 个语音端点）与 3D 生成（48 个端点）——无专用工具，endpoint 传对即可。需 API Key（个人 key 可过鉴权，按量计费）。",
     args: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["submit", "query"], description: "默认 submit" },
+        action: { type: "string", enum: ["submit", "query", "upload"], description: "默认 submit" },
         endpoint: { type: "string", description: "模型 endpoint（「厂商/模型」slug，最多三段），如 rhart-image-n-pro/text-to-image、bytedance/doubao-seed-tts-2.0" },
         input: { type: "object", description: "模型入参，如 {prompt, aspectRatio, resolution}", additionalProperties: true },
         taskId: { type: "string", description: "action=query 时的任务 id" },
+        filePath: { type: "string", description: "action=upload 时的本机文件路径（相对路径按工作目录解析，上限 64MB）" },
+        fileType: { type: "string", enum: ["image", "audio", "video", "zip"], description: "action=upload 时的媒体类型，省略则按扩展名推断" },
         account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false

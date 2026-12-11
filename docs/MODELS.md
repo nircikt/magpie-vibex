@@ -115,7 +115,9 @@ UC API Key 接口（主站 bundle 实测）：
 
 ## AIGC 模型：546 个 endpoint（model-registry.public.json，public-2026-04-29）
 
-output_type 分布：video 241 / image 138 / LLM 文本 76 / 3d 48 / audio 43。主要家族（数量）：Kling 51、Seedance 32、MiniMax 30、Vidu 26、Wan+alibaba 25+42、Seedream 25、RHArt 全能聚合 59+49+8+17+26+8、Tripo ~40、TopazLabs 19、Mureka 17、PixVerse 15、HiTem3D 14、Marble 13 等。每个 endpoint 带 `endpoint/output_type/category/params` 完整参数 schema，可直接用 `generate` 编程调用（如 `rhart-image-n-pro/text-to-image`）。
+output_type 分布：video 241 / image 138 / LLM 文本 76 / 3d 48 / audio 43。主要家族（数量）：Kling 51、Seedance 32、MiniMax 30、Vidu 26、Wan+alibaba 25+42、Seedream 25、RHArt 全能聚合 59+49+8+17+26+8、Tripo ~40、TopazLabs 19、Mureka 17、PixVerse 15、HiTem3D 14、Marble 13 等。每个 endpoint 带 `endpoint/output_type/category/params` 完整参数 schema，可用 `generate` 编程调用（如 `rhart-image-n-pro/text-to-image`）。
+
+注意：注册表本身**不随插件发布**（`vibex-re/` 是开发期的抓包证据目录，不进 npm/plugin 包）。插件内没有任何「按 endpoint 查参数 schema」的工具，`input` 的字段名要么来自上游模型文档，要么来自你自己的抓包核对；工具只做 endpoint 形状校验（slug、段数、拒 `..`/绝对 URL）。带必填媒体字段的 271 个 endpoint 需要先把本机文件换成 URL（`generate action=upload`）。
 
 官方文档口径：视频 322 / 图像 189 / 音频 47 / 3D 16 个模型（runninghub-api-doc-cn/llms.txt）。GPT/Gemini 在 AIGC registry 无独立家族；Claude 仅出现在编码侧 custom 档。
 

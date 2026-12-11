@@ -134,8 +134,13 @@ export function vibexHeaders(key, extra = {}) {
 /**
  * 验真：/vc/api/capabilities 是最轻的鉴权探针（实测未登录 401 TOKEN_MISSION，登录 200）。
  * 同时用 /vc/api/me/wallet-balance 拿余额当账号标签的一部分。
+ *
+ * 1.3.10：`light:true` 只跑 capabilities 就返回（不发 wallet-balance / getUserInfo）。
+ * 纯验真路径（续期候选、浏览器兜底、刷新后校验）只要「这个令牌还有效吗」，
+ * 却各付两个额外 RTT，还要在 13s/45s 预算里抢时间——一条 200 的 capabilities 就够判活。
+ * 登录主流程（methods.completeLogin / 一键导入）仍用全量，账号标签与余额照旧。
  */
-export async function verifyWebToken(token, { fetchImpl, signal, timeoutMs = 15_000 } = {}) {
+export async function verifyWebToken(token, { fetchImpl, signal, timeoutMs = 15_000, light = false } = {}) {
   const headers = vibexHeaders(token)
   const capabilities = await request({ url: `${API}/capabilities`, headers, timeoutMs, fetchImpl, signal })
   if (!capabilities.ok) {
@@ -156,6 +161,19 @@ export async function verifyWebToken(token, { fetchImpl, signal, timeoutMs = 15_
   const userId = str(claims?.sub) || str(claims?.userId)
   const name =
     str(claims?.nickName) || str(claims?.user_name) || str(claims?.username) || (userId ? `RH·${userId.slice(-6)}` : "VibeX")
+  if (light) {
+    // 纯验真：capabilities 200 + 信封非鉴权错即可判活，不再为 wallet/profile 多付两个 RTT。
+    return {
+      ok: true,
+      userId,
+      name,
+      expiresAt: jwtExpiry(token),
+      capabilities: capabilities.json ?? null,
+      wallet: null,
+      profile: null,
+      light: true
+    }
+  }
   // 钱包与资料互不依赖：并行拿，省一个串行 RTT（验真总时长 15+15+12 → 15+max(15,12)）。
   const [account, profile] = await Promise.all([
     request({ url: `${API}/me/wallet-balance`, headers, timeoutMs, fetchImpl, signal }),

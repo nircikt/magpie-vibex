@@ -146,7 +146,7 @@ export function createVibexPlugin(options = {}, fetchImpl) {
             }
             return undefined
           }
-          const verified = await verifyWebToken(candidate, { fetchImpl: doFetch, timeoutMs: Math.max(1_000, deadline - Date.now()) })
+          const verified = await verifyWebToken(candidate, { fetchImpl: doFetch, timeoutMs: Math.max(1_000, deadline - Date.now()), light: true })
           if (!verified?.ok) return undefined
           // R2/N4：归属闸对齐 llm.freshWebToken——双方 userId 必须已知且相等，任一方未知即拒绝收养
           // （否则 userId 缺失时可把浏览器里 B 的令牌续进 A）。
