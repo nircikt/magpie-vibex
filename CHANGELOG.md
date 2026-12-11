@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## 1.3.14 — 2026-12-12
+
+**第十四轮全面自检版**：三路并行审计（写路径与生成链 / 凭据登录续期存储 / 网关装载与模型声明）+ lead 全量自审，修掉 18 处真实缺陷。311/311 单测绿（新增 `tests/round16-fixes-1314.test.mjs` 7 条回归）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。
+
+- **修 P1：空凭据具名账号认领全局会话文件里的他人令牌（跨账号泄漏）**。具名账号记录存在但凭据全空时 `credentialFingerprint` 返回 `""`，`accountSession` 走 `fp=""` 分支直读全局 `vibex-session.json`，绕过全部归属闸把他人令牌/身份缝进该账号（A 的工具静默烧 B 额度）。现空凭据且无 userId 时直接返回、绝不借全局会话；无账号库的全局兜底分支不受影响。
+- **修 P2：模型附件判据漏 pdf（1.3.13 回归）**。`hostModalities` 把 `file/document` 归一成 `pdf` 后，`boolBits` attachment 判据仍按原词检查，纯 PDF 模型 `attachment:false` 被静默关闭附件能力。现补 `pdf` 词，与模态归一同源。
+- **修 P2：SSE DONE 子串误判吞流**。正文回显字面 `data:[DONE]` 被旧正则 `/data:\s*\[DONE\]/u` 当终止符，提前 cancel、静默半截答案记 200。现整行锚定 `(?:^|[\r\n])data:[ \t]*\[DONE][ \t]*(?:[\r\n]|$)`，紧凑/Tab/CRLF/无尾换行/跨块半行五形态回归全过，回显不误杀。
+- **修 P2：计费通道业务码畸形信封 fail-open（O1 漂移）**。`openApiBizError` 用 `Number(code)` 判 0/200，`Number([])/Number(false)/Number(" ")=0` 把畸形信封当成功（generate submit/query 假成功）。现与 `vibex.call` 同源 numericCode 守卫，畸形码 fail-closed；`switchCodingModel` 同型对齐。
+- **修 P2：收养闸拒收时已轮换的一次性 refresh_token 被丢弃**。服务端续期成功即消费旧 seed、滚出新 refresh；若新 access 被收养闸拒（回显/exp 倒退/sub 缺失），新 refresh 旧版不落盘 → 续期链断、下次必 412。现拒收路径浅合并只写 `refreshToken`（不收养 access/他人 sub），链可自愈。
+- **修 P2：duck-signal 防御家族全量收口**。`tools.raceSignal` / `usage.raceCancel` / `llm:249` 清理非可选 `removeEventListener` → 缺 remove 的包装对象清理时抛、Promise 永不 settle（工具/额度卡挂死）；`ws-bridge.runOnce` 复用与新建两路径、`usage.raceCancel` 无 typeof 守卫的 `addEventListener` 同步抛（整轮免费对话崩成 internal）。现统一 typeof 守卫 + 可选链，鸭子 signal 只当「不可取消」。
+- **修 P3：四读取器 metadata vs 顶层 key 择优（O1 同源）**。`metadata.vibexToken` 无条件压过更新的顶层 key，外部部分写（import/GUI 只改 key）让旧 metadata 停旧 → 静默 412。store/llm/plugin/usage 四处一律两枚皆 web 时取 `newerWebToken`。
+- **修 P3：200 业务失败产出 `reason:"ok"` 矛盾对象**。renew/rh-key 在 `result.reason="ok"` 时拼进失败对象，诊断失真。现对齐 authTagged：非 ok 传输真因才用，否则归 `http`。
+- **修 P3：decodeJwtShape 接受数组载荷 / tenantOf 畸形 sub 碰撞**。数组载荷被当 claims 占 web 槽；`sub:false→"false"`、`sub:{...}→"[object Object]"` 让不同畸形令牌折叠同一租户串。现数组拒收；sub 只认 string/number，判不了回落令牌哈希。
+- **修 P3：isVibexAuthFailure 对畸形 code 强转**。`Number([412])=412` 误判 auth，与 call() 不同源。现与 numericCode 同守卫，数组等畸形值不再强转。
+- **修 P3：网关错误信封字符串 error 被吞成 200 透传**。`{"error":"字符串"}` 旧版只认 object → 假成功。现非空字符串 error 归一为 502 业务失败。
+- **修 P3：429 一律追加余额文案**。纯限流 429 被贴「余额不足」，宿主当不重试的余额耗尽跳过 failover。现仅命中 insufficient/quota/余额/额度 时追加。
+- **修 P3：usage 部分失败缓存粒度**。lite 腿失败而 points 回空 `data:{}`（truthy）时整份按 60s 成功缓存，瞬态失败 60s 内额度窗空白。现按实报腿数分级：双腿 60s / 单腿 30s / 全失败 5s。
+- **修 P3：serverRefresh shape 分支覆盖首域证据**。1.3.8 只守了 failure 分支，次域 shape 失败仍覆盖首域 500 真因。现 shape 分支同加 `!last.host && !last.json` 守卫。
+- **修 P3：本地导入 dedup 丢强证据 → 多账号排序选错**。同 token 先以裸 JWT weak 出现后，旧文件的 host+key 强证据被 skip，一键导入可能导入错账号。现遇强证据升级已有 weak 记录。
+- **修 P3：delete 兜底探针预算写死 45s 穿 ctx.budgetMs**。客户端钳制后删除兜底仍按硬编码 45s 计剩余，预算 6s 时总耗时穿到 14s。现按 `ctx.budgetMs` 计剩余，与 publish/generate 口径一致。
+- **修 P3：app_create/remix 成功信封形状漂移 fail-open + 嵌套 data 不解包**。`code:0 data:{}` 旧版 `ok:true appId:""`，嵌套 `data.data` 工具层不解包（免费通道解）。现对齐 `createDefaultApp` 解包路径，空 appId fail-closed。
+- **修 P3：publish slugCheck 失败不标 degraded、auth 被吞**。slugCheck 500/401 时 `ok:true` 无 degraded，令牌轮换竞态断自愈。现 slugCheck 失败计入 degraded/errors，`reason:"auth"` 直接 fail 让包装层刷新重跑。
+- **修 P3：vibex.call HTTP 层 auth 分支丢 Retry-After**。429/401 带 Retry-After 时 HTTP auth 分支不透传，工具层拿不到退避依据。现与其余三分支同源透传。
+
 ## 1.3.13 — 2026-12-11
 
 **第十三轮全面自检版**：三路并行审计（流式/生成通道 / 站点客户端与只读工具 / 装配层与契约面与模型声明）+ lead 自审，修掉 20 处真实缺陷。304/304 单测绿（新增 `tests/round15-fixes-1313.test.mjs` 23 条回归，round14 模态断言同步收紧到宿主词表）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。

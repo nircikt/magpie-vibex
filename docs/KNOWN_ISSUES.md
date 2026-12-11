@@ -325,3 +325,34 @@ Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
 - **P3 模态词表**：hostModalities 归一 file/document→pdf（静态表+动态条目，布尔位不变）；round14 断言收紧。
 
 验证：304/304 单测绿（新增 tests/round15-fixes-1313.test.mjs 23 条）+ check.mjs 离线通过 + 全库零 FFFD。工作区 KNOWN_ISSUES.md BUG #322。
+
+
+## BUG #354 / 1.3.14：第十四轮全面自检修复 18 处（P1×1、P2×5、P3×12）
+
+三路并行审计（写路径与生成链 / 凭据登录续期存储 / 网关装载与模型声明）+ lead 全量自审，在 1.3.13 基础上新发现并修复 18 处真实缺陷。工作区 KNOWN_ISSUES.md BUG #354。
+
+**P1：空凭据具名账号认领全局会话文件里的他人令牌（跨账号泄漏）**。具名账号记录存在但凭据全空时 `credentialFingerprint` 返回 `""`，`accountSession` 走 `fp=""` 分支直读全局 `vibex-session.json`，绕过全部归属闸把他人令牌/身份缝进该账号。现空凭据且无 userId 时直接返回、绝不借全局会话；无账号库的全局兜底分支不受影响。
+
+**P2（5 处）**：
+- **attachment/pdf 回归（1.3.13 引入）**：`hostModalities` 归一 `file/document→pdf` 后 boolBits attachment 判据未同步，纯 PDF 模型附件被静默关闭。补 `pdf` 词。
+- **SSE DONE 子串误判吞流**：正文回显 `data:[DONE]` 被旧正则当终止符提前 cancel、静默半截 200。现整行锚定 `(?:^|[\r\n])data:[ \t]*\[DONE][ \t]*(?:[\r\n]|$)`，五形态回归全过。
+- **计费通道畸形码 fail-open（O1）**：`openApiBizError` 用 `Number(code)` 判 0/200，`[]/false/" "` 被当成功。现与 `vibex.call` 同源 numericCode 守卫；`switchCodingModel` 同型对齐。
+- **收养闸拒收时已轮换的一次性 refresh_token 被丢弃**：续期成功即消费旧 seed、滚出新 refresh；access 被收养闸拒时新 refresh 旧版不落盘 → 链断、下次必 412。现拒收路径浅合并只写 `refreshToken`（不收养 access/他人 sub）。
+- **duck-signal 防御家族全量收口**：`tools.raceSignal` / `usage.raceCancel` / `llm:249` 清理非可选 `removeEventListener` → 缺 remove 的包装对象清理时抛、Promise 永不 settle（工具/额度卡挂死）；`ws-bridge.runOnce` 两路径、`usage.raceCancel` 无 typeof 守卫的 `addEventListener` 同步抛（整轮免费对话崩成 internal）。现统一 typeof 守卫 + 可选链。
+
+**P3（12 处）**：
+- 四读取器（store/llm/plugin/usage）metadata vs 顶层 key 两枚皆 web 时取 `newerWebToken` 择优（O1 同源）。
+- renew/rh-key 200 业务失败产出 `reason:"ok"` 矛盾对象 → 对齐 authTagged 归 `http`。
+- decodeJwtShape 接受数组载荷 → 拒收；tenantOf sub 只认 string/number，判不了回落令牌哈希。
+- isVibexAuthFailure 畸形 code 强转（`Number([412])=412`）→ 与 numericCode 同守卫。
+- 网关错误信封字符串 `error` 被吞成 200 透传 → 非空字符串归一 502。
+- 429 一律追加余额文案 → 仅命中 insufficient/quota/余额/额度 时追加。
+- usage 部分失败缓存粒度：points 回空 `data:{}` 被当成功 60s → 按实报腿数分级（双腿 60s/单腿 30s/全失败 5s）。
+- serverRefresh shape 分支覆盖首域证据 → 同加 `!last.host && !last.json` 守卫。
+- 本地导入 dedup 丢强证据 → 遇强证据升级已有 weak 记录。
+- delete 兜底探针预算写死 45s 穿 ctx.budgetMs → 按 ctx.budgetMs 计剩余。
+- app_create/remix 成功信封形状漂移 fail-open + 嵌套 data 不解包 → 对齐 createDefaultApp 解包，空 appId fail-closed。
+- publish slugCheck 失败不标 degraded、auth 被吞 → 计入 degraded/errors，reason:"auth" 直接 fail 让包装层刷新重跑。
+- vibex.call HTTP 层 auth 分支丢 Retry-After → 与其余三分支同源透传。
+
+验证：311/311 单测绿（新增 `tests/round16-fixes-1314.test.mjs` 7 条回归）+ check.mjs 离线通过 + 全库零 FFFD + E2E `magpie provider test vibex free-qwen-3.8-max` chat 4465ms 通过。commit `2918729a267c0d891e237aeaeb0f5c03bec58408`，安装规格 `github:nircikt/magpie-vibex#2918729a267c0d891e237aeaeb0f5c03bec58408`。
