@@ -127,3 +127,8 @@ output_type 分布：video 241 / image 138 / LLM 文本 76 / 3d 48 / audio 43。
 - 三种余额：新版积分制（`billing_version: NEW`，`/uc/point/summary` 的 balancePoint + 分桶）与旧版 RH币+钱包并存；门槛 lite_paid ¥10/1000 积分、pro/ultra ¥30/3000 积分；充值页 `https://www.runninghub.cn/vip-rights/1`（AIGC 余额不足跳 `/vip-rights/4`）。
 - 创作者 markup：对访客调用 RunningHub 模型加价 0-100%，SKU 或 family（endpoint 前缀）钉住，最多 50 条；每日加价金额有平台上限。**插件未封装 markup 接口**，请在 VibeX 网页操作。
 - 能力配置（`/vc/api/capabilities/options` 实测）：必需 `rh-aigc`（生图生视频）、`rh-llm`（LLM 文本）、`rh-ai-app`（AI 应用接入）；可选 `rh-login`、`local-auth`、`rh-agent`。对应插件工具 `capabilities`。
+
+## cost 单位与模态词表（1.3.13 审计口径）
+
+- `provider.models` 的 `cost:{input,output}` 是上游 `pricing.input/output.amount` **原样透传**，数据单位列全为 **CNY/1K token**（如 qwen3.8-flash-next 0.0008、kimi-k3 0.02）。仅供展示，不参与路由/倍率（倍率走 `rate=pricing.discountRate`）。宿主契约对 cost 单位沉默：若按 OpenCode 血统的 per-1M 惯例解释，需自行 ×1000；插件不擅自换算，避免双重缩放。
+- 契约面模态数组（config 静态表与 provider.models 的 `modalities.input/output`）只使用宿主五词表 `text/image/audio/video/pdf`：上游 `input_modalities` 里的 `file`/`document` 一律归一为 `pdf`（1.3.13 前原样透传，目录降级态 glm-5.4 与 doubao-seed 系 5 个模型的 PDF 输入不按宿主词表表态）。布尔能力位不受影响（`capabilities.input.pdf` 本就认 document/file/pdf 三词）。

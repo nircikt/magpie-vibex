@@ -434,6 +434,9 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs, si
       if (status === 502 && /insufficient|quota|余额|额度/u.test(`${message} ${str(err?.code)} ${str(json.code)}`)) status = 429
       const extra = {}
       if (status >= 500) extra["X-Magpie-Sign-In"] = "kept"
+      // 1.3.13：200 信封藏 code 401 与 HTTP 401 同口径恒带 kept（1.3.12 只修了 HTTP 路径）——
+      // 纯 key 账号裸 401 会被宿主标 signIn:expired 短路，reset 指引只出现一次。
+      if (status === 401) extra["X-Magpie-Sign-In"] = "kept"
       if (status === 429) extra["Retry-After"] = "60"
       const finalMessage = status === 429 ? `${message}（${BALANCE_HINT}）` : message
       return jsonResponse(status, { error: { message: finalMessage, type: "vibex_gateway_error" } }, extra)
@@ -540,7 +543,8 @@ function wrapGatewaySseIdle(response, idleMs) {
             // "data: [DONE]"（12 字符）跨块被截断就认不出，正常完成被误报 truncated。
             const lastNl = text.lastIndexOf("\n")
             tail = (lastNl >= 0 ? text.slice(lastNl + 1) : text).slice(-64)
-            if (/data: \[DONE\]/u.test(text)) {
+            // 1.3.13：SSE 规范冒号后空白可选——紧凑 data:[DONE] 旧版认不出，正常完成被误报 truncated。
+            if (/data:\s*\[DONE\]/u.test(text)) {
               sawDone = true
               reader.cancel().catch(() => {})
               break
@@ -886,8 +890,15 @@ function openAiUsage(usage) {
   return { prompt_tokens: input, completion_tokens: output, total_tokens: input + output }
 }
 
-function completionPayload({ id, model, text, usage, finishReason = "stop", truncated, truncatedChars }) {
+function completionPayload({ id, model, text, usage, finishReason = "stop", truncated, truncatedChars, chargedPoints, billingStatus }) {
   const converted = openAiUsage(usage)
+  // 1.3.13：计费/截断扩展字段统一走 vibex 命名空间（宿主非流式 usage 归一会丢插件扩展字段，
+  // 流式 SSE 才保留——对账真值以流式出口为准，O13）。未报一律省略。
+  const vibex = {
+    ...(truncated ? { truncated: true, truncatedChars } : {}),
+    ...(chargedPoints !== undefined && chargedPoints !== null ? { chargedPoints } : {}),
+    ...(billingStatus ? { billingStatus } : {})
+  }
   return {
     id,
     object: "chat.completion",
@@ -896,7 +907,7 @@ function completionPayload({ id, model, text, usage, finishReason = "stop", trun
     choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: finishReason }],
     ...(converted ? { usage: converted } : {}),
     // 1.3.11：免费通道历史截断如实暴露，宿主/用户能看到而不是静默丢上下文。
-    ...(truncated ? { vibex: { truncated: true, truncatedChars } } : {})
+    ...(Object.keys(vibex).length > 0 ? { vibex } : {})
   }
 }
 
@@ -1019,7 +1030,7 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
       debugLog("freeChatResult", { ok: result.ok, ms: Date.now() - startedAt, textLen: str(result.text).length, error: result.ok ? undefined : str(result.error) })
       if (!result.ok) return freeErrorResult(result)
       if (str(result.text) === "") return freeErrorResult(EMPTY_RESULT)
-      return jsonResponse(200, completionPayload({ id, model, text: str(result.text), usage: result.usage, truncated: result.truncated, truncatedChars: result.truncatedChars }))
+      return jsonResponse(200, completionPayload({ id, model, text: str(result.text), usage: result.usage, truncated: result.truncated, truncatedChars: result.truncatedChars, chargedPoints: result.chargedPoints, billingStatus: result.billingStatus }))
     })()
   }
 
@@ -1196,9 +1207,14 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
               push(chunk({ content: finalText }))
             }
             const streamUsage = openAiUsage(result.usage)
+            const streamVibex = {
+              ...(result.truncated ? { truncated: true, truncatedChars: result.truncatedChars } : {}),
+              ...(result.chargedPoints !== undefined && result.chargedPoints !== null ? { chargedPoints: result.chargedPoints } : {}),
+              ...(result.billingStatus ? { billingStatus: result.billingStatus } : {})
+            }
             const streamExtra = {
               ...(streamUsage ? { usage: streamUsage } : {}),
-              ...(result.truncated ? { vibex: { truncated: true, truncatedChars: result.truncatedChars } } : {})
+              ...(Object.keys(streamVibex).length > 0 ? { vibex: streamVibex } : {})
             }
             push(chunk({}, "stop", streamExtra))
             push(encoder.encode("data: [DONE]\n\n"))

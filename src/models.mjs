@@ -71,6 +71,15 @@ function modalityOf(model, fallback) {
   }
 }
 
+// 1.3.13：宿主 MODALITIES 词表只有 text/image/audio/video/pdf 五词；上游 input_modalities 里的
+// file/document 必须归一成 pdf 再进契约面（静态表/动态条目同源）。旧版原样透传上游词汇，
+// 目录降级态这 5 个模型的 PDF 输入在宿主侧不按词表表态（可能回退 models.dev 投票）。
+// 布尔位不受影响：boolBits 本就认 document/file/pdf 三词。
+function hostModalities(modalities) {
+  const norm = (arr) => [...new Set((Array.isArray(arr) ? arr : []).map((m) => (m === "file" || m === "document" ? "pdf" : m)))]
+  return { input: norm(modalities?.input), output: norm(modalities?.output) }
+}
+
 function boolBits(modalities) {
   const has = (arr, ...names) => names.some((name) => arr.includes(name))
   const input = modalities?.input ?? []
@@ -101,7 +110,7 @@ function staticTable(models) {
         : ["text", ...(model.vision === true ? ["image"] : []), ...(model.audioInput === true ? ["audio"] : []), ...(model.video === true ? ["video"] : []), ...(model.document === true ? ["document"] : [])],
       output: [...(Array.isArray(model.outputModalities) ? model.outputModalities : ["text"])]
     }
-    const modalities = modalityOf(model, fallbackModalities)
+    const modalities = hostModalities(modalityOf(model, fallbackModalities))
     const bits = boolBits(modalities)
     table[model.id] = {
       name: model.name || model.id,
@@ -163,7 +172,7 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
         : ["text", ...(model.vision === true ? ["image"] : []), ...(model.audioInput === true ? ["audio"] : []), ...(model.video === true ? ["video"] : []), ...(model.document === true ? ["document"] : [])],
       output: [...(Array.isArray(model.outputModalities) ? model.outputModalities : ["text"])]
     }
-    const modalities = modalityOf(model, baseModalities)
+    const modalities = hostModalities(modalityOf(model, baseModalities))
     const bits = boolBits(modalities)
     entries[model.id] = {
       id: model.id,
@@ -182,6 +191,8 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
       // 上游未报 output 上限，不编造 limit.output（1.3.11）
       limit: { context: model.context || 131_072 },
       ...(Number.isFinite(Number(model.rate)) ? { rate: Number(model.rate) } : {}),
+      // cost 为上游 CNY/1K 单价原样透传（仅供展示，不参与路由/倍率）；宿主若按 per-1M 解释
+      // 需自行 ×1000——契约对单位沉默，此处不擅自换算（1.3.13 审计观察 P3-2，见 docs/MODELS.md）。
       ...(model.pricing ? { cost: { input: Number(model.pricing.input?.amount ?? model.pricing.input) || 0, output: Number(model.pricing.output?.amount ?? model.pricing.output) || 0 } } : {})
     }
   }

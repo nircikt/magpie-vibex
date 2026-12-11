@@ -30,9 +30,16 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
       signal
     })
     if (result.ok) {
-      // 200 也可能藏业务错误信封（code≠0/200）：归一为失败，避免 17 个工具假成功（坑 A9/K3）。
+      // 200 也可能藏业务错误信封（code≠0/200）：归一成失败，避免 17 个工具假成功（坑 A9/K3）。
       const bizCode = result.json?.code
-      if (bizCode !== undefined && bizCode !== null && Number(bizCode) !== 0 && Number(bizCode) !== 200) {
+      // 1.3.13：成功码只认有限数字/非空白数字串（0/200）——Number([])/Number("")/Number(false)
+      // 都强转成 0，旧版把畸形信封当成功（fail-open）。其余类型一律走失败分支（fail-closed）。
+      const numericCode =
+        (typeof bizCode === "number" || (typeof bizCode === "string" && bizCode.trim() !== "")) &&
+        Number.isFinite(Number(bizCode))
+      const codeSuccess =
+        bizCode === undefined || bizCode === null || (numericCode && (Number(bizCode) === 0 || Number(bizCode) === 200))
+      if (!codeSuccess) {
         const code = Number(bizCode)
         // 1.3.2：业务信封里的鉴权码与 HTTP 401/403 同义。原来一律归成 reason:"http"，
         // 于是「令牌被 epoch 轮换」的 412 在工具层表现为「已登录但余额 null / 项目读不到」，
@@ -50,6 +57,19 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
         }
         return { ok: false, reason: "http", status: result.status, error: describeError(result), json: result.json, ...(result.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {}) }
       }
+      // 1.3.13：200 无顶层 code（或 code:0）但带鉴权信封（detail.code 412 / msg TOKEN_*）——
+      // 与 verifyWebToken 同源无条件跑 isVibexAuthFailure，消除跨路径口径漂移（O1）。
+      if (isVibexAuthFailure(result.json)) {
+        return {
+          ok: false,
+          reason: "auth",
+          authRejected: true,
+          status: result.status,
+          error: "VibeX 登录态无效或已过期",
+          json: result.json,
+          ...(result.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {})
+        }
+      }
       return { ok: true, reason: "ok", status: result.status, data: result.json ?? result.text }
     }
     // 1.3.7：HTTP 403 只有带鉴权信封（code 401/403/412 或 TOKEN_* msg）才算 auth——
@@ -65,8 +85,8 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
       ok: false,
       reason: result.reason === "ok" ? "http" : result.reason,
       status: result.status,
-      // 网络/超时保留传输层真因（「请求超时：…」），别被 describeError 压成 HTTP 0
-      error: result.reason === "network" || result.reason === "timeout" ? result.error : describeError(result),
+      // 网络/超时/取消保留传输层真因（「请求超时：…」「已取消」），别被 describeError 压成 HTTP 0
+      error: result.reason === "network" || result.reason === "timeout" || result.reason === "aborted" ? result.error : describeError(result),
       json: result.json,
       // 1.3.7：429 限流的 Retry-After 透传给工具层（契约「429 带 Retry-After」）。
       ...(result.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {})

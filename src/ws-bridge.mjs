@@ -62,7 +62,19 @@ const appsInflight = (globalThis.__magpieVibexAppsInflight ??= new Map())
 const appsEpoch = (globalThis.__magpieVibexAppsEpoch ??= new Map())
 function bumpAppsEpoch(key) {
   appsEpoch.set(key, (appsEpoch.get(key) ?? 0) + 1)
-  capMap(appsEpoch)
+  // 1.3.13：淘汰跳过有在途任务的账号——否则「bump 后条目被挤出」时 get 回落 undefined，
+  // 与捕获值巧合相等，旧快照可回写（>64 账号窄窗口）。在途键全保留时允许短暂超容（受并发数约束）。
+  while (appsEpoch.size > 64) {
+    let evicted = false
+    for (const k of appsEpoch.keys()) {
+      if (!appsInflight.has(k)) {
+        appsEpoch.delete(k)
+        evicted = true
+        break
+      }
+    }
+    if (!evicted) break
+  }
 }
 export function invalidateAppsCache(token) {
   const key = accountKeyOf(token)
@@ -85,12 +97,15 @@ export async function fetchAppMetas(options = {}) {
   if (options.signal?.aborted) return { ok: false, error: "已取消", reason: "aborted" }
   let job = appsInflight.get(key)
   if (!job) {
-    const epoch = appsEpoch.get(key) ?? 0
+    // 1.3.13：捕获原始值（可能 undefined）并严格相等比对——旧版 ??0 会把「条目被 capMap 淘汰」
+    // 误当成「从未作废」（undefined??0 === 0），>64 账号时旧快照可巧合回写。
+    // undefined===undefined 仍放行从未作废的账号；bump 后被淘汰 → undefined ≠ 数字 → 保守丢弃。
+    const epoch = appsEpoch.get(key)
     job = fetchAppMetasUncached({ token: options.token, fetchImpl: options.fetchImpl, timeoutMs: APPS_SHARED_TIMEOUT_MS })
       .then((value) => {
         // 只缓存成功结果；失败（auth/busy）不缓存，避免把瞬时错误粘住 2s。
         // 任务启动后发生过作废（代际变了）就不回写，防旧快照复活。
-        if (value.ok && (appsEpoch.get(key) ?? 0) === epoch) {
+        if (value.ok && appsEpoch.get(key) === epoch) {
           appsMemo.set(key, { value, at: Date.now() })
           capMap(appsMemo)
         }
@@ -101,17 +116,23 @@ export async function fetchAppMetas(options = {}) {
   }
   const waitMs = Math.max(1, num(options.timeoutMs, APPS_SHARED_TIMEOUT_MS))
   return await new Promise((resolve) => {
+    // 1.3.13：timeout/abort 两路也走 settle——旧版直接 resolve，timer 与 abort 监听器
+    // 要等共享任务结束（最长 30s）才清理，长命 signal 上白白挂着闭包。
+    const settle = (value) => {
+      clearTimeout(timer)
+      // 1.3.13：duck-signal 硬化（对齐 http.mjs）——包装对象可能只有 addEventListener 没有
+      // removeEventListener，非可选调用会在 resolve 前抛 → 外层 Promise 永不 settle（永久挂死）。
+      options.signal?.removeEventListener?.("abort", onAbort)
+      resolve(value)
+    }
     const timer = setTimeout(
-      () => resolve({ ok: false, error: "获取项目列表超出本调用预算（共享任务仍在后台进行）", reason: "timeout" }),
+      () => settle({ ok: false, error: "获取项目列表超出本调用预算（共享任务仍在后台进行）", reason: "timeout" }),
       waitMs
     )
     if (timer.unref) timer.unref()
-    const onAbort = () => resolve({ ok: false, error: "已取消", reason: "aborted" })
-    options.signal?.addEventListener("abort", onAbort, { once: true })
-    const settle = (value) => {
-      clearTimeout(timer)
-      options.signal?.removeEventListener("abort", onAbort)
-      resolve(value)
+    const onAbort = () => settle({ ok: false, error: "已取消", reason: "aborted" })
+    if (typeof options.signal?.addEventListener === "function") {
+      options.signal.addEventListener("abort", onAbort, { once: true })
     }
     job.then(settle, (err) => settle({ ok: false, error: str(err?.message || err) || "获取项目列表失败", reason: "network" }))
   })
@@ -405,14 +426,24 @@ export function flattenMessagesWithMeta(messages) {
       if (truncatedChars > 0) {
         // 1.3.12：提示头是原子单元——窄窗口（system 恰 59894–59923 字符）里第二遍兜底
         // 旧版从尾截取会把提示头腰斩成无头残片。放不下整个提示就整个丢（truncatedChars 元数据仍可观测）。
-        const marker = truncMarker(truncatedChars)
-        if (room >= marker.length) {
-          const body = historyPart.slice(marker.length)
-          keepHistory = marker + body.slice(Math.max(0, body.length - (room - marker.length)))
+        const markerLen = truncMarker(truncatedChars).length
+        const body = historyPart.slice(markerLen)
+        if (room >= markerLen) {
+          const keepBody = body.slice(Math.max(0, body.length - (room - markerLen)))
+          // 1.3.13：第二遍额外丢弃的字符累加进 truncatedChars（旧版欠计，窄窗口实测少报 32），
+          // 提示头用更新后的总数重建，prompt 内文案与元数据一致。
+          truncatedChars += body.length - keepBody.length
+          keepHistory = truncMarker(truncatedChars) + keepBody
+        } else {
+          truncatedChars += body.length
         }
       } else {
         keepHistory = historyPart.slice(Math.max(0, historyPart.length - room))
+        truncatedChars += historyPart.length - keepHistory.length
       }
+    } else if (historyPart) {
+      // room<=0：整段历史（含提示头）都放不下——只计真实历史字符，提示头本身不算历史。
+      truncatedChars += truncatedChars > 0 ? historyPart.length - truncMarker(truncatedChars).length : historyPart.length
     }
     out = [PROMPT_STYLE, keepHistory, tail].filter(Boolean).join("\n\n")
     // 连 prompt 风格 + system + 问题都放不下时，从尾部保留（问题 > 风格）
@@ -493,7 +524,7 @@ const freeGates = (globalThis.__magpieVibexFreeGates ??= new Map())
 const poolKey = (token, meta) => `${str(meta?.app_id)}:${accountKeyOf(token)}`
 
 // metaCache/lastSwitch 容量封顶：账号键再多也不无限长（Map 迭代 = 插入序，淘汰最旧）。
-function capMap(map, max = 64) {
+export function capMap(map, max = 64) {
   while (map.size > max) {
     const oldest = map.keys().next().value
     map.delete(oldest)
@@ -645,6 +676,9 @@ async function runOnce({
     // 文案「上一轮对话仍在进行中」）。官方客户端的做法是排队等 source_turn_ready/done 再重发，这里照做。
     let busyWaiting = false
     let busyTimer = null
+    // 1.3.13：busy 上限硬定时器——旧版只在 error 帧到达时查阈值（懒阈值），重发后上游沉默
+    // 就再没有 error 帧，busyWaitMs 形同虚设（只能等 60s 空闲看门狗收口）。
+    let busyHardTimer = null
     let busySince = 0
     let cancelling = false
     // cancel 收尾期间服务端的回应（如 "nothing to cancel"）绝不能盖掉真实超时/取消原因（P1 竞态）。
@@ -678,6 +712,10 @@ async function runOnce({
       if (busyTimer) {
         clearTimeout(busyTimer)
         busyTimer = null
+      }
+      if (busyHardTimer) {
+        clearTimeout(busyHardTimer)
+        busyHardTimer = null
       }
       if (timeoutTimer) {
         clearTimeout(timeoutTimer)
@@ -734,7 +772,10 @@ async function runOnce({
       // 1.2.1：prompt 已发出后 aborted/timeout → 服务端回合可能还在跑，记冷却让调度避开这个 app；
       // busy（回合锁被别人占着）记短冷却；成功一轮说明回合已结束，立即解除冷却。
       if (value && !value.ok && promptSent && (value.reason === "aborted" || value.reason === "timeout")) {
-        markCooldown(meta?.app_id, accountKeyOf(token), CANCEL_COOLDOWN_MS)
+        // 1.3.13：busy 重发后上游沉默到超时且从未吐过 delta——本轮大概率没被执行（回合锁仍被占），
+        // 记 20s busy 冷却；旧版一律 90s 过度惩罚该 app。已吐过 delta 的仍按 90s（服务端回合可能还在跑）。
+        const silentBusy = value.reason === "timeout" && busySince > 0 && !sawDelta
+        markCooldown(meta?.app_id, accountKeyOf(token), silentBusy ? BUSY_COOLDOWN_MS : CANCEL_COOLDOWN_MS)
       } else if (value && !value.ok && value.reason === "busy") {
         markCooldown(meta?.app_id, accountKeyOf(token), BUSY_COOLDOWN_MS)
       } else if (value && value.ok) {
@@ -873,6 +914,21 @@ async function runOnce({
       busyWaiting = true
       disarmFirstByte() // 排队期间服务端活着，首字节窗口暂停（由 busy 上限兜底）
       retryPromptSoon(2_500)
+      // 1.3.13：硬定时器兜底——重发后上游彻底沉默（无 error 帧、无 framing/delta）时，
+      // 到 busyCapMs 仍如实 reason:busy 收口，不再拖到空闲看门狗。本轮已开始执行
+      // （sawFraming/sawDelta）则让位给正常超时路径，不把慢启动的真回合误判成 busy。
+      if (busyHardTimer) clearTimeout(busyHardTimer)
+      const leftBusy = Math.max(0, busyCapMs - (Date.now() - busySince))
+      busyHardTimer = setTimeout(() => {
+        busyHardTimer = null
+        if (settled || cancelling || sawFraming || sawDelta) return
+        finish({
+          ok: false,
+          error: `上一轮对话仍在进行中（app 回合锁等待超过 ${Math.round(busyCapMs / 1000)} 秒）`,
+          reason: "busy"
+        })
+      }, leftBusy)
+      if (busyHardTimer.unref) busyHardTimer.unref()
     }
 
     function retryPromptSoon(delayMs) {
@@ -900,6 +956,11 @@ async function runOnce({
       if (type === "stream_event") {
         const inner = event.event
         sawFraming = true
+        // 1.3.13：本轮已开始执行——busy 硬定时器到此让位（正常超时路径接管）。
+        if (busyHardTimer) {
+          clearTimeout(busyHardTimer)
+          busyHardTimer = null
+        }
         if (inner?.type === "message_start") {
           // 1.3.7：本轮 message_start 之前累计的 assistant 文本疑似上一回合重放（游离 assistant 帧
           // 与游离 delta 同源）——清掉，兜底链宁可落 event.result 也不答上一轮。
@@ -985,7 +1046,14 @@ async function runOnce({
           usage: event.usage ?? null,
           sessionId: str(event.session_id),
           costUsd: num(event.total_cost_usd),
-          durationMs: num(event.duration_ms)
+          durationMs: num(event.duration_ms),
+          // 1.3.13：上游 result 帧若带计费字段则原样透传（未报一律省略，绝不编造）——
+          // 免费通道虽不扣钱，对账真值以流式出口为准（O13），留字段不丢信息。
+          // num(undefined) 回落 0，不能用来判「未报」——只认有限数字/非空白数字串。
+          ...(event.charged_points !== undefined && event.charged_points !== null && String(event.charged_points).trim() !== "" && Number.isFinite(Number(event.charged_points))
+            ? { chargedPoints: Number(event.charged_points) }
+            : {}),
+          ...(str(event.billing_status).trim() ? { billingStatus: str(event.billing_status).trim() } : {})
         })
       }
     }
@@ -1042,6 +1110,11 @@ async function runOnce({
           if (busyTimer) {
             clearTimeout(busyTimer)
             busyTimer = null
+          }
+          // 1.3.13：回合锁已释放——busy 硬定时器让位给正常执行超时，别把慢启动的真回合误判 busy。
+          if (busyHardTimer) {
+            clearTimeout(busyHardTimer)
+            busyHardTimer = null
           }
           promptSent = false
           sendPrompt()

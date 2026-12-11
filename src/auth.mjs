@@ -104,9 +104,10 @@ export function credentialKind(key) {
 }
 
 // 前端生成的租户 id（localStorage rh_vc_web.tenant_id）只用于灰度/埋点，服务端不校验具体值。
-// 这里按令牌做确定性派生：同一账号永远同一个，不污染服务端统计，也不用额外存一份状态。
+// 1.3.13：优先按 JWT sub（账号 id）派生——令牌按 epoch 轮换，旧版哈希整枚令牌导致同一账号
+// 每次轮换换一个租户 id，埋点把同一账号拆成多个租户；无 sub 再回落令牌哈希。
 export function tenantOf(key) {
-  const source = str(key)
+  const source = str(decodeJwt(str(key))?.sub) || str(key)
   let hash = 0x811c9dc5
   for (let index = 0; index < source.length; index += 1) {
     hash ^= source.charCodeAt(index)

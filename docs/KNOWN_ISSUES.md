@@ -300,3 +300,28 @@ Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
 - **check.mjs 新增 schema 静态闸**：顶层 args additionalProperties:false / 嵌套显式声明 / enum 非空字符串数组。
 
 验证：281/281 单测绿 + check.mjs 离线通过 + 全库零 FFFD。
+## 1.3.13 第十三轮全面自检修复记录（2026-12-11）
+
+三路并行审计（流式/生成通道、站点客户端与只读工具、装配层+契约面+模型声明）+ lead 自审，修 20 处（P2×6、P3×14），2 项记录不改（activities auth 等最慢腿有界 <55s；cost 单位宿主语义待核实，docs/MODELS.md 已明示 CNY/1K 原样透传）。装配/契约/模型声明面无 P1/P2；1.3.12 全部修复项复验正确。
+
+- **P2 duck-signal**：fetchAppMetas 清理全可选链 + typeof addEventListener 守卫；超时/中止走 settle 即时拆定时器/监听器。
+- **P2 epoch 淘汰**：bumpAppsEpoch 的 capMap 跳过 appsInflight 在途键；写回严格比对捕获 epoch（undefined===undefined 漏洞封堵）。
+- **P2 aborted 真因**：call() 错误保留名单加 aborted。
+- **P2 鉴权口径同源（O1）**：call() 成功分支跑 isVibexAuthFailure（detail.code 412/msg TOKEN_*），authRejected:true。
+- **P2 畸形 code**：只认数字/非空白数字串的 0/200，[]/""/false fail-closed。
+- **P2 gallery 跨账号**：inflight 记 owner 令牌；加入方遇 auth 且 owner 不同用自己客户端重发。
+- **P3 busy 硬收口**：enterBusy 排 busy 上限硬定时器（无 framing/delta 到点 reason:busy）；framing 即拆。
+- **P3 冷却分级**：silentBusy（timeout+busySince>0+无 delta）记 20s，其余取消/超时 90s。
+- **P3 flatten 计数**：二次丢弃累加 truncatedChars、提示头按总数重建；room<=0 计入正文长度。
+- **P3 计费透传**：result 帧 charged_points/billing_status 条件透传（num(undefined)=0 不当未报判据）；llm 流式/非流式出口 vibex 命名空间仅有值时出现。
+- **P3 紧凑 DONE**：/data:\s*\[DONE\]/u。
+- **P3 bizFail 401 kept**：200 信封 code 401 恒带 X-Magpie-Sign-In:kept。
+- **P3 app_source**：truncated:true 透出+提示；entries 键缺失 degraded；size optNum。
+- **P3 未报字段**：code_models quotaMultiplier/sortOrder、comments total（totalNote）、apps/providers 键缺失 degraded。
+- **P3 account/activities**：四腿任一 auth 即 expired；取消统一 ok:false cancelled。
+- **P3 缓存作废**：start/remix 成功 invalidateAppsCache；publishStatics capMap。
+- **P3 tenantOf**：优先 JWT sub，无 sub 回落令牌哈希。
+- **P3 clientFor 预算**：timeoutMs=max(1000,min(30000,ctx.budgetMs))。
+- **P3 模态词表**：hostModalities 归一 file/document→pdf（静态表+动态条目，布尔位不变）；round14 断言收紧。
+
+验证：304/304 单测绿（新增 tests/round15-fixes-1313.test.mjs 23 条）+ check.mjs 离线通过 + 全库零 FFFD。工作区 KNOWN_ISSUES.md BUG #322。

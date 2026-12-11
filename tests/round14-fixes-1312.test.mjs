@@ -173,7 +173,10 @@ test("权威 input_modalities 含 file：document 标志/provider.models/静态�
   const cfg = {}
   configureProvider(cfg, { models: [entry], region: "cn" })
   const stat = cfg.provider.vibex.models["glm/glm-5.4"]
-  assert.ok(stat.modalities.input.includes("file"), "静态表必须保留权威 file 模态")
+  // 1.3.13：契约面模态数组归一宿主词表——file/document → pdf（布尔位仍 true）
+  assert.ok(stat.modalities.input.includes("pdf"), "静态表必须按宿主词表表态 pdf")
+  assert.ok(!stat.modalities.input.includes("file") && !stat.modalities.input.includes("document"), "上游词汇不得漏进契约面")
+  assert.ok(dyn.modalities.input.includes("pdf"), "动态条目模态数组同归一")
   assert.equal(stat.attachment, true)
 })
 

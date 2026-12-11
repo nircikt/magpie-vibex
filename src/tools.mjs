@@ -10,7 +10,7 @@ import { ensureFreshWeb } from "./renew.mjs"
 import { readSession, writeSession } from "./session.mjs"
 import { currentCredential } from "./store.mjs"
 import { createVibexClient } from "./vibex.mjs"
-import { invalidateAppsCache } from "./ws-bridge.mjs"
+import { invalidateAppsCache, capMap } from "./ws-bridge.mjs"
 
 const NOT_LOGGED_IN = {
   ok: false,
@@ -95,6 +95,7 @@ async function galleryItems(client, { signal, fetchImpl } = {}) {
   if (!galleryCache.inflight) {
     // 共享 fetch 只带内部 40s 超时、不带任何调用方 signal：A 取消不连带 B（跨账号共享 inflight）。
     const sharedClient = createVibexClient({ token: client.token, fetchImpl })
+    galleryCache.inflightOwner = client.token
     galleryCache.inflight = (async () => {
       try {
         const result = await sharedClient.gallery(undefined, { timeout: 40_000 })
@@ -115,11 +116,30 @@ async function galleryItems(client, { signal, fetchImpl } = {}) {
     })()
   }
   const inflight = galleryCache.inflight
-  return raceSignal(inflight, signal, () => ({
+  const owner = galleryCache.inflightOwner
+  const shared = await raceSignal(inflight, signal, () => ({
     ok: false,
     reason: "cancelled",
     error: "调用已取消（广场拉取仍在后台进行并写入缓存，下次调用直接命中）"
   }))
+  // 1.3.13：auth 失败不跨账号共享（广场是公共数据，成功缓存仍全局共享）——加入方令牌与创建方
+  // 不同且共享结果是 auth 时用自己的令牌重发，避免有效账号继承过期账号的 auth 失败、
+  // 触发无谓的 refresh_token 轮换，重试又加入对方新 inflight 持续失败。
+  if (!shared.ok && shared.reason === "auth" && owner !== client.token) {
+    const ownClient = createVibexClient({ token: client.token, fetchImpl, signal })
+    const own = await ownClient.gallery(undefined, { timeout: 40_000 })
+    if (!own.ok) {
+      return { ok: false, error: own.error, reason: own.reason === "aborted" ? "cancelled" : own.reason, status: own.status, ...(own.retryAfter ? { retryAfter: own.retryAfter } : {}) }
+    }
+    const items = Array.isArray(own.data?.items) ? own.data.items : []
+    if (items.length === 0) {
+      return { ok: false, reason: "http", error: "广场返回空列表（上游异常或字段漂移：预期 items[] 非空），未写入缓存，请稍后重试" }
+    }
+    galleryCache.items = items
+    galleryCache.at = Date.now()
+    return { ok: true, items }
+  }
+  return shared
 }
 
 export function clearGalleryCache() {
@@ -223,7 +243,11 @@ function needToken(ctx = {}, accountKey) {
 function clientFor(ctx = {}, args = {}) {
   const { credential, error } = needToken(ctx, str(args.account_key).trim() || undefined)
   if (error) return { error }
-  const client = createVibexClient({ token: credential.webToken, fetchImpl: ctx.fetchImpl, signal: ctx.signal })
+  // 1.3.13：单次超时按剩余预算钳制——刷新后重跑只把 budgetMs 传给 execute，publish/generate
+  // 自己消费，站点客户端却一律默认 30s：首次慢 + 刷新耗掉大半预算后重跑挂死请求可超 55s 墙钟
+  // （旧版只能靠宿主 abort 兜底）。现在每个 call 自己在剩余预算内 timeout 收口。
+  const timeoutMs = Math.max(1_000, Math.min(30_000, num(ctx.budgetMs, 30_000)))
+  const client = createVibexClient({ token: credential.webToken, fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs })
   return { client, credential }
 }
 
@@ -333,7 +357,15 @@ async function toolAccount(ctx, args = {}) {
   // 1.3.2：鉴权失败要走 fail()（带 reason:"auth"），否则 NOT_LOGGED_IN 里没有 reason，
   // 包装层的 isAuthFailure 认不出来 → 令牌被轮换后 account 只会说「未登录，去浏览器导入」，
   // 明明服务端续期可用（1.3.0）却永远不触发。
-  if (!wallet.ok && wallet.reason === "auth") return { ...fail({ ...wallet, reason: "auth" }), expired: true }
+  // 1.3.13：取消统一收口 ok:false reason:cancelled（对齐 gallery）——旧版 aborted 落进 errors[]
+  // 仍报 ok:true degraded，把「已取消」表述成「部分数据不可用但成功」。
+  if (ctx.signal?.aborted || [wallet, lite, capability, coding].some((leg) => leg.reason === "aborted")) {
+    return { ok: false, reason: "cancelled", error: "已取消" }
+  }
+  // 1.3.13：四腿任一 auth 即自愈——旧版只查 wallet 腿，wallet 恰好正常而其余腿 412 时
+  // 报 ok:true signedIn:true degraded，包装层见 ok:true 不刷新。
+  const authLeg = [wallet, lite, capability, coding].find((leg) => !leg.ok && leg.reason === "auth")
+  if (authLeg) return { ...fail({ ...authLeg, reason: "auth" }), expired: true }
   // 1.3.3：其余子请求（5xx/超时/形状漂移）不能静默变成 null 还报 ok:true ——
   // 用户会看到「余额 null」并以为账号余额为零，排障时也看不出是上游挂了。
   const errors = []
@@ -527,6 +559,8 @@ async function toolCodeModels(ctx, args = {}) {
   const result = await client.llmProviders()
   if (!result.ok) return fail(result)
   const providers = Array.isArray(result.data?.providers) ? result.data.providers : []
+  // 1.3.13：键缺失（undefined）≠ 空数组——上游形状漂移时 0 不代表真实为空，如实标 degraded。
+  const shapeDrift = result.data?.providers === undefined
   const tier = str(args.tier)
   const query = str(args.query).toLowerCase()
   const filtered = providers.filter((provider) => {
@@ -546,15 +580,20 @@ async function toolCodeModels(ctx, args = {}) {
     ok: true,
     total: providers.length,
     tiers,
-    note: "VibeX 编码模型（写代码用哪个模型）。tier=lite 走免费额度，pro/custom 走 RunningHub API Key 计费。",
+    ...(shapeDrift ? { degraded: true } : {}),
+    note: shapeDrift
+      ? "上游未返回 providers 键（形状漂移），0 不代表真实无模型；请稍后重试或改用 models 工具。"
+      : "VibeX 编码模型（写代码用哪个模型）。tier=lite 走免费额度，pro/custom 走 RunningHub API Key 计费。",
     models: filtered.map((provider) => ({
       id: str(provider.id),
       name: str(provider.display_name || provider.label),
       upstream: str(provider.display_model),
       tier: str(provider.billing_tier),
-      quotaMultiplier: num(provider.quota_token_multiplier, 1),
+      // 1.3.13：optNum 铁律——未报一律省略。旧版 num(…,1) 把「未报倍率」编造成「无倍率」，
+      // num(sort_order) 把未报编造成 0，都是计费/排序语义的数据编造。
+      ...(optNum(provider.quota_token_multiplier) !== undefined ? { quotaMultiplier: optNum(provider.quota_token_multiplier) } : {}),
       description: str(provider.description).slice(0, 120) || undefined,
-      sortOrder: num(provider.sort_order)
+      ...(optNum(provider.sort_order) !== undefined ? { sortOrder: optNum(provider.sort_order) } : {})
     }))
   }
 }
@@ -624,6 +663,8 @@ async function toolApps(ctx, args = {}) {
   const result = await client.apps()
   if (!result.ok) return fail(result)
   const apps = (Array.isArray(result.data?.apps) ? result.data.apps : []).map(appBrief)
+  // 1.3.13：键缺失（undefined）≠ 空数组——形状漂移如实标 degraded，0 不代表真实无项目。
+  const shapeDrift = result.data?.apps === undefined
   const query = str(args.query).toLowerCase()
   const filtered = query ? apps.filter((app) => `${app.name} ${app.id}`.toLowerCase().includes(query)) : apps
   // 1.3.7：带 query 过滤时回 matched（过滤命中数），并支持 offset 翻页（对齐 favorites/comments）。
@@ -632,6 +673,7 @@ async function toolApps(ctx, args = {}) {
   return {
     ok: true,
     total: apps.length,
+    ...(shapeDrift ? { degraded: true, note: "上游未返回 apps 键（形状漂移），0 不代表真实无项目。" } : {}),
     ...(query ? { matched: filtered.length } : {}),
     running: apps.filter((app) => app.status === "running").length,
     published: apps.filter((app) => app.published).length,
@@ -695,7 +737,12 @@ async function toolAppAction(ctx, args = {}) {
   { const bad = badAppId(appId); if (bad) return bad }
   if (action === "start") {
     const result = await client.startApp(appId)
-    return result.ok ? { ok: true, action, appId, data: result.data } : { ...fail(result), ...ambiguousFields(result) }
+    if (result.ok) {
+      // 1.3.13：start 改 status_cached（created→running）——作废缓存，别让 metaCache 5min 内滞后。
+      invalidateAppsCache(credential.webToken)
+      return { ok: true, action, appId, data: result.data }
+    }
+    return { ...fail(result), ...ambiguousFields(result) }
   }
   if (action === "delete") {
     if (args.confirm !== true) return { ok: false, error: "删除项目不可撤销：确认请传 confirm: true" }
@@ -766,6 +813,8 @@ async function toolAppAction(ctx, args = {}) {
       return { ...fail(result), ...(extra ?? {}), ...ambiguousFields(result) }
     }
     const app = result.data?.app ?? result.data ?? {}
+    // 1.3.13：remix 建新 app 同 create——同步作废 apps memo/池缓存，免费通道立刻可见。
+    invalidateAppsCache(credential.webToken)
     return { ok: true, action, appId, app: appBrief(app) }
   }
   return { ok: false, error: `不支持的 action: ${action}（start | delete | llm-provider | rollback | remix）` }
@@ -797,7 +846,8 @@ async function toolAppDetail(ctx, args = {}) {
       ? (Array.isArray(checkpoints.data?.checkpoints) ? checkpoints.data.checkpoints : []).slice(0, 20).map((item) => ({
           // 1.3.6：commit 是 40 位 SHA，rollback 原样 POST 它——旧版截成 12 位，模型照抄去回滚必失败。
           commit: str(item.commit),
-          turn: num(item.turn),
+          // 1.3.13：未报省略（旧版 num 填 0，把「未报轮次」编造成「第 0 轮」）。
+          ...(optNum(item.turn) !== undefined ? { turn: optNum(item.turn) } : {}),
           subject: str(item.subject || item.message).slice(0, 100) || undefined,
           at: str(item.created_at).slice(0, 19) || undefined
         }))
@@ -834,9 +884,17 @@ async function toolAppSource(ctx, args = {}) {
       appId,
       roots: tree.data?.roots ?? [],
       total: entries.length,
+      // 1.3.13（P2）：上游明示 truncated:true 必须透出——旧版丢弃该标志，部分树被当完整树，
+      // 模型据此断言「某文件不存在」、漏读关键文件（真实契约 source-tree.json 顶层含 truncated）。
+      ...(tree.data?.truncated === true
+        ? { truncated: true, hint: "上游源码树已截断，列表不完整；用 query 过滤或按路径直读文件，别断言文件不存在。" }
+        : {}),
+      // 1.3.13：键缺失（undefined）≠ 空数组——形状漂移如实标 degraded。
+      ...(tree.data?.entries === undefined ? { degraded: true, note: "上游未返回 entries 键（形状漂移），0 不代表真实为空。" } : {}),
       files: list.slice(0, Math.min(Math.max(num(args.limit, 120) || 120, 1), 400)).map((item) => ({
         path: str(item.path),
-        size: num(item.size),
+        // 1.3.13：未报省略（旧版 num 填 0，把「未报大小」编造成「0 字节」）。
+        ...(optNum(item.size) !== undefined ? { size: optNum(item.size) } : {}),
         readonly: item.readonly === true
       }))
     }
@@ -891,7 +949,10 @@ async function toolPublish(ctx, args = {}) {
     // P1：鉴权失败绝不吞成 ok:true（否则包装层 isAuthFailure 见 ok:true 放行，412 轮换后永不刷新自愈）。
     if (!policyResult.ok && policyResult.reason === "auth") return fail(policyResult)
     if (!urlResult.ok && urlResult.reason === "auth") return fail(urlResult)
-    if (policyResult.ok && urlResult.ok) publishStatics.set(fp, { at: Date.now(), policy, urlCapability })
+    if (policyResult.ok && urlResult.ok) {
+      publishStatics.set(fp, { at: Date.now(), policy, urlCapability })
+      capMap(publishStatics) // 1.3.13：对齐其余共享 Map——多账号长跑条目只增不减会无限长。
+    }
     if (!policyResult.ok && policyResult.reason === "timeout" && !appId) {
       return { ok: false, timed_out: true, error: policyResult.error, policy, urlCapability }
     }
@@ -1039,9 +1100,16 @@ async function toolActivities(ctx, args = {}) {
         .slice(0, Math.min(Math.max(num(args.limit, 20) || 20, 1), 60))
         .map(trimmed)
     : []
+  // 1.3.13：取消统一收口 ok:false reason:cancelled（对齐 gallery/account）——旧版 aborted 落进
+  // errors[] 仍报 ok:true degraded，把「已取消」表述成「部分数据不可用但成功」。
+  if (ctx.signal?.aborted || active.reason === "aborted" || surface.reason === "aborted" || loaded.reason === "cancelled") {
+    return { ok: false, reason: "cancelled", error: "已取消" }
+  }
   // 1.3.3：公告接口鉴权失败（reason:"auth"）必须如实上报 —— 旧写法把它塞进字段里仍然 ok:true，
   // 包装层的「鉴权失败 → 续期 → 重跑」永不触发，用户拿到一张空表还以为账号就这么空。
+  // 1.3.13：横幅腿 auth 同样上报（旧版只查公告腿）。
   if (!active.ok && active.reason === "auth") return fail(active)
+  if (!surface.ok && surface.reason === "auth") return fail(surface)
   const errors = []
   if (!active.ok) errors.push(`公告：${str(active.error)}`)
   if (!surface.ok) errors.push(`横幅/feed：${str(surface.error)}`)
@@ -1132,7 +1200,10 @@ async function toolComments(ctx, args = {}) {
   return {
     ok: true,
     appId,
-    total: num(result.data?.total, items.length),
+    // 1.3.13：上游未报 total 一律省略——旧版用本页条数兜底，模型把 total 读成「只有这么多评论」。
+    ...(optNum(result.data?.total) !== undefined
+      ? { total: optNum(result.data?.total) }
+      : { totalNote: "上游未报评论总数，items 仅为当前页" }),
     offset,
     // 1.3.7：offset 由上游解释（同 /gallery 可能忽略分页参数，未活体实证）——明示语义，
     // 若翻页返回与首页相同即上游忽略 offset，需到网页查看后续评论。

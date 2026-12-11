@@ -1,5 +1,30 @@
 # CHANGELOG
 
+## 1.3.13 — 2026-12-11
+
+**第十三轮全面自检版**：三路并行审计（流式/生成通道 / 站点客户端与只读工具 / 装配层与契约面与模型声明）+ lead 自审，修掉 20 处真实缺陷。304/304 单测绿（新增 `tests/round15-fixes-1313.test.mjs` 23 条回归，round14 模态断言同步收紧到宿主词表）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。
+
+- **修 P2：duck-signal 防御缺口挂死/同步抛（ws-bridge fetchAppMetas）**。只带 `addEventListener` 不带 `removeEventListener` 的鸭子 signal 让 settle 清理抛 TypeError → 单飞 Promise 永久挂死（所有调用方卡到宿主 55s）；只有 `aborted` 字段的对象直接同步抛。现清理全可选链 + typeof 守卫，超时/中止一律走 settle 即时拆定时器/监听器。
+- **修 P2：appsEpoch 淘汰挤掉在途账号 → 作废后旧快照复活**。>64 账号压力下 capMap 按插入序淘汰，可把正在途账号的 epoch 键挤出；随后 invalidate 重建 undefined，旧任务写回 `undefined===undefined` 通过 → 刚作废的旧快照写回 memo。现淘汰跳过 appsInflight 在途键（全在途则不淘汰），写回严格比对捕获的 epoch。
+- **修 P2：站点客户端吞掉 aborted 真因**。call() 错误文案保留名单只有 network/timeout，aborted 被压成「HTTP 0」误导模型。现保留 aborted（「已取消」如实透出）。
+- **修 P2：200 鉴权信封跨路径口径漂移（O1）**。verifyWebToken 认 `detail.code 412 / msg TOKEN_*`，站点 call() 只认顶层 code → 同一失效令牌验真说 auth、工具说 ok。现 call() 成功分支同源跑 isVibexAuthFailure，authRejected:true 可自愈。
+- **修 P2：畸形信封 code 强转假成功**。`Number([])/Number("")/Number(false)` 都得 0 → code:[]/""/false 被当成功。现只认数字或可解析非空白数字串的 0/200，其余 fail-closed。
+- **修 P2：gallery 跨账号单飞继承 auth 失败**。过期账号 A 创建共享任务，有效账号 B 加入后继承 A 的 auth 失败 → 无谓刷新轮换 refresh_token + 持续失败。现 inflight 记 owner 令牌，加入方遇 auth 且 owner 不同则用自己客户端重发。
+- **修 P3：busy 重发后沉默无硬收口**。enterBusy 只排 2.5s 重发，重发后上游再沉默要拖到空闲看门狗（默认 60s）。现 busy 上限硬定时器：到点仍无 framing/delta 即 reason:busy；framing 到达即拆。
+- **修 P3：busy 后沉默超时一律记 90s 冷却**。从未吐 delta 的超时本质是回合锁排队，90s 过度惩罚。现 silentBusy（timeout 且 busySince>0 且无 delta）记 20s busy 冷却。
+- **修 P3：flatten 第二遍兜底再丢历史不计数**。truncatedChars 欠计、提示头文案与元数据不一致。现累加二次丢弃并按总数重建提示头；room<=0 分支计入提示头外正文长度。恒等式扫描 6 档 system 长度全过。
+- **修 P3：免费通道 result 帧计费字段丢弃**。charged_points/billing_status 上游若报则原样透传（未报一律省略，绝不编造；num(undefined)=0 不能当「未报」判据），llm.mjs 流式/非流式出口挂 vibex 命名空间（仅有值时出现）。
+- **修 P3：SSE 紧凑 `data:[DONE]` 误报截断**。DONE 正则要求冒号后空格，紧凑写法被当未知行 → vibex_gateway_truncated。现 `/data:\s*\[DONE\]/u`。
+- **修 P3：200 信封藏 code 401 缺 kept**。bizFail 分支 401 不带 X-Magpie-Sign-In:kept，纯 key 账号被宿主标死。现与 HTTP 401 同口径恒带 kept。
+- **修 P3：app_source 上游 truncated:true 被吞**。部分源码树被当完整树，模型断言「文件不存在」。现透出 truncated:true + 不完整提示；entries 键缺失标 degraded；size 未报省略不填 0。
+- **修 P3：code_models/apps/comments 未报字段编造**。quotaMultiplier/sortOrder 未报填 1/0、comments total 用本页条数兜底、providers/apps 键缺失当空。现 optNum 条件省略 + totalNote + degraded 标注。
+- **修 P3：account/activities 取消与 auth 口径**。account 四腿任一 auth 即 expired 自愈（旧版只查 wallet 腿）；account/activities 取消统一 ok:false cancelled（旧版 ok:true degraded 或漏判）。
+- **修 P3：start/remix 成功后不作废 apps 缓存**。对齐 create/delete：invalidateAppsCache(webToken) 清 memo+池；publishStatics 写入后 capMap 封顶。
+- **修 P3：tenantOf 按整枚令牌哈希 → 轮换漂移**。令牌按 epoch 轮换，同账号每次轮换换租户 id 污染埋点。现优先 JWT sub 派生，无 sub 回落令牌哈希。
+- **修 P3：clientFor 不消费剩余预算**。刷新后重跑只把 budgetMs 传给 execute，站点客户端一律默认 30s → 慢请求可超宿主 55s 墙钟。现 timeoutMs=max(1000,min(30000,剩余预算))。
+- **修 P3：契约面模态数组漏上游词汇**。静态表/动态条目原样透传 file/document（宿主词表只有 text/image/audio/video/pdf），目录降级态 glm-5.4 与 doubao-seed 系 5 模型 PDF 输入不按词表表态。现归一 file/document→pdf（布尔位不变），docs/MODELS.md 明示 cost 为 CNY/1K 原样透传仅供展示。
+- **记录不改（接受项）**：activities auth 自愈等待最慢腿（有界 <55s，可选优化）；cost 单位宿主语义待核实（已文档化，不擅自 ×1000）。
+
 ## 1.3.12 — 2026-12-11
 
 **第十二轮全面自检版**：三路并行审计（传输层 / 工具层 / 凭据登录续期层）+ 真实目录数据核对，修掉 14 处真实缺陷。281/281 单测绿（新增 `tests/round14-fixes-1312.test.mjs` 14 条回归，round13 缓存判据测试同步收紧）+ `scripts/check.mjs` 离线通过（新增工具 schema 静态闸）+ 全库零 FFFD。
