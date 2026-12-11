@@ -51,7 +51,11 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
       }
       return { ok: true, reason: "ok", status: result.status, data: result.json ?? result.text }
     }
-    if (isVibexAuthFailure(result.json) || result.status === 401 || result.status === 403) {
+    // 1.3.7：HTTP 403 只有带鉴权信封（code 401/403/412 或 TOKEN_* msg）才算 auth——
+    // CDN/WAF/限流的裸 403（HTML）与无鉴权字段的 JSON 403（{"error":"throttled"}）都不是令牌失效，
+    // 旧写法标 authRejected:true 会让写工具白刷新重跑、真因被压成「登录态无效」。对齐 renew.isAuthReject。
+    const auth403 = result.status === 403 && isVibexAuthFailure(result.json)
+    if (isVibexAuthFailure(result.json) || result.status === 401 || auth403) {
       // authRejected：鉴权层在业务 handler 之前就拒了，请求可证明没执行——写操作（POST/DELETE/PATCH）
       // 只有带上这个标记才允许刷新令牌后重试（M7，防重复建项目/重复删/重复提交）。
       return { ok: false, reason: "auth", authRejected: true, status: result.status, error: "VibeX 登录态无效或已过期", json: result.json }
@@ -62,7 +66,9 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
       status: result.status,
       // 网络/超时保留传输层真因（「请求超时：…」），别被 describeError 压成 HTTP 0
       error: result.reason === "network" || result.reason === "timeout" ? result.error : describeError(result),
-      json: result.json
+      json: result.json,
+      // 1.3.7：429 限流的 Retry-After 透传给工具层（契约「429 带 Retry-After」）。
+      ...(result.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {})
     }
   }
 

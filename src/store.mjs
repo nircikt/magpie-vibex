@@ -117,7 +117,12 @@ export function accountSession(directory, credential = {}) {
       )
       if (!sameUser && !sameToken) continue
       session = candidate
-      // sameUser 时当前指纹已是对的；sameToken 时用会话里的 userId 把指纹钉正（比哈希稳，令牌轮换后也不变）
+      // 1.3.7：纯 apiKey 认领（候选无 webToken，归属未验）绝不把指纹钉到候选 userId——
+      // 否则 A 的指纹=B，B 一旦网页登录把 webToken 写进同一文件，A 直接命中 B 的网页令牌（两步串号后门）。
+      // 只就地借用候选内容（apiKey 等），不迁移文件、不改指纹。
+      const webEvidence = Boolean(String(candidate.webToken ?? "").trim())
+      if (!sameUser && !webEvidence) break
+      // sameUser 时当前指纹已是对的；sameToken（有网页令牌佐证）时用会话里的 userId 把指纹钉正
       const pinned = sameUser ? fp : credentialFingerprint({ userId: candidateUserId, webToken: candidate.webToken, apiKey: candidate.apiKey })
       if (pinned && pinned !== other && writeSession(directory, candidate, pinned).ok) {
         removeSession(directory, other)
@@ -171,9 +176,10 @@ export function currentCredential(directory, accountKey) {
     base.chatReady = true
     base.chatKeySource = String(session.chatKeySource ?? base.chatKeySource ?? "session")
   }
-  // 1.3.6：纯 apiKey 认领（候选无 webToken）不许把别人的 userId/name 串进本账号；
-  // 只有会话带网页令牌（归属已验）或本账号 userId 缺席时才采纳会话身份。
-  if (session.userId && (String(session.webToken ?? "").trim() || !base.userId)) base.userId = String(session.userId)
-  if (session.name && (String(session.webToken ?? "").trim() || !base.name)) base.name = String(session.name)
+  // 1.3.6：纯 apiKey 认领（候选无 webToken）不许把别人的 userId/name 串进本账号。
+  // 1.3.7：删掉 `!base.userId` 逃逸口——无网页令牌佐证的会话身份一律不收养（共享 key 下
+  // 会话里的 userId 可能是别人的），只有会话带网页令牌（归属已验）才采纳会话身份。
+  if (session.userId && String(session.webToken ?? "").trim()) base.userId = String(session.userId)
+  if (session.name && String(session.webToken ?? "").trim()) base.name = String(session.name)
   return base
 }

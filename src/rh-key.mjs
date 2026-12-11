@@ -1,5 +1,5 @@
 import { UC, UC_HOST, API_KEY_PAGE } from "./context.mjs"
-import { request, str } from "./http.mjs"
+import { isVibexAuthFailure, request, str } from "./http.mjs"
 
 // RunningHub 用户中心的 API Key 接口（2026-12-10 从主站 bundle C-9yHf_B.js 逐字取出并实测）：
 //   POST /uc/apiKey/get        {type:"SHARED"|"EXCLUSIVE"} → 掩码 key（xxxx****xxxx），只能看不能用
@@ -43,7 +43,10 @@ export async function apiKeyStatus(token, { fetchImpl, signal, timeoutMs = 15_00
   })
   const json = result.json ?? {}
   if (!result.ok || Number(json.code) !== 0) {
-    const auth = Number(json.code) === 412 || Number(json.code) === 403 || Number(json.code) === 401 || result.status === 401 || result.status === 403
+    // 1.3.7：HTTP 403 只有带鉴权信封才算 auth（对齐 renew.isAuthReject）——WAF/限流的裸 403 不是令牌失效。
+    const auth =
+      Number(json.code) === 412 || Number(json.code) === 403 || Number(json.code) === 401 ||
+      result.status === 401 || (result.status === 403 && isVibexAuthFailure(json))
     return {
       ok: false,
       status: result.status,
@@ -74,15 +77,18 @@ export async function apiKeyStatus(token, { fetchImpl, signal, timeoutMs = 15_00
  */
 function authTagged(result, json, error) {
   const code = Number(json?.code)
+  // 1.3.7：HTTP 403 须带鉴权信封才算 auth（裸 403/无鉴权字段的 JSON 403 是 WAF/限流，不是令牌失效）。
   const rejected =
-    code === 401 || code === 403 || code === 412 || result?.status === 401 || result?.status === 403
+    code === 401 || code === 403 || code === 412 || result?.status === 401 ||
+    (result?.status === 403 && isVibexAuthFailure(json))
+  // 1.3.7：result.ok=true（HTTP 200）但业务码失败时 reason 是 "ok"——旧版产出 {ok:false, reason:"ok"}
+  // 的矛盾对象；200 业务失败归 http，传输层真因（timeout/network/aborted）原样透传。
+  const transport = str(result?.reason)
   return {
     ok: false,
-    // 1.3.6：非鉴权失败透传传输层真因（timeout/network/http/aborted）与传输层错误文案——
-    // 旧版一律 reason 缺席、error 只用 json.msg，超时/5xx 被压成无信息失败，上层无法区分瞬时与永久。
     error: error || str(result?.error) || "请求失败",
     status: result?.status,
-    ...(rejected ? { reason: "auth", authRejected: true } : { reason: str(result?.reason) || "network" })
+    ...(rejected ? { reason: "auth", authRejected: true } : { reason: transport && transport !== "ok" ? transport : "http" })
   }
 }
 

@@ -182,7 +182,8 @@ export function usageHook({ fetchImpl, directory } = {}) {
     // 1.3.6：纯 web 型记录（网页令牌只在顶层 key/access、metadata 缺 vibexToken）也要认——
     // refresh/loader 都认，usage 是唯一漏掉的读取点，旧版直接回空窗口 + 误标「RunningHub API Key」。
     if (!token) {
-      const topKey = str(record?.key ?? record?.access ?? record?.apiKey ?? "")
+      // 1.3.7：`??` 不跳空串——{key:"", access:<JWT>} 的老记录会取到 ""，误标「RunningHub API Key」空窗口。
+      const topKey = str(record?.key).trim() || str(record?.access).trim() || str(record?.apiKey).trim()
       if (credentialKind(topKey) === "web") token = topKey
     }
     if (!token) {
@@ -225,6 +226,10 @@ export function usageHook({ fetchImpl, directory } = {}) {
       plan: str(metadata.plan) || (points?.billingVersion ? `RH ${str(points.billingVersion)}` : "VibeX"),
       windows: buildWindows({ lite, points })
     }
+    // 1.3.7：部分源失败要明示「没取到」而非「没有」——旧版静默缺窗，GUI/路由无从分辨。
+    if (!lite && !points) value.error = "额度本次没取到（网络/上游瞬时失败），稍后自动重试"
+    else if (!lite) value.error = "Lite 每日额度本次没取到（网络/上游瞬时失败），积分窗口照常；稍后自动重试"
+    else if (!points) value.error = "RunningHub 积分本次没取到（网络/上游瞬时失败），Lite 额度窗口照常；稍后自动重试"
     cache.set(token, { value, expiresAt: now + (lite || points ? CACHE_TTL : 5_000) })
     while (cache.size > 64) {
       const oldest = cache.keys().next().value

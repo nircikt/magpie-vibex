@@ -1,5 +1,28 @@
 # CHANGELOG
 
+## 1.3.7 — 2026-12-11
+
+**第七轮自检版**：四条并行审计线（接缝/契约 · WS 桥 · HTTP/鉴权/续期 · 工具层）重过 1.3.6，修掉约 45 处真实缺陷，重点在「200+412 业务信封全链路自愈」「续期写盘失败/同秒轮换不丢新令牌」「破坏性写确认门」「结果未知覆盖面」「跨账号两步串号后门」。211/211 单测绿（新增 `tests/round9-fixes-137.test.mjs` 18 条）+ `scripts/check.mjs` 离线通过。
+
+- **修 P1 `verifyWebToken` 200+412 信封假成功**：capabilities 回 `200 + {code:412,TOKEN_INVALID}`（epoch 轮换）旧版判 ok，登录/验真把死令牌当有效。现 `isVibexAuthFailure` 归一 `reason:"auth"`。
+- **修 P1 宿主 refresh 终局/瞬态不分**：`plugin.refresh` 无候选时一律吞错，令牌真废也不标 `signIn:"expired"`。现 `ensureFreshWeb` 带 `failInfo`，终局 auth 抛 `{signIn:"expired"}`、瞬态返回 undefined 保留账号；seed 用 `newerWebToken` 择优（会话旧令牌不得压过账号记录新令牌）。
+- **修 P1 一次性 refresh_token 首域 5xx/形状漂移仍打第二域**：`serverRefresh` oneTime 旧版只在传输层失败即返，HTTP 5xx/`code:0` 缺 access_token 仍拿已作废 seed 打第二域必 412。现任何非鉴权首域失败（含 5xx/shape）即返真因。
+- **修 P1 死 refresh 堵死续期 / 同秒轮换拒收**：refresh_token 已作废但 access 仍有效时旧版恒返回旧 access。现 `ensureFreshWeb` 回落 `serverRefresh(current)`（Bearer access 同样可续）；`adoptable` 的 `<=` 改 `<`——同秒二次 force 续期铸出的等 exp 新令牌不再被拒收致续期链断。
+- **修 P1 续期写盘失败回退死令牌**：`ensureFreshWeb`/`seedRefreshToken` 写盘失败旧版返回调用方旧 seed（可能已作废）→ 登录即死。现仍返回新令牌并记复用槽（`unsaved:true`，下次命中再落盘）；复用槽命中写盘失败同样返回槽里新令牌。
+- **修 P1 保活定时器清理失效**：Node 定时器无 `.clear` 方法，`if (timer.clear)` 守卫恒不触发，`startKeepalive`/`stopKeepalive` 旧定时器泄漏。现无条件 `clearInterval`。
+- **修 P1 loader 占位 key 压掉真 Bearer / 凭据择优**：`loader.fetch` 旧版条件设 authorization，占位 `"vibex-web"` 时不覆盖；`credentials`/`freshWebToken` 会话旧令牌压过记录新令牌。现无条件 `headers.set("authorization", Bearer key)`，读取点嵌套 `newerWebToken` 择优；`ensureApiKey` 写盘失败 `emitWarning`。
+- **修 P1 WS 失败回合仍发 prompt / 历史回放污染**：`finish()` 失败带 promptSent 时旧版不通知上游错误，role 宽限帧/onclose 仍可能补发；`message_start` 不清历史 assistant 文本、无 framing 守卫。现失败 `notifyUpstreamError` 取消宽限，`sawFraming` 守卫 + `message_start` 清边界，error 帧 `busyWaiting` 早退。
+- **修 P1 `runOnce` 切模型 `callTimeout` 越界 ReferenceError**：`callTimeout` 是 `runCodingPrompt` 闭包，`runOnce` 里不可见，MODEL_UNSUPPORTED 激活路由当场崩。现用本回合 `timeoutMs` 夹 15s 上限。
+- **修 P1 免费通道预算耗尽仍开连接**：`runCodingPrompt` 首轮前不查剩余预算，`callTimeout` 1000ms 地板让热池连接白开。现 `left()<=0` 即返「未发起连接」；`codingChat` meta/池拉取透传 `metaTimeout()`+`remaining()` 守卫、建池 `raceBudget` 不 abort 共享任务、候选过滤 `host_ip`、APP_DELETING/MODEL_UNSUPPORTED 各查剩余预算；`switchCodingModel` 200+412 归一 auth + 透传 timeoutMs。
+- **修 P1 跨账号两步串号后门**：`accountSession` 纯 apiKey 认领（候选无 webToken）旧版把指纹钉到候选 userId，B 一旦网页登录写 webToken 进同一文件，A 直接命中 B 网页令牌。现只就地借用内容、不迁文件不改指纹；`currentCredential` 删 `!base.userId` 逃逸口，无网页令牌佐证的会话身份一律不收养。
+- **修 P2 粘贴登录后台备 key 抢跑 seed 写盘**：后台 `upgradeChat` 微任务读盘必然早于 `successOf` 的 seed 轮换写盘，createConsumer 拿旧 token 吃 412 被吞。现 `seedingTasks` 共享表，后台先 await seed 落盘；`autoChatKey` 鉴权拒绝重读会话新令牌重试一次；写盘失败/needsReset 写会话标记 + 限流告警，local-import/SSO `extra.apiKeyWarning` 暴露。
+- **修 P2 裸 403 / JSON-WAF 403 误判鉴权拒绝**：`vibex.call`/`rh-key`/`verifyWebToken` 旧版 HTTP 403 一律 auth，WAF/限流（HTML 或无鉴权字段的 JSON）把有效令牌判死、写工具白刷新重跑。现 403 仅当信封含鉴权码/TOKEN_* msg 才算 auth（对齐 `renew.isAuthReject`）；`rh-key.authTagged` HTTP 200 业务失败 reason 由矛盾的 `"ok"` 归 `"http"`；`vibex.call` 429 透传 Retry-After。
+- **修 P2 工具层确认门/结果未知/翻页/降级补齐**：`capabilities set`、`app_action rollback` 补 `confirm:true` 门（覆盖配置/源码，破坏性写）+ ambiguous；`start`/`llm-provider`/`favorites add/remove` 补 ambiguous；`ambiguousOf` 纳入 HTTP 502/503/504（经代理上游可能已执行）；`apps` 补 offset/matched/hasMore；`app_detail` 补 checkpointTotal；`publish` slug 建议失败标 degraded；`generate` query/submit 夹剩余预算 + 429 Retry-After；`comments` 明示 offset 上游语义；`refreshWebToken` 透传 signal/timeoutMs/failInfo（瞬态不再误导「均失效」）+ seed 择优；schema 补 confirm/offset/ultra 描述。
+- **修 P2 usage 空串误判 / 部分源静默缺窗**：`{key:"",access:<JWT>}` 老记录 `??` 取空串误标「RunningHub API Key」空窗口，现 `||` 链取首个非空；部分源失败明示「没取到」而非「没有」（Lite/积分分别提示）。
+- **修 P3 `loadModels` 不接取消/满 20s 超时**：透传 signal + timeoutMs（默认 15s）夹住底层 fetchCatalog，保留「预算超时后台继续拉填缓存」语义；JWT 脱敏正则头部 `{24,}`→`{8,}`（HS256 头 20 字符也脱敏）。
+
+**已知遗留（仍在清单上）**：① `clearSession` 暂无宿主 logout 钩子接线（契约确认无此钩子，登出残留凭据待宿主提供）；② `comments` offset 上游分页语义未活体实证（已加 `offsetNote` 明示，若上游忽略则翻页仍返回首页）；③ WS `result` 帧未校验 session_id 归属（存疑，待实证）；④ 连接池 `bornAt` 按条目重置（设计如此，非绝对寿命）；⑤ 会话 apiKey 与记录 apiKey 分歧时仍会话优先（401 回落记录 key 的自愈待接线，P3）；⑥ 个别工具仍在 55s 内用固定超时（generate 已夹预算）。
+
 ## 1.3.6 — 2026-12-11
 
 **第六轮自检版**：四条并行审计线（接缝/契约 · WS 桥 · HTTP/鉴权/续期 · 工具层）重过 1.3.5，修掉约 30 处真实缺陷，重点在「令牌 epoch 轮换后的自愈」「免费通道总预算收口」「跨账号凭据隔离」「结果未知不诱导重提」。193/193 单测绿（新增 `tests/round8-fixes-136.test.mjs` 14 条）+ `scripts/check.mjs` 离线通过。

@@ -1,5 +1,5 @@
 import { API_KEY_PAGE, BALANCE_HINT, DEFAULT_REGION, LLM_REGIONS, OPENAPI, VIBEX_HOME } from "./context.mjs"
-import { verifyWebToken } from "./auth.mjs"
+import { newerWebToken, verifyWebToken } from "./auth.mjs"
 import { request, str, num, numMs } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { fetchCatalog } from "./llm.mjs"
@@ -130,7 +130,11 @@ export async function refreshWebToken(ctx = {}) {
   // 1.3.1：服务端续期优先（/uc/token/refresh，refresh_token 48h 窗口）——不需要浏览器、不需要用户操作。
   // 旧版只扫浏览器，导致「refresh_token 明明有效」时也报「浏览器里没有登录态」，文案误导。
   const scopedSession = readSession(ctx.directory, fp || undefined)
-  const scopeToken = str(scopedSession.webToken).trim() || str(credential?.webToken).trim()
+  // 1.3.7：seed 用 newerWebToken 择优（会话旧令牌不得压过账号记录里的新令牌，与 store/llm/plugin 同源）。
+  const scopeToken = newerWebToken(str(scopedSession.webToken).trim(), str(credential?.webToken).trim())
+  // 1.3.7：续期透传取消信号与剩余预算（包装层算好的 refreshTimeout 旧版只用在验真上，
+  // ensureFreshWeb 拿不到 → 双域默认可挂 24s，宿主 55s abort 后仍在跑）。failInfo 区分终局/瞬态。
+  const failInfo = {}
   if (scopeToken) {
     const renewed = await ensureFreshWeb(ctx.directory, {
       webToken: scopeToken,
@@ -139,15 +143,24 @@ export async function refreshWebToken(ctx = {}) {
       fp: fp || undefined,
       userId: str(credential?.userId ?? "") || str(scopedSession.userId ?? ""),
       fetchImpl: ctx.fetchImpl,
-      force: true
+      signal: ctx.signal,
+      timeoutMs: numMs(ctx.timeoutMs, 12_000),
+      force: true,
+      failInfo
     })
     if (renewed && renewed !== scopeToken) return { ok: true, token: renewed, source: "server-refresh" }
   }
   const picked = pickBrowserToken(ctx.roots ? { roots: ctx.roots } : {})
   if (!picked?.token) {
+    // 1.3.7：只有服务端明确拒绝（终局 auth）才说「均失效」；网络/超时是瞬态，别误导用户重登。
+    const why = !scopeToken
+      ? "本账号没有可续的网页令牌"
+      : failInfo.reason === "auth"
+        ? "令牌与 refresh_token 均失效"
+        : "服务端续期瞬时失败（网络/上游），稍后会自动重试"
     return {
       ok: false,
-      error: `服务端续期被拒（${scopeToken ? "令牌与 refresh_token 均失效" : "本账号没有可续的网页令牌"}），本机浏览器里也没有可用的 RunningHub 登录态`
+      error: `服务端续期被拒（${why}），本机浏览器里也没有可用的 RunningHub 登录态`
     }
   }
   const verified = await verifyWebToken(picked.token, { fetchImpl: ctx.fetchImpl, signal: ctx.signal, timeoutMs: numMs(ctx.timeoutMs, 15_000) })
@@ -212,6 +225,8 @@ function errText(result, cap = 400) {
 // 上游可能已经建了任务并扣费，必须让调用方先核对而不是无脑重试。
 function ambiguousOf(result) {
   const reason = str(result?.reason)
+  // 1.3.7：502/503/504 经代理回包时上游可能已执行（旧 key 已失效/任务已建），同样「结果未知」。
+  if (reason === "http" && [502, 503, 504].includes(Number(result?.status))) return true
   return reason === "timeout" || reason === "network" || reason === "aborted"
 }
 
@@ -517,8 +532,18 @@ async function toolCapabilities(ctx, args = {}) {
       return { ok: false, error: "保存能力需要 expectedConfigRevision（先用 app_detail 查 config_revision，防并发覆盖）" }
     }
     const enabled = args.enabled.map((name) => str(name).trim()).filter(Boolean)
+    // 1.3.7：保存能力会覆盖项目当前配置（可能停用付费/生图生视频能力）——破坏性写须显式确认（契约 §2.8）。
+    if (args.confirm !== true) {
+      return {
+        ok: false,
+        needConfirm: true,
+        error: "保存能力会覆盖项目当前配置：确认请传 confirm:true（先用 app_detail 查 config_revision 与现有 enabled）",
+        preview: { appId, enabled, expectedConfigRevision: revision }
+      }
+    }
     const result = await client.setAppCapabilities(appId, enabled, revision)
-    if (!result.ok) return fail(result)
+    // 1.3.7：PUT 结果未知（超时/断网/5xx）可能已覆盖配置，标 ambiguous 防无脑重试。
+    if (!result.ok) return { ...fail(result), ...ambiguousFields(result) }
     return { ok: true, action, appId, enabled, data: result.data }
   }
   if (action !== "options") return { ok: false, error: `不支持的 action: ${action}（options | set）` }
@@ -557,12 +582,18 @@ async function toolApps(ctx, args = {}) {
   const apps = (Array.isArray(result.data?.apps) ? result.data.apps : []).map(appBrief)
   const query = str(args.query).toLowerCase()
   const filtered = query ? apps.filter((app) => `${app.name} ${app.id}`.toLowerCase().includes(query)) : apps
+  // 1.3.7：带 query 过滤时回 matched（过滤命中数），并支持 offset 翻页（对齐 favorites/comments）。
+  const limit = Math.min(Math.max(num(args.limit, 50) || 50, 1), 200)
+  const offset = Math.max(num(args.offset, 0) || 0, 0)
   return {
     ok: true,
     total: apps.length,
+    ...(query ? { matched: filtered.length } : {}),
     running: apps.filter((app) => app.status === "running").length,
     published: apps.filter((app) => app.published).length,
-    apps: filtered.slice(0, Math.min(Math.max(num(args.limit, 50) || 50, 1), 200))
+    offset,
+    hasMore: offset + limit < filtered.length,
+    apps: filtered.slice(offset, offset + limit)
   }
 }
 
@@ -598,7 +629,7 @@ async function toolAppAction(ctx, args = {}) {
   { const bad = badAppId(appId); if (bad) return bad }
   if (action === "start") {
     const result = await client.startApp(appId)
-    return result.ok ? { ok: true, action, appId, data: result.data } : fail(result)
+    return result.ok ? { ok: true, action, appId, data: result.data } : { ...fail(result), ...ambiguousFields(result) }
   }
   if (action === "delete") {
     if (args.confirm !== true) return { ok: false, error: "删除项目不可撤销：确认请传 confirm: true" }
@@ -611,14 +642,19 @@ async function toolAppAction(ctx, args = {}) {
     const providerId = str(args.llmProviderId || args.providerId)
     if (!providerId) return { ok: false, error: "切模型需要 llmProviderId（先用 code_models 工具查）" }
     const result = await client.setAppLlmProvider(appId, providerId)
-    return result.ok ? { ok: true, action, appId, providerId, data: result.data } : fail(result)
+    return result.ok ? { ok: true, action, appId, providerId, data: result.data } : { ...fail(result), ...ambiguousFields(result) }
   }
   if (action === "rollback") {
     // CONTRACT.md §2.2 / CA@312510 `jh`：POST /apps/{id}/rollback {commit}
     const commit = str(args.commit).trim()
     if (!commit) return { ok: false, error: "回滚需要 commit（先用 app_detail 工具查检查点列表）" }
+    // 1.3.7：回滚把源码切回旧检查点、覆盖当前工作树——破坏性写须显式确认（虽可再滚回最新）。
+    if (args.confirm !== true) {
+      return { ok: false, needConfirm: true, error: `回滚会覆盖当前源码到检查点 ${commit}：确认请传 confirm:true` }
+    }
     const result = await client.rollback(appId, commit)
-    return result.ok ? { ok: true, action, appId, commit, data: result.data } : fail(result)
+    // 1.3.7：回滚结果未知可能已执行，标 ambiguous 防重复回滚。
+    return result.ok ? { ok: true, action, appId, commit, data: result.data } : { ...fail(result), ...ambiguousFields(result) }
   }
   if (action === "remix") {
     // CONTRACT.md §2.1 / CA@309110 `uh`：POST /apps/{id}/remix {name, llm_provider_id}（均可 null）
@@ -669,7 +705,11 @@ async function toolAppDetail(ctx, args = {}) {
           subject: str(item.subject || item.message).slice(0, 100) || undefined,
           at: str(item.created_at).slice(0, 19) || undefined
         }))
-      : null
+      : null,
+    // 1.3.7：回检查点总数——只回前 20 条时模型知道还有更早版本（可再查/回滚），不致误以为只有这些。
+    ...(checkpoints.ok
+      ? { checkpointTotal: (Array.isArray(checkpoints.data?.checkpoints) ? checkpoints.data.checkpoints : []).length }
+      : {})
   }
 }
 
@@ -814,8 +854,17 @@ async function toolPublish(ctx, args = {}) {
     ok: true,
     ...partial,
     // 1.3.6：带 appId 时静态策略/URL 能力取不到也要标 degraded（旧版静默 null，与无 appId 分支不一致，
-    // 模型会把「拿不到」读成「没有发布限制」）。
-    ...(policy && urlCapability ? {} : { degraded: true, errors: [!policy ? "发布静态策略未取到" : "", !urlCapability ? "URL 能力未取到" : ""].filter(Boolean) }),
+    // 模型会把「拿不到」读成「没有发布限制」）。1.3.7：slug 建议取不到同样标 degraded，不静默 null。
+    ...(policy && urlCapability && suggest.ok
+      ? {}
+      : {
+          degraded: true,
+          errors: [
+            !policy ? "发布静态策略未取到" : "",
+            !urlCapability ? "URL 能力未取到" : "",
+            !suggest.ok ? "slug 建议未取到" : ""
+          ].filter(Boolean)
+        }),
     readiness: readiness.data
   }
 }
@@ -930,7 +979,8 @@ async function toolFavorites(ctx, args = {}) {
     if (!appId) return { ok: false, error: "收藏/取消收藏需要 appId" }
     { const bad = badAppId(appId); if (bad) return bad }
     const result = action === "add" ? await client.favorite(appId) : await client.unfavorite(appId)
-    if (!result.ok) return fail(result)
+    // 1.3.7：收藏/取消收藏虽幂等，结果未知仍统一标 ambiguous（与 1.3.3 写操作策略一致）。
+    if (!result.ok) return { ...fail(result), ...ambiguousFields(result) }
     return { ok: true, action, appId }
   }
   const result = await client.favorites()
@@ -988,6 +1038,9 @@ async function toolComments(ctx, args = {}) {
     appId,
     total: num(result.data?.total, items.length),
     offset,
+    // 1.3.7：offset 由上游解释（同 /gallery 可能忽略分页参数，未活体实证）——明示语义，
+    // 若翻页返回与首页相同即上游忽略 offset，需到网页查看后续评论。
+    offsetNote: "offset 透传上游分页；若上游忽略分页参数，翻页可能仍返回首页",
     items: items.slice(0, limit).map((item) => ({
       id: str(item.id),
       author: str(item.author || item.user_name),
@@ -1061,6 +1114,13 @@ async function toolGenerate(ctx, args = {}) {
     }
   }
   const headers = { Authorization: `Bearer ${credential.apiKey}`, "content-type": "application/json" }
+  // 1.3.7：generate 也吃包装层剩余预算（鉴权刷新后重跑 remaining 可能只剩 5-15s，
+  // 旧版写死 40/45s 会超宿主 55s 硬限）。留 2s 余量，地板 3s。
+  const genStartedAt = Date.now()
+  const genBudgetMs = num(ctx.budgetMs, TOOL_BUDGET_MS) || TOOL_BUDGET_MS
+  const genTimeout = (cap) => Math.max(3_000, Math.min(cap, genBudgetMs - (Date.now() - genStartedAt) - 2_000))
+  const retryAfterOf = (result) =>
+    result.headers?.get?.("retry-after") ? { retryAfter: result.headers.get("retry-after") } : {}
   if (action === "query") {
     const taskId = str(args.taskId || args.task_id).trim()
     if (!taskId) return { ok: false, error: "query 需要 taskId" }
@@ -1070,7 +1130,7 @@ async function toolGenerate(ctx, args = {}) {
       method: "POST",
       headers,
       body: { taskId },
-      timeoutMs: 40_000,
+      timeoutMs: genTimeout(40_000),
       fetchImpl: ctx.fetchImpl,
       signal: ctx.signal
     })
@@ -1080,7 +1140,8 @@ async function toolGenerate(ctx, args = {}) {
         status: result.status,
         reason: result.reason,
         error: errText(result),
-        hint: quotaHint(errText(result))
+        hint: quotaHint(errText(result)),
+        ...retryAfterOf(result)
       }
     }
     const biz = openApiBizError(result.json)
@@ -1139,7 +1200,7 @@ async function toolGenerate(ctx, args = {}) {
     method: "POST",
     headers,
     body: payload,
-    timeoutMs: 45_000,
+    timeoutMs: genTimeout(45_000),
     fetchImpl: ctx.fetchImpl,
     signal: ctx.signal
   })
@@ -1153,6 +1214,8 @@ async function toolGenerate(ctx, args = {}) {
       // 否则模型会把 status:0 当参数错而无脑重提，白烧一次配额。
       ...(ambiguous ? { ambiguous: true } : {}),
       error: errText(result),
+      // 1.3.7：429 限流透传 Retry-After（契约「429 带 Retry-After」）。
+      ...retryAfterOf(result),
       hint:
         quotaHint(errText(result)) ??
         (ambiguous
@@ -1227,7 +1290,7 @@ export const TOOL_DEFINITIONS = {
   },
   code_models: {
     description:
-      "列出 VibeX 自己的编码模型目录（写网站/应用时用哪个模型）：档位 lite（免费额度）/pro/custom（按量），含上游模型 id 与额度倍率。",
+      "列出 VibeX 自己的编码模型目录（写网站/应用时用哪个模型）：档位 lite（免费额度）/pro/ultra/custom（按量），含上游模型 id 与额度倍率。",
     args: {
       type: "object",
       properties: {
@@ -1241,7 +1304,7 @@ export const TOOL_DEFINITIONS = {
   },
   capabilities: {
     description:
-      "项目能力：action=options（默认）列 VibeX 项目可配置的能力目录（RunningHub AIGC 生图生视频、RH-API LLM、AI 应用、RH 登录、Agent、Taste/GSAP/图表等设计能力，含必选/可选与冲突关系）；action=set 保存某项目的已启用能力（PUT，需 appId + enabled + expectedConfigRevision，先用 app_detail 查 config_revision）。",
+      "项目能力：action=options（默认）列 VibeX 项目可配置的能力目录（RunningHub AIGC 生图生视频、RH-API LLM、AI 应用、RH 登录、Agent、Taste/GSAP/图表等设计能力，含必选/可选与冲突关系）；action=set 保存某项目的已启用能力（PUT，需 appId + enabled + expectedConfigRevision + confirm:true，先用 app_detail 查 config_revision）。",
     args: {
       type: "object",
       properties: {
@@ -1250,6 +1313,7 @@ export const TOOL_DEFINITIONS = {
         appId: { type: "string", description: "action=set 时必填：项目 id" },
         enabled: { type: "array", items: { type: "string" }, description: "action=set 时必填：启用的能力名数组，可为空数组表示只保留必选" },
         expectedConfigRevision: { type: "integer", description: "action=set 时必填：app_detail 返回的 config_revision（乐观锁，防并发覆盖）" },
+        confirm: { type: "boolean", description: "action=set 必须显式 true：保存会覆盖该项目已启用能力（可能停用付费/生图生视频能力），先用 app_detail 核对" },
         account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
@@ -1265,6 +1329,7 @@ export const TOOL_DEFINITIONS = {
       properties: {
         query: { type: "string", description: "按项目名/id 过滤" },
         limit: { type: "integer", minimum: 1, maximum: 200, description: "返回条数，默认 50" },
+        offset: { type: "integer", minimum: 0, description: "起始偏移，默认 0；配合 hasMore 翻页（带 query 时另回 matched 命中数）" },
         account_key: ACCOUNT_KEY_ARG
       },
       additionalProperties: false
@@ -1289,14 +1354,14 @@ export const TOOL_DEFINITIONS = {
   },
   app_action: {
     description:
-      "对 VibeX 项目执行动作：start 启动容器 / delete 删除（不可撤销，要 confirm:true）/ llm-provider 切换编码模型 / rollback 回滚到检查点（要 commit，先用 app_detail 查）/ remix 以他人项目为模板二创新项目。VibeX 没有独立的「停止」接口（容器由平台托管）。",
+      "对 VibeX 项目执行动作：start 启动容器 / delete 删除（不可撤销，要 confirm:true）/ llm-provider 切换编码模型 / rollback 回滚到检查点（要 commit + confirm:true，先用 app_detail 查）/ remix 以他人项目为模板二创新项目。VibeX 没有独立的「停止」接口（容器由平台托管）。",
     args: {
       type: "object",
       properties: {
         appId: { type: "string", description: "项目 id（app-…；remix 时是模板项目 id）" },
         action: { type: "string", enum: ["start", "delete", "llm-provider", "rollback", "remix"] },
         llmProviderId: { type: "string", description: "action=llm-provider 时必填；remix 时可选（新项目编码模型）" },
-        confirm: { type: "boolean", description: "删除时必须为 true" },
+        confirm: { type: "boolean", description: "delete 与 rollback 时必须为 true（删除不可撤销；回滚覆盖当前源码到检查点）" },
         commit: { type: "string", description: "action=rollback 时必填：检查点 commit（app_detail 可查）" },
         name: { type: "string", description: "action=remix 时可选：新项目名" },
         account_key: ACCOUNT_KEY_ARG

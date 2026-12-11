@@ -160,8 +160,10 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
 }
 
 let lastCatalog = null
-export async function loadModels({ region = DEFAULT_REGION, fetchImpl, budgetMs = 4_000 } = {}) {
-  const task = fetchCatalog({ region, fetchImpl }).catch(() => [])
+export async function loadModels({ region = DEFAULT_REGION, fetchImpl, budgetMs = 4_000, signal, timeoutMs = 15_000 } = {}) {
+  // 1.3.7：底层 fetchCatalog 透传取消信号并夹一个上限（旧版默认 20s 满超时、不接取消）；
+  // 仍保留「预算超时后后台继续拉、拉到填缓存供下次用」的语义（timeoutMs > budgetMs）。
+  const task = fetchCatalog({ region, fetchImpl, signal, timeoutMs }).catch(() => [])
   // 后台刷新：预算超时后目录仍继续拉，拉到就填缓存供下次用（不阻塞 config init）。
   task.then((m) => { if (m && m.length) lastCatalog = m })
   const budget = new Promise((resolve) => {

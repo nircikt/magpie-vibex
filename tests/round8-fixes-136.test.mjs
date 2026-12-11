@@ -183,7 +183,7 @@ class DropBeforePromptWS {
   }
 }
 
-test("runCodingPrompt：deadlineAt 已耗尽 → 不部署退避、不回退新连接", async () => {
+test("runCodingPrompt：deadlineAt 已耗尽 → 不开连接、不部署退避、不回退新连接", async () => {
   const saved = globalThis.WebSocket
   globalThis.WebSocket = DropBeforePromptWS
   DropBeforePromptWS.instances = []
@@ -198,7 +198,9 @@ test("runCodingPrompt：deadlineAt 已耗尽 → 不部署退避、不回退新�
       deadlineAt: Date.now() - 1000
     })
     assert.equal(result.ok, false)
-    assert.equal(DropBeforePromptWS.instances.length, 1, "预算耗尽不得再开新连接重跑")
+    assert.equal(result.reason, "timeout")
+    // 1.3.7：预算耗尽连第一个连接都不开（旧行为开 1 个连接、热池下可能真发 prompt 白扣额度）
+    assert.equal(DropBeforePromptWS.instances.length, 0, "预算耗尽不得开连接")
   } finally {
     globalThis.WebSocket = saved
   }

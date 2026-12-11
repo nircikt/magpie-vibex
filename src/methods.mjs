@@ -55,8 +55,8 @@ function chatKeyFor({ webToken, options, localApiKey }) {
 // 第二次登录 createConsumer 命中 301 needsReset → 401 vibex_web_token_is_not_api_key。
 async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory, fp } = {}) {
   if (!webToken) return { chat: null, needsReset: false }
-  try {
-    const resolved = await resolveChatKey(webToken, { fetchImpl, signal, timeoutMs })
+  const attempt = async (tok) => {
+    const resolved = await resolveChatKey(tok, { fetchImpl, signal, timeoutMs })
     if (resolved.ok) {
       const saved = writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp || undefined)
       // 1.3.6：完整 key 上游只回一次，写盘失败绝不能静默丢（下次 create 命中 301，只能破坏性 reset）。
@@ -64,13 +64,25 @@ async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory, 
       if (!saved.ok) return { chat: null, needsReset: true, warning: `API Key 已创建但写盘失败：${saved?.error ?? "未知错误"}；请用 vibex_api_key action=reset + confirm:true 重新生成。` }
       return { chat: { key: resolved.key, source: resolved.source }, needsReset: false }
     }
-    return { chat: null, needsReset: resolved.needsReset === true }
+    return { chat: null, needsReset: resolved.needsReset === true, resolved }
+  }
+  try {
+    let out = await attempt(webToken)
+    // 1.3.7：后台备 key 与 successOf 的 seedRefreshToken 并发时读盘可能早于轮换写盘，
+    // createConsumer 拿旧 token 吃 412。鉴权拒绝可证明未执行 + create 幂等 → 重读会话取新令牌重试一次。
+    if (!out.chat && !out.needsReset && out.resolved?.reason === "auth" && out.resolved?.authRejected === true) {
+      const newer = str(readSession(directory, fp || undefined).webToken ?? "").trim()
+      if (newer && newer !== webToken) out = await attempt(newer)
+    }
+    return { chat: out.chat, needsReset: out.needsReset, ...(out.warning ? { warning: out.warning } : {}) }
   } catch {
     return { chat: null, needsReset: false }
   }
 }
 
 // 没有现成 API Key（chat.source=web-token）时才去自动创建；created 后 chat 换成真 key。
+// 1.3.7：successOf 的 seed 轮换任务登记表（fp → promise），粘贴登录后台备 key 先等它落盘。
+const seedingTasks = new Map()
 async function upgradeChat(chat, webToken, { fetchImpl, signal, timeoutMs, directory, fp } = {}) {
   if (chat.source !== "web-token") return { chat, needsReset: false }
   // 1.3.6：successOf 的 seedRefreshToken 可能已把 epoch 轮换掉，传入的 webToken 是轮换前的旧值——
@@ -99,25 +111,32 @@ async function successOf({
   const fp0 = str(presetFp) || credentialFingerprint({ webToken, userId })
   let token = str(webToken)
   let refreshToken = ""
-  try {
-    const seeded = await seedRefreshToken(directory, {
-      webToken: token,
-      userId: str(userId),
-      fp: fp0,
-      fetchImpl,
-      signal,
-      // 1.3.2：seedRefreshToken 会把 timeoutMs **原样传给每域请求**，而它内部串行试两个域
-      // （UC + web /uc）——原来写 8_000 最坏就是 16s，叠加前面的验真 8s = 24s，违反 authorize
-      // 秒回铁律。这里给每域 2s（总 ≤4s），够本机/正常网络；超时就回落浏览器原令牌，稍后保活再续。
-      timeoutMs: 2_000
-    })
-    if (seeded && seeded !== token) {
-      token = seeded
-      refreshToken = str(readSession(directory, fp0 || undefined).refreshToken ?? "")
+  // 1.3.7：把 seed 轮换任务登记进共享表——粘贴登录的后台备 key 微任务读盘必然早于 seed 写盘，
+  // 让它先 await 本任务再 createConsumer，不再拿轮换前的旧 token 吃 412。
+  const seedPromise = (async () => {
+    try {
+      const seeded = await seedRefreshToken(directory, {
+        webToken: token,
+        userId: str(userId),
+        fp: fp0,
+        fetchImpl,
+        signal,
+        // 1.3.2：seedRefreshToken 会把 timeoutMs **原样传给每域请求**，而它内部串行试两个域
+        // （UC + web /uc）——原来写 8_000 最坏就是 16s，叠加前面的验真 8s = 24s，违反 authorize
+        // 秒回铁律。这里给每域 2s（总 ≤4s），够本机/正常网络；超时就回落浏览器原令牌，稍后保活再续。
+        timeoutMs: 2_000
+      })
+      if (seeded && seeded !== token) {
+        token = seeded
+        refreshToken = str(readSession(directory, fp0 || undefined).refreshToken ?? "")
+      }
+    } catch {
+      // 铸 refresh_token 失败不影响登录：保活/请求路径稍后仍会续
     }
-  } catch {
-    // 铸 refresh_token 失败不影响登录：保活/请求路径稍后仍会续
-  }
+  })()
+  seedingTasks.set(fp0, seedPromise)
+  seedPromise.then(() => seedingTasks.delete(fp0))
+  await seedPromise
   const record = {
     access: chatKey || token,
     accountId: accountLabel({ name, userId }),
@@ -246,7 +265,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
             // 1.3.5：fp 一次算定，upgradeChat 与 successOf 共用；seedRefreshToken 轮换令牌后也不会
             // 把自动铸好的 key 写进另一个分会话文件。
             const fp = credentialFingerprint({ webToken: candidate.token, userId }) || undefined
-            const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory, fp })
+            const { chat, needsReset, warning } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory, fp })
             return successOf({
               webToken: candidate.token,
               userId,
@@ -262,7 +281,8 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
               extra: {
                 chatKeySource: chat.source,
                 capabilities: verified.capabilities,
-                ...(needsReset ? { apiKeyNeedsReset: true } : {})
+                ...(needsReset ? { apiKeyNeedsReset: true } : {}),
+                ...(warning ? { apiKeyWarning: warning } : {})
               }
             })
           }
@@ -319,7 +339,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                 const base = chatKeyFor({ webToken: candidate.token, options, localApiKey: scanLocalApiKey() })
                 const userId = str(verified.userId) || str(candidate.userId)
                 const fp = credentialFingerprint({ webToken: candidate.token, userId }) || undefined
-                const { chat, needsReset } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory, fp })
+                const { chat, needsReset, warning } = await upgradeChat(base, candidate.token, { fetchImpl: doFetch, signal, directory, fp })
                 return successOf({
                   webToken: candidate.token,
                   userId,
@@ -332,7 +352,7 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                   directory,
                   fetchImpl: doFetch,
                   signal,
-                  extra: { chatKeySource: chat.source, ...(needsReset ? { apiKeyNeedsReset: true } : {}) }
+                  extra: { chatKeySource: chat.source, ...(needsReset ? { apiKeyNeedsReset: true } : {}), ...(warning ? { apiKeyWarning: warning } : {}) }
                 })
               }
               await sleep(POLL_INTERVAL_MS, signal)
@@ -390,7 +410,20 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           .then(async () => {
             const localApiKey = scanLocalApiKey()
             const withLocal = localApiKey?.key ? { key: localApiKey.key, source: localApiKey.source } : base
-            await upgradeChat(withLocal, raw, { fetchImpl: doFetch, timeoutMs: 8_000, directory, fp })
+            // 1.3.7：先等 successOf 的 seed 轮换落盘再备 key（旧版读盘早于写盘，createConsumer 拿旧 token 吃 412）。
+            const seeding = seedingTasks.get(fp || "")
+            if (seeding) await seeding.catch(() => {})
+            const up = await upgradeChat(withLocal, raw, { fetchImpl: doFetch, timeoutMs: 8_000, directory, fp })
+            // 1.3.7：写盘失败/needsReset 不再静默丢——写会话标记 + 限流告警，account 工具据此提示重置。
+            if (up?.needsReset || up?.warning) {
+              writeSession(directory, { apiKeyNeedsReset: true }, fp)
+              if (!process.env.NODE_TEST_CONTEXT) {
+                process.emitWarning?.(
+                  up.warning || "VibeX API Key 已存在但插件没存过完整值：用 vibex_api_key action=reset + confirm:true 重新生成。",
+                  { code: "VIBEX_KEY_NEEDS_RESET" }
+                )
+              }
+            }
           })
           .catch(() => {})
         return successOf({

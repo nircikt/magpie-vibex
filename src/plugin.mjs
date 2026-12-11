@@ -1,5 +1,5 @@
 import { DEFAULT_REGION, MAX_CONCURRENCY, PROVIDER, PROVIDER_ICON, PROVIDER_NAME, PROVIDER_WEBSITE } from "./context.mjs"
-import { credentialKind, decodeJwt, jwtExpiry, verifyWebToken } from "./auth.mjs"
+import { credentialKind, decodeJwt, jwtExpiry, newerWebToken, verifyWebToken } from "./auth.mjs"
 import { str } from "./http.mjs"
 import { createLoader, fetchCatalog } from "./llm.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
@@ -92,7 +92,10 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           // 自动续期（1.3.0/1.3.1）：宿主调度续期时走 ensureFreshWeb(force)——服务端 /uc/token/refresh
           // （refresh_token 优先），带归属闸 + 写盘校验 + 与保活/请求路径共享单飞与 60s 复用。
           // R2：不覆盖顶层真 API Key；refresh_token 只落插件自有分会话，绝不写回宿主账号记录。
-          const seedToken = scoped || webToken
+          // 1.3.7：seed 用 newerWebToken 择优（会话旧令牌不得压过宿主记录里的新令牌，与 store/llm 同源）；
+          // 超时夹到 7s（双域 ≤14s，宿主 refresh 等待上限 15s）；failInfo 收集失败真因判终局。
+          const seedToken = newerWebToken(scoped, webToken)
+          const failInfo = {}
           const renewed = await ensureFreshWeb(options.directory, {
             webToken: seedToken,
             // 只传真正的 refresh_token：拿旧 access 当 refresh_token 传会让 seed 指向旧令牌，
@@ -101,7 +104,9 @@ export function createVibexPlugin(options = {}, fetchImpl) {
             fp: fp || undefined,
             userId,
             fetchImpl: doFetch,
-            force: true
+            timeoutMs: 7_000,
+            force: true,
+            failInfo
           })
           // 只有「服务端真的铸了新令牌」（≠ 传进去的 seed）才算续期成功；
           // seed 只是分会话里已有的令牌时，下面仍要走验真 + 归属闸才敢收养。
@@ -123,7 +128,14 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           // 拿不到更新令牌 = 本次续期没成功：返回 undefined 让宿主走 failedRenewal 的指数退避
           // （返回一个「令牌没变但假装成功」的对象会把失败掩盖掉，还会让宿主不停重试）。
           // 「每请求都续」的防护只加在成功路径上（下面 withExpires）。
-          if (!candidate || candidate === webToken) return undefined
+          if (!candidate || candidate === webToken) {
+            // 1.3.7：服务端明确拒绝（终局 auth，refresh_token 与 access 均废）才标 expired 让宿主停止重试、
+            // 提示重登；5xx/网络/超时（transient）仍返 undefined 保留旧 token 下次再续（契约 §3.2）。
+            if (failInfo.reason === "auth") {
+              throw Object.assign(new Error("VibeX 登录已失效，请重新登录"), { signIn: "expired" })
+            }
+            return undefined
+          }
           const verified = await verifyWebToken(candidate, { fetchImpl: doFetch, timeoutMs: 12_000 })
           if (!verified?.ok) return undefined
           // R2/N4：归属闸对齐 llm.freshWebToken——双方 userId 必须已知且相等，任一方未知即拒绝收养
@@ -143,7 +155,9 @@ export function createVibexPlugin(options = {}, fetchImpl) {
             updated.access = candidate
           }
           return withExpires(updated, candidate, verified.expiresAt)
-        } catch {
+        } catch (error) {
+          // 1.3.7：终局 expired 必须抛给宿主（标记账号停止重试）；其余瞬态错误吞成 undefined 保留旧 token。
+          if (error?.signIn === "expired") throw error
           return undefined
         }
       }

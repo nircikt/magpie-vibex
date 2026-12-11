@@ -37,11 +37,11 @@ const accountKeyOf = (token) => str(decodeJwt(str(token))?.sub) || str(token).sl
  * GET /vc/api/apps 取第一个 app，组装 init_root 需要的 meta。
  * 返回 { ok:true, meta } 或 { ok:false, error, reason? }。
  */
-export async function fetchAppMeta({ token, fetchImpl, signal } = {}) {
-  const all = await fetchAppMetas({ token, fetchImpl, signal })
+export async function fetchAppMeta({ token, fetchImpl, signal, timeoutMs } = {}) {
+  const all = await fetchAppMetas({ token, fetchImpl, signal, timeoutMs })
   if (!all.ok) return all
   const meta = all.metas[0]
-  if (!meta) return { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个" }
+  if (!meta) return { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个", reason: "no_apps" }
   return { ok: true, meta }
 }
 
@@ -52,12 +52,13 @@ const APP_POOL_TTL_MS = 60_000
 const MAX_PARALLEL_APPS = 5
 const appPoolCache = (globalThis.__magpieVibexAppPool ??= new Map())
 
-export async function fetchAppMetas({ token, fetchImpl, signal } = {}) {
+export async function fetchAppMetas({ token, fetchImpl, signal, timeoutMs } = {}) {
   const result = await request({
     url: `${API}/apps`,
     headers: vibexHeaders(token),
     fetchImpl,
-    signal
+    signal,
+    timeoutMs
   })
   if (!result.ok) {
     return { ok: false, error: describeError(result), reason: result.reason, status: result.status }
@@ -111,7 +112,7 @@ export async function fetchAppMetas({ token, fetchImpl, signal } = {}) {
  * 免费档实测 provider_id：free-qwen-3.8-flash-next / free-deepseek-v4.1-flash /
  * free-glm-5.2 / free-qwen-3.8-max / "0"（Free-Doubao2.1 Pro）。
  */
-export async function switchCodingModel({ token, appId, providerId, llmTest = false, fetchImpl, signal } = {}) {
+export async function switchCodingModel({ token, appId, providerId, llmTest = false, fetchImpl, signal, timeoutMs } = {}) {
   const id = str(appId)
   if (!id) return { ok: false, error: "appId is required", reason: "input" }
   const result = await request({
@@ -122,12 +123,18 @@ export async function switchCodingModel({ token, appId, providerId, llmTest = fa
     // 未激活时 prompt 报 VIBEX_CODING_PROXY_MODEL_UNSUPPORTED，激活一次后 false 也通）。
     body: { provider_id: str(providerId), llm_test: Boolean(llmTest) },
     fetchImpl,
-    signal
+    signal,
+    timeoutMs
   })
   if (!result.ok) {
     return { ok: false, error: describeError(result), reason: result.reason, status: result.status }
   }
   // 上游 200 也可能藏业务错误信封（code/msg），必须解 body 归一。
+  // 1.3.7：与 fetchAppMetas/createDefaultApp 一致——200+412 信封归一 reason:auth，
+  // 否则落 502「模型坏了」且鉴权自愈断链（epoch 轮换后 PATCH llm-provider 必中）。
+  if (isVibexAuthFailure(result.json)) {
+    return { ok: false, error: `VibeX 登录态无效或已过期（${describeError(result)}）`, reason: "auth", status: result.status }
+  }
   const code = result.json?.code
   if (code !== undefined && code !== null && Number(code) !== 0 && Number(code) !== 200) {
     return { ok: false, error: describeError(result), reason: "http", status: result.status }
@@ -139,32 +146,38 @@ export async function switchCodingModel({ token, appId, providerId, llmTest = fa
  * 账号下没有 app 时自动建一个默认 web 项目（免费通道的载体）。
  * 实测 POST /vc/api/apps {name, app_type:"web"} 即返回完整 app（含 host_ip/host_ports）。
  */
-export async function createDefaultApp({ token, fetchImpl, signal } = {}) {
+export async function createDefaultApp({ token, fetchImpl, signal, timeoutMs } = {}) {
   const result = await request({
     url: `${API}/apps`,
     method: "POST",
     headers: vibexHeaders(token, { "content-type": "application/json" }),
     body: { name: "magpie-vibex", app_type: "web" },
     fetchImpl,
-    signal
+    signal,
+    timeoutMs
   })
   if (!result.ok) return { ok: false, error: describeError(result), reason: result.reason, status: result.status }
   // 1.3.6：同 fetchAppMetas——200+412 信封必须归一 reason:auth，否则「自动创建项目失败：没有 app_id」
   // 文案不含 412，llm 侧刷新重试不触发。
   if (isVibexAuthFailure(result.json)) {
-    return { ok: false, error: "VibeX 登录态无效或已过期（业务码 412）", reason: "auth", status: result.status }
+    return { ok: false, error: `VibeX 登录态无效或已过期（${describeError(result)}）`, reason: "auth", status: result.status }
   }
   const app = result.json?.app_id ? result.json : result.json?.app || result.json?.data
   if (!app?.app_id) return { ok: false, error: "自动创建项目失败：响应里没有 app_id", reason: "meta" }
-  // 建完顺手 start 容器（失败不致命：平台可能已自动拉起）
-  await request({
+  // 建完顺手 start 容器（一般失败不致命：平台可能已自动拉起）。
+  // 1.3.7：但 start 的鉴权拒绝必须透传——死令牌被吞掉会返回「ok 的未启动容器」，下一轮 prompt 白吃 DEPLOY_ERROR 退避。
+  const started = await request({
     url: `${API}/apps/${encodeURIComponent(str(app.app_id))}/start`,
     method: "POST",
     headers: vibexHeaders(token, { "content-type": "application/json" }),
     body: {},
     fetchImpl,
-    signal
+    signal,
+    timeoutMs
   })
+  if (isVibexAuthFailure(started.json)) {
+    return { ok: false, error: "VibeX 登录态无效或已过期（业务码 412）", reason: "auth", status: started.status }
+  }
   // 返回新 app 自己的 meta（host_ip/host_ports 是新容器的，绝不能借第一个 app 的——P2）。
   return {
     ok: true,
@@ -298,6 +311,9 @@ export async function runCodingPrompt(options = {}) {
   const left = () => Math.max(0, hardDeadline - Date.now())
   const callTimeout = () => Math.max(1_000, Math.min(numMs(options.timeoutMs, 180_000), left()))
   const deadline = Math.min(Date.now() + deployWaitMs, hardDeadline)
+  // 1.3.7：预算已耗尽就不开连接——callTimeout 的 1000ms 地板会让热池连接在几百毫秒内
+  // 真发出 prompt（白扣免费额度 + 90s 冷却），随后才被超时取消。
+  if (left() <= 0) return { ok: false, error: "免费通道总预算已耗尽（未发起连接）", reason: "timeout" }
   let first = await runOnce({ ...options, timeoutMs: callTimeout() })
   // 新建 app 的容器要几分钟才部署好：这段窗口里 init_root 会被拒 DEPLOY_ERROR / WS 直接 1002。
   // 官方客户端就是不断重连等容器起来，这里退避重试直到容器就绪或超时。
@@ -457,7 +473,8 @@ async function runOnce({
     const switchKey = `${str(meta.app_id)}:${accountKeyOf(token)}`
     const last = lastSwitch.get(switchKey)
     if (!(last && last.providerId === providerId && Date.now() - last.at < 60_000)) {
-      const switched = await switchCodingModel({ token, appId: meta.app_id, providerId, fetchImpl, signal })
+      // 1.3.7：切模型 PATCH 用本回合预算夹一个上限（callTimeout 是 runCodingPrompt 的闭包，runOnce 里不可见）。
+      const switched = await switchCodingModel({ token, appId: meta.app_id, providerId, fetchImpl, signal, timeoutMs: Math.min(15_000, Math.max(1_000, numMs(timeoutMs, 120_000))) })
       if (!switched.ok) return { ok: false, error: switched.error, reason: switched.reason || "switch" }
       lastSwitch.set(switchKey, { providerId, at: Date.now() })
       capMap(lastSwitch)
@@ -486,6 +503,8 @@ async function runOnce({
     // 不按块过滤就会把旧答案拼在新答案前面（「好的2」「2我是你的建站小助手…」）。
     let turnStarted = false
     let textBlockOpen = false
+    // 1.3.7：本轮是否见过 stream_event framing——用于区分「纯非流式 assistant 兜底」与「framing 回合里的重放帧」。
+    let sawFraming = false
     let sessionRequested = false
     let promptSent = false
     let settleTimer = null
@@ -503,7 +522,9 @@ async function runOnce({
     // keepalive/ping 不算）；总时长另设硬上限（宿主 options.timeoutMs 经 numMs 读入，0/空串回落默认）。
     const idleMs = numMs(idleTimeoutMs, IDLE_TIMEOUT_MS)
     const firstByteLimitMs = numMs(firstByteMs, typeof onDelta === "function" ? FIRST_BYTE_STREAM_MS : FIRST_BYTE_NONSTREAM_MS)
-    const busyCapMs = numMs(busyWaitMs, BUSY_WAIT_CAP_MS)
+    // 1.3.7：busyWaitMs 用 num（0 合法）——codingChat 预算耗尽时传 0 意图「不许再等 busy」，
+    // numMs(0,def) 会回落 30s 让钳制失效。
+    const busyCapMs = Math.max(0, num(busyWaitMs, BUSY_WAIT_CAP_MS))
     let idleTimer = null
     let firstByteTimer = null
     // 1.3.3：cancel 的 400ms 收尾定时器也要留在 cleanup 能清的槽里（原来是个匿名闭包变量，
@@ -572,8 +593,12 @@ async function runOnce({
       if (value && !value.ok) {
         if (value.deltasEmitted === undefined) value.deltasEmitted = sawDelta
         if (value.promptSent === undefined) value.promptSent = promptSent
-        // 1.3.4：坏帧计数随失败结果交给上层（诊断用；成功回合不掺无关字段）
+        // 1.3.4：坏帧计数随失败结果交给上层（诊断用；成功回合不带无关字段）
         if (unparsedFrames > 0 && value.unparsedFrames === undefined) value.unparsedFrames = unparsedFrames
+        // 1.3.7：prompt 已发出后的任何失败（含 onclose/超时，不只 error 帧）都通知上层取消 role 宽限——
+        // 否则容器部署中 WS 以 1002 关闭（无 error 帧）时宽限 3s 到点提交 200，桥内退避重连最终失败
+        // 只能走 SSE error 帧，真实 503 被吞、网关无法 failover、探测假 ✓。
+        if (promptSent) notifyUpstreamError(str(value.error))
       }
       // 1.2.1：prompt 已发出后 aborted/timeout → 服务端回合可能还在跑，记冷却让调度避开这个 app；
       // busy（回合锁被别人占着）记短冷却；成功一轮说明回合已结束，立即解除冷却。
@@ -675,6 +700,7 @@ async function runOnce({
       // 用户看到「上一轮的回答 + 这一轮」粘在一起。
       turnStarted = false
       textBlockOpen = false
+      sawFraming = false
       if (settleTimer) {
         clearTimeout(settleTimer)
         settleTimer = null
@@ -734,7 +760,14 @@ async function runOnce({
       const type = str(event?.type)
       if (type === "stream_event") {
         const inner = event.event
+        sawFraming = true
         if (inner?.type === "message_start") {
+          // 1.3.7：本轮 message_start 之前累计的 assistant 文本疑似上一回合重放（游离 assistant 帧
+          // 与游离 delta 同源）——清掉，兜底链宁可落 event.result 也不答上一轮。
+          if (!turnStarted) {
+            assistantText = ""
+            lastAssistantText = ""
+          }
           turnStarted = true
           textBlockOpen = false
           // sawDelta/turnText 是回合级状态：多文本消息回合不重置（否则兜底补发重复吐字、deltasEmitted 误判）。
@@ -767,6 +800,9 @@ async function runOnce({
         return
       }
       if (type === "assistant") {
+        // 1.3.7：已见 stream framing 但本轮 message_start 未到的 assistant 帧是上一回合重放，丢弃。
+        // 纯非流式回合（完全没有 stream_event）不受影响，assistant 兜底照常。
+        if (sawFraming && !turnStarted) return
         const parts = event.message?.content
         if (Array.isArray(parts)) {
           const text = parts
@@ -837,6 +873,9 @@ async function runOnce({
         return
       }
       if (type === "error") {
+        // 1.3.7：busy 排队等旧回合期间到达的 error 帧属于旧回合（如旧回合额度耗尽），
+        // 绝不能 finish 掉本轮请求——与 result 帧的 busyWaiting 守卫对称。
+        if (busyWaiting) return
         const message = str(frame?.message, "服务端错误")
         const code = str(frame?.code)
         notifyUpstreamError(code && code !== message ? `${message} (${code})` : message)
@@ -1055,12 +1094,13 @@ function releaseFreeGate(gateKey) {
 }
 
 // 取 app meta；账号下没有 app 时自动建一个再取（免费通道必须有载体 app）。
-async function resolveAppMeta({ token, fetchImpl, signal }) {
-  let fetched = await fetchAppMeta({ token, fetchImpl, signal })
-  if (!fetched.ok && str(fetched.error).includes("没有 VibeX 项目")) {
-    const created = await createDefaultApp({ token, fetchImpl, signal })
+async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs }) {
+  let fetched = await fetchAppMeta({ token, fetchImpl, signal, timeoutMs })
+  // 1.3.7：按结构化 reason 触发建 app（中文子串只作旧形状兜底）——文案改动不再静默断掉新账号自动建 app。
+  if (!fetched.ok && (fetched.reason === "no_apps" || str(fetched.error).includes("没有 VibeX 项目"))) {
+    const created = await createDefaultApp({ token, fetchImpl, signal, timeoutMs })
     if (!created.ok) return created
-    fetched = await fetchAppMeta({ token, fetchImpl, signal })
+    fetched = await fetchAppMeta({ token, fetchImpl, signal, timeoutMs })
   }
   return fetched
 }
@@ -1114,12 +1154,33 @@ export async function codingChat({
   const gateBudget = () => Math.min(numMs(gateWaitMs, 120_000), remaining())
   const deployBudget = () => Math.min(numMs(deployWaitMs, 150_000), remaining())
   const busyBudget = () => Math.min(numMs(busyWaitMs, BUSY_WAIT_CAP_MS), remaining())
+  // 1.3.7：meta 阶段每个 HTTP 都吃剩余预算（旧版各挂默认 30s，串起来 90s+ 外层早已 504）。
+  const metaTimeout = () => Math.max(1_000, remaining())
+  const budgetExhausted = () => ({ ok: false, error: `免费通道总预算（${Math.round(budgetMs / 1000)} 秒）在准备阶段已耗尽`, reason: "timeout" })
+  // 共享建 app 任务不继承本调用方预算（别的调用方还在等它）——照 llm.fetchCatalog 模式独立竞速，
+  // 到点回退现有 metas，不 abort 共享任务。
+  const raceBudget = (task, ms) =>
+    new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), Math.max(0, ms))
+      if (timer.unref) timer.unref()
+      task.then(
+        (value) => {
+          clearTimeout(timer)
+          resolve(value)
+        },
+        () => {
+          clearTimeout(timer)
+          resolve(null)
+        }
+      )
+    })
   if (!appMeta || !str(appMeta.app_id)) {
     const hit = metaCache.get(key)
     if (hit && Date.now() - hit.at < META_TTL_MS) {
       appMeta = hit.meta
     } else {
-      const fetched = await resolveAppMeta({ token, fetchImpl, signal })
+      if (remaining() <= 0) return budgetExhausted()
+      const fetched = await resolveAppMeta({ token, fetchImpl, signal, timeoutMs: metaTimeout() })
       if (!fetched.ok) return { ok: false, error: fetched.error, reason: fetched.reason || "meta" }
       appMeta = fetched.meta
       metaCache.set(key, { meta: appMeta, at: Date.now() })
@@ -1139,7 +1200,10 @@ export async function codingChat({
     else appPoolCache.delete(key)
   }
   if (!metas) {
-    const listed = await fetchAppMetas({ token, fetchImpl, signal })
+    if (remaining() <= 0) return budgetExhausted()
+    const listed = await fetchAppMetas({ token, fetchImpl, signal, timeoutMs: metaTimeout() })
+    // 1.3.7：池拉取的鉴权拒绝直接透传——旧版吞成空 metas 拿缓存 meta 先跑一轮才暴露 auth，自愈延迟。
+    if (!listed.ok && listed.reason === "auth") return { ok: false, error: listed.error, reason: "auth" }
     metas = listed.ok ? listed.metas.slice() : []
     // ③：失败回落短 TTL（30s），不让一次拉取失败把并发池锁死整整 60s。
     appPoolCache.set(key, { metas, at: listed.ok ? Date.now() : Date.now() - APP_POOL_TTL_MS + 30_000 })
@@ -1149,9 +1213,12 @@ export async function codingChat({
   const idle = (m) => !freeGates.get(`${str(m.app_id)}:${key}`)?.active
   // 1.2.1：冷却中的 app（刚取消/刚 busy）优先避开——服务端回合可能还在跑，抢它只会悬挂。
   const ready = (m) => idle(m) && !cooledUntil(m.app_id, key)
-  let picked = metas.find(ready)
-  if (!picked && metas.length < MAX_PARALLEL_APPS) {
-    const createdMeta = await createPooledApp({ token, fetchImpl, key })
+  // 1.3.7：host_ip 为空的候选（created 未部署）不参与选择——选中它 runOnce 立即 meta 错（503），
+  // 不如在忙但有效的 running app 上排队。
+  const candidates = metas.filter((m) => str(m.host_ip))
+  let picked = candidates.find(ready)
+  if (!picked && metas.length < MAX_PARALLEL_APPS && remaining() > 0) {
+    const createdMeta = await raceBudget(createPooledApp({ token, fetchImpl, key }), remaining())
     if (createdMeta) {
       const hit = appPoolCache.get(key)
       const base = hit && Date.now() - hit.at < APP_POOL_TTL_MS ? hit.metas.slice() : metas
@@ -1159,16 +1226,16 @@ export async function codingChat({
       metas = base
       appPoolCache.set(key, { metas, at: Date.now() })
       capMap(appPoolCache)
-      picked = metas.find(ready)
+      picked = metas.filter((m) => str(m.host_ip)).find(ready)
     }
   }
   // 全在冷却但闸门空闲：回合可能已结束，仍可用——挑冷却最早到期的（最可能已跑完）。
   if (!picked) {
-    const idleApps = metas.filter(idle)
+    const idleApps = candidates.filter(idle)
     idleApps.sort((a, b) => cooledUntil(a.app_id, key) - cooledUntil(b.app_id, key))
     picked = idleApps[0]
   }
-  if (!picked) picked = metas[0] || appMeta
+  if (!picked) picked = candidates[0] || appMeta
   appMeta = picked
   // heldGateKey 只释放自己真正持有的闸门（APP_DELETING 换 app 时先释放旧闸再抢新闸）。
   let gateKey = `${str(appMeta.app_id)}:${key}`
@@ -1217,6 +1284,8 @@ export async function codingChat({
     // 注意不能要求「prompt 未发出」：APP_DELETING / MODEL_UNSUPPORTED 恰恰都是 prompt 已发之后才报，
     // 那时 prompt 根本没被执行（app 已删 / 路由未激活），重跑不会重复计费。
     if (!result.ok && !result.deltasEmitted && /APP_DELETING|APP_NOT_FOUND/iu.test(str(result.error))) {
+      // 1.3.7：预算耗尽就不再重取 app/重抢闸门/重跑（旧版无 remaining 检查，白发一轮 PATCH+runOnce）。
+      if (remaining() <= 1_000) return result
       metaCache.delete(key)
       capMap(metaCache)
       // 1.3.2：既要清 metaCache，也要清**并发池候选表**——appPoolCache 里还留着这个已删除的 app，
@@ -1229,7 +1298,7 @@ export async function codingChat({
         })
         capMap(appPoolCache)
       }
-      const fresh = await resolveAppMeta({ token, fetchImpl, signal })
+      const fresh = await resolveAppMeta({ token, fetchImpl, signal, timeoutMs: metaTimeout() })
       if (fresh.ok && str(fresh.meta.app_id) !== str(appMeta.app_id)) {
         const oldEntry = connectionPool.get(poolKey(token, appMeta))
         if (oldEntry) {
@@ -1286,11 +1355,12 @@ export async function codingChat({
       attempt += 1
     ) {
       // 1.3.4：每轮都吃 3s 退避 + 一次执行，总预算管住这条循环（否则 3 次重试能把 180s 预算拖穿）。
+      // 1.3.7：首轮（attempt 0）也查剩余预算——旧版只查 attempt>0，预算耗尽仍白发一次 PATCH + 1s runOnce。
+      if (remaining() <= 1_000) break
       if (attempt > 0) {
-        if (remaining() <= 1_000) break
         await sleep(Math.min(3_000, remaining()))
       }
-      const act = await switchCodingModel({ token, appId: appMeta.app_id, providerId, llmTest: true, fetchImpl, signal })
+      const act = await switchCodingModel({ token, appId: appMeta.app_id, providerId, llmTest: true, fetchImpl, signal, timeoutMs: metaTimeout() })
       if (!act.ok) break
       result = await runCodingPrompt({
         token,

@@ -169,10 +169,21 @@ async function readCappedText(response, ms, signal) {
       timer = setTimeout(() => resolve(null), ms)
       if (timer.unref) timer.unref()
     })
+    // 1.3.7：无 getReader 的早退分支同样接取消（旧版只有总时限，abort 后仍等满 ms）。
+    let onAbortEarly = null
+    const abortedEarly = new Promise((resolve) => {
+      if (typeof signal?.addEventListener === "function" && !signal.aborted) {
+        onAbortEarly = () => resolve(null)
+        signal.addEventListener("abort", onAbortEarly, { once: true })
+      } else if (signal?.aborted) {
+        resolve(null)
+      }
+    })
     try {
-      return await Promise.race([response.text().catch(() => null), guard])
+      return await Promise.race([response.text().catch(() => null), guard, abortedEarly])
     } finally {
       if (timer) clearTimeout(timer)
+      if (onAbortEarly) signal.removeEventListener("abort", onAbortEarly)
     }
   }
   const reader = body.getReader()
@@ -544,8 +555,10 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
         apiKey: str(stored?.apiKey ?? ""),
         userId: str(stored?.userId ?? "")
       })
+      // 1.3.7：webCache 纳入择优第三候选——续期写盘失败时新令牌只活在内存缓存里，
+      // 会话/记录都停在旧值，旧 `newer(会话,记录) || webCache` 短路让新令牌永远用不上。
       let webToken =
-        newerWebToken(str(scopedSession.session.webToken ?? "").trim(), str(stored?.webToken ?? "")) || webCache.get(fp) || ""
+        newerWebToken(newerWebToken(str(scopedSession.session.webToken ?? "").trim(), str(stored?.webToken ?? "")), webCache.get(fp)) || ""
       const apiKey = cleanApi(stored?.apiKey) || cleanApi(keyCache.get(fp)) || ""
       // 1.3.1：工具路径（无 getAuth）同样必须自动续期——旧版漏了这一条，工具调用会拿过期令牌先失败一次。
       if (webToken) {
@@ -567,7 +580,8 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     const { fingerprint: fp, session } = accountSession(directory, { webToken: recordWeb, apiKey: recordApi, userId })
     // 同账号分会话里的轮换令牌优先（RH 按 epoch 轮换，记录可能滞后），其次账号记录本体。
     // 1.3.6：两枚都在时比 exp 取更大者——续期写盘失败后会话停在旧 token，无条件会话优先会永久 412。
-    let webToken = newerWebToken(str(session.webToken ?? "").trim(), recordWeb) || webCache.get(fp) || ""
+    // 1.3.7：webCache 也纳入择优（写盘失败时新令牌只在内存缓存，会话/记录都是旧值）。
+    let webToken = newerWebToken(newerWebToken(str(session.webToken ?? "").trim(), recordWeb), webCache.get(fp)) || ""
     const apiKey = cleanApi(session.apiKey) || recordApi || cleanApi(keyCache.get(fp)) || ""
     // 自动续期（1.3.0）：access 剩 <30min 时顺手续一次（refresh_token 优先），无需浏览器/用户操作。
     if (webToken) {
@@ -594,8 +608,8 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     // 1.3.1：改走 ensureFreshWeb(force)——它带归属闸（新令牌必须有 sub 且与账号一致）、
     // 写盘失败不谎报成功、且与保活/请求路径共享单飞与 60s 复用，避免三条路径互踩轮换。
     // 1.3.6：seed 取「分会话 / 传入令牌」里 exp 更大者——写盘失败后会话可能比手上的更旧，
-    // 拿旧 seed 去续期只会续出更旧/已作废的令牌。
-    const seedToken = newerWebToken(str(scoped.webToken).trim(), token)
+    // 拿旧 seed 去续期只会续出更旧/已作废的令牌。1.3.7：webCache 同样纳入（内存里可能有更新令牌）。
+    const seedToken = newerWebToken(newerWebToken(str(scoped.webToken).trim(), token), webCache.get(fp ?? ""))
     const renewed = await ensureFreshWeb(directory, {
       webToken: seedToken,
       // 只传真正的 refresh_token（缺失时 ensureFreshWeb 内部回落 seedToken）
@@ -636,7 +650,12 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
         const resolved = await resolveChatKey(webToken, { fetchImpl })
         if (resolved.ok) {
           keyCache.set(taskKey, resolved.key)
-          writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp)
+          const saved = writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp)
+          // 1.3.7：完整 key 上游只回一次——写盘失败后 key 仅存内存，重启即丢、下次 create 命中 301
+          // 只能破坏性 reset。至少留一条告警让用户当场知道去备份（对齐 autoChatKey 的 needsReset 语义）。
+          if (!saved?.ok && !process.env.NODE_TEST_CONTEXT) {
+            process.emitWarning?.("VibeX API Key 已创建但写盘失败：仅存于本进程内存，重启后需 api_key reset 重建；请检查磁盘/权限。", { code: "VIBEX_KEY_UNSAVED" })
+          }
           return resolved.key
         }
         return ""
@@ -705,7 +724,9 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
         keyCache.set(fp ?? "", key)
         const doFetch = pickFetch(fetchImpl)
         const headers = new Headers(init.headers ?? {})
-        if (!headers.has("authorization")) headers.set("authorization", `Bearer ${key}`)
+        // 1.3.7：无条件用解析出的真 key 覆盖 authorization——loader.apiKey 占位 "vibex-web" 会被 SDK
+        // 预置成 Authorization: Bearer vibex-web，旧 `if (!has)` 守卫使 ensureApiKey 自愈出的真 key 用不上 → 网关 401。
+        headers.set("authorization", `Bearer ${key}`)
         if (!headers.has("content-type")) headers.set("content-type", "application/json")
         const response = await gatewayFetch(doFetch, input, { ...init, headers }, { timeoutMs })
         return normalizeGatewayResponse(response, body?.stream === true, idleTimeoutMs, init?.signal)
@@ -782,8 +803,8 @@ function freeChatResponse({ model, body, init, webToken, userId, fetchImpl, fres
   const startedAt = Date.now()
   // H4：宿主 options.timeoutMs 经 numMs() 读入（0/空串回落默认）；180s 只是缺省硬总上限（桥内另有首字节/空闲看门狗）
   const totalTimeoutMs = numMs(timeoutMs, 180_000)
-  const runOnce = (tok, onDelta, onPromptSent, signal, onUpstreamError) =>
-    bridge({ token: tok, messages, providerId, signal: signal ?? init.signal, fetchImpl, timeoutMs: totalTimeoutMs, idleTimeoutMs, firstByteMs, onDelta, onPromptSent, onUpstreamError })
+  const runOnce = (tok, onDelta, onPromptSent, signal, onUpstreamError, budgetMs = totalTimeoutMs) =>
+    bridge({ token: tok, messages, providerId, signal: signal ?? init.signal, fetchImpl, timeoutMs: Math.max(1_000, budgetMs), idleTimeoutMs, firstByteMs, onDelta, onPromptSent, onUpstreamError })
 
 function debugLog(kind, payload) {
   // VIBEX_DEBUG=1 时把免费通道请求写到 VIBEX_DEBUG_FILE（默认 magpie 配置目录 vibex-debug.log），排查用
@@ -819,7 +840,9 @@ function freeErrorResult(result) {
   if (/CONTENT_POLICY|SECRET_.*BLOCKED|POLICY_BLOCKED/u.test(msg)) {
     return jsonResponse(403, body) // 模型级内容拦截
   }
-  if (result.reason === "auth" || /401|TOKEN_INVALID|令牌无效|未登录/u.test(msg)) {
+  // 1.3.7：401 用词边界——裸子串会把「code 1401 / 4010 / id 含 401」的瞬时断连误判成鉴权失败，
+  // 宿主据此标记整个账号 sign-in expired 并 failover（应 503+kept）。
+  if (result.reason === "auth" || /\b401\b|TOKEN_INVALID|令牌无效|未登录/u.test(msg)) {
     return jsonResponse(401, body)
   }
   if (result.reason === "aborted") {
@@ -831,7 +854,7 @@ function freeErrorResult(result) {
   }
   // 1.3.5：上游 error 帧 / result.is_error 常带非常规 code（如「服务端错误 (WHATEVER)」），
   // 旧版掉到 502 → 宿主把模型判坏并指数重试，与「容器/服务端瞬时故障用 503+kept」的约定相悖。
-  if (["server", "result", "meta", "switch"].includes(str(result.reason))) {
+  if (["server", "result", "meta", "switch", "no_apps"].includes(str(result.reason))) {
     return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" })
   }
   return jsonResponse(502, body)
@@ -848,9 +871,12 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
     // （重复扣额度、会话里出现两条相同提问），而且必然与第一轮的结果拼接。
     if (!result.ok && !result.deltasEmitted && !result.promptSent && /412|TOKEN_INVALID|令牌|TOKEN_MISSION/iu.test(String(result.error))) {
       const refreshed = await freshWebToken?.(token)
-      if (refreshed) {
+      // 1.3.7：重试只拿首轮失败后的剩余预算（旧版重新授予全额 180s，首轮耗 100s 时总计 280s 拖穿宿主）；
+      // 剩余不足一次有意义的请求（5s）就不再重试。
+      const remaining = totalTimeoutMs - (Date.now() - startedAt)
+      if (refreshed && remaining >= 5_000) {
         onRetry?.()
-        result = await runOnce(refreshed, onDelta, onPromptSent, signal, onUpstreamError)
+        result = await runOnce(refreshed, onDelta, onPromptSent, signal, onUpstreamError, remaining)
       }
     }
     return result

@@ -141,11 +141,16 @@ export async function verifyWebToken(token, { fetchImpl, signal, timeoutMs = 15_
   if (!capabilities.ok) {
     // 1.3.6：403 只有在响应体是 JSON 对象时才算鉴权拒绝（对齐 renew.isAuthReject）——
     // CDN/WAF/限流的裸 403+HTML 不是令牌失效，旧写法把有效令牌判死、白丢登录/续期窗口。
-    const bare403 = capabilities.status === 403 && (!capabilities.json || typeof capabilities.json !== "object")
-    if (!bare403 && (isVibexAuthFailure(capabilities.json) || capabilities.status === 401 || capabilities.status === 403)) {
+    // 1.3.7：进一步要求信封含鉴权字段——JSON 形 WAF 403（{"error":"throttled"}）同样不是令牌失效。
+    if (isVibexAuthFailure(capabilities.json) || capabilities.status === 401) {
       return { ok: false, reason: "auth", error: "令牌无效或已过期，请重新登录 VibeX" }
     }
     return { ok: false, reason: "network", error: describeError(capabilities), retryable: true }
+  }
+  // 1.3.7：HTTP 200 也可能藏鉴权业务码（epoch 轮换 → 200+{code:412,TOKEN_INVALID}）。
+  // 验真主闸只看 response.ok 会把已作废令牌判 ok:true，被一键导入/续期收养写进会话与宿主记录。
+  if (isVibexAuthFailure(capabilities.json)) {
+    return { ok: false, reason: "auth", error: "令牌无效或已过期，请重新登录 VibeX" }
   }
   const claims = decodeJwt(token)
   const userId = str(claims?.sub) || str(claims?.userId)

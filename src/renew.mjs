@@ -77,14 +77,17 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
     })
     const json = result.json
     if (!result.ok || !json || Number(json.code) !== 0) {
-      const failure = { ok: false, reason: "auth", host: base, status: result.status, json }
+      // 1.3.7：非鉴权失败保留传输层真因（http/timeout/network/aborted），不再一律压成 auth——
+      // 否则上层按 reason 判终局时会把断网/5xx 误判成「令牌已废」标 expired。
+      const rejected = isAuthReject(result)
+      const failure = { ok: false, reason: rejected ? "auth" : str(result.reason) || "network", host: base, status: result.status, json }
       if (!last.host && !last.json) last = failure // 保留首域证据（别被第二域覆盖成"看不出来源"）
-      if (isAuthReject(result)) return failure
-      // 1.3.6：seed 是一次性 refresh_token 时，首域超时/断网（结果未知）可能已消费并滚出新 token——
-      // 再拿同一枚已作废的 seed 打第二域必 412，且新 token 永远读不到。保留传输层真因返回，
-      // 让调用方留着旧 refresh_token 稍后重试，而不是当场烧穿。access seed 可复用，不受此限。
-      if (oneTime && (result.reason === "timeout" || result.reason === "network" || result.reason === "aborted")) {
-        return { ok: false, reason: result.reason, host: base, status: result.status, json }
+      if (rejected) return failure
+      // 1.3.6/1.3.7：seed 是一次性 refresh_token 时，首域任何非鉴权拒绝的失败（超时/断网/5xx/网关错误）
+      // 都可能已消费并滚出新 token——再拿同一枚已作废 seed 打第二域必 412，新 token 永远读不到。
+      // 一律保留真因返回，让调用方留旧 refresh 稍后重试。access seed（oneTime=false）可复用，保留双域兜底。
+      if (oneTime) {
+        return { ok: false, reason: str(result.reason) || "network", host: base, status: result.status, json }
       }
       last = failure
       continue
@@ -92,6 +95,9 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
     const data = json.data ?? {}
     const accessToken = str(data.access_token)
     if (!accessToken) {
+      // 1.3.7：code:0 成功信封但缺 access_token（形状漂移）——服务端已宣告成功，一次性 seed 必已轮换，
+      // 同样不得拿旧 seed 打第二域。
+      if (oneTime) return { ok: false, reason: "shape", host: base, json }
       last = { ok: false, reason: "shape", host: base, json }
       continue
     }
@@ -122,7 +128,10 @@ function adoptable(candidate, current, expected) {
   if (expected && expected !== got) return false
   const nextExp = jwtExpiry(next)
   const curExp = jwtExpiry(str(current).trim())
-  if (nextExp !== null && curExp !== null && nextExp <= curExp) return false
+  // 1.3.7：exp 秒级——同秒二次 force 续期铸出的新 access exp 与上一枚相等——旧 `<=` 会拒收，
+  // 其新 refresh_token 不落盘而服务端已作废上一枚 → 续期链断。相等且不同令牌（前面已挡 next===current）
+  // 是真实新轮换，放行；只拒「严格更旧」。
+  if (nextExp !== null && curExp !== null && nextExp < curExp) return false
   return true
 }
 
@@ -142,7 +151,8 @@ export async function ensureFreshWeb(
     signal,
     aheadMs = RENEW_AHEAD_MS,
     timeoutMs,
-    force = false
+    force = false,
+    failInfo
   } = {}
 ) {
   const current = str(webToken).trim()
@@ -154,9 +164,15 @@ export async function ensureFreshWeb(
   const ahead = numMs(aheadMs, RENEW_AHEAD_MS)
   if (!force && remaining !== null && remaining > ahead) return current
   const seed = refresh || current
-  if (!seed) return current
+  if (!seed) {
+    if (failInfo) failInfo.reason = "auth"
+    return current
+  }
   // access 已死且没有 refresh_token：服务端一定 412，省掉两次无用往返，把失败原因留给调用方判。
-  if (!refresh && remaining !== null && remaining < -EXPIRED_GRACE_MS) return current
+  if (!refresh && remaining !== null && remaining < -EXPIRED_GRACE_MS) {
+    if (failInfo) failInfo.reason = "auth"
+    return current
+  }
 
   const scope = str(fp).trim()
   const expected = str(userId).trim()
@@ -190,11 +206,22 @@ export async function ensureFreshWeb(
           { webToken: recent.access, refreshToken: recent.refresh || refresh, userId: recent.userId },
           scope || undefined
         )
-        if (saved?.ok) return recent.access
+        // 1.3.7：写盘失败也返回槽里的新令牌（与主路径一致）——旧版回落网络用的是调用方旧 seed
+        // （可能已作废）→ 412 → 返回旧 current，明明槽里有有效新令牌却不用。下次命中再尝试落盘。
+        if (!saved?.ok) recentMap().set(`${scope}|${str(directory)}`, { ...recent, unsaved: true })
+        return recent.access
       }
     }
-    const renewed = await serverRefresh(seed, { fetchImpl, signal, timeoutMs, oneTime: Boolean(refresh) })
-    if (!renewed.ok) return current
+    let renewed = await serverRefresh(seed, { fetchImpl, signal, timeoutMs, oneTime: Boolean(refresh) })
+    // 1.3.7：refresh_token 已作废（auth 拒绝）但 access 可能仍有效——Bearer access 同样可续。
+    // 旧版 seed 恒优先 refresh、失败即返回旧 access，死 refresh 永久堵死续期哪怕 access 还有 24h。
+    if (!renewed.ok && renewed.reason === "auth" && refresh && current && current !== seed && (remaining === null || remaining > -EXPIRED_GRACE_MS)) {
+      renewed = await serverRefresh(current, { fetchImpl, signal, timeoutMs, oneTime: false })
+    }
+    if (!renewed.ok) {
+      if (failInfo) failInfo.reason = renewed.reason || "auth"
+      return current
+    }
     const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
     // 归属闸：新令牌必须带 sub；有账号作用域时 sub 必须相等。任一方缺失一律拒绝收养
     // （令牌无 sub 无法归属，收养它等于把不可辨识的凭据写进别的账号会话）。
@@ -239,6 +266,13 @@ export async function seedRefreshToken(
 ) {
   const current = str(webToken).trim()
   if (!current) return current
+  const scope = str(fp).trim()
+  // 1.3.7：与保活/请求路径共享 60s 复用槽——登录回调与保活 tick 同秒并发时，同一 access seed
+  // 被轮换两次服务端只留最后一次，另一次当场 412。刚续过且新令牌仍够用就直接复用，不再打网络。
+  const recent = scope ? recentMap().get(`${scope}|${str(directory)}`) : null
+  if (recent?.access && Date.now() - recent.at < RECENT_MS && adoptable(recent.access, current, str(userId).trim())) {
+    return recent.access
+  }
   const renewed = await serverRefresh(str(refreshToken).trim() || current, { fetchImpl, signal, timeoutMs, oneTime: Boolean(str(refreshToken).trim()) })
   if (!renewed.ok) return current
   const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
@@ -251,14 +285,16 @@ export async function seedRefreshToken(
   const saved = writeSession(
     directory,
     { webToken: renewed.accessToken, userId: got, ...(keepRefresh ? { refreshToken: keepRefresh } : {}) },
-    str(fp).trim() || undefined
+    scope || undefined
   )
-  if (!saved?.ok) return current
-  recentMap().set(`${str(fp).trim()}|${str(directory)}`, {
+  // 1.3.7：写盘失败仍返回新令牌并记槽（对齐 ensureFreshWeb）——服务端已把 seed 轮换作废，
+  // 旧版返回 current（死 access）会让 successOf 把死令牌写进宿主记录，新 refresh 既没落盘也没进内存 → 登录即死。
+  recentMap().set(`${scope}|${str(directory)}`, {
     access: renewed.accessToken,
     refresh: keepRefresh,
     userId: got,
-    at: Date.now()
+    at: Date.now(),
+    ...(saved?.ok ? {} : { unsaved: true })
   })
   return renewed.accessToken
 }
@@ -266,22 +302,26 @@ export async function seedRefreshToken(
 // 1.3.4：保活失败原来是两处裸 catch 全静默——令牌过期后表现成「突然未登录」，
 // 日志里一点线索都没有（1.3.2 的续期契约注释也提到过这个盲区）。定时器不能抛（会崩宿主），
 // 但按「目录 + 账号 + 错误文本」限流告警：同一原因 1 小时内只说一次，测试进程不刷。
-const warnedRenew = (globalThis.__magpieVibexRenewWarned ??= new Map())
+// 1.3.7：改用命名空间 slotMap（instanceof 守卫）——裸键 ??= 只挡 null/undefined，被他插件占成非 Map
+// truthy 时 .get 抛错会在定时器回调里变成 unhandledRejection。
+const warnedRenew = () => slotMap("magpie.vibex.renewWarned")
 
 function redactRenewError(error) {
   const raw = String(error?.message ?? error ?? "未知错误")
-  // 错误文本里可能带整段 URL/响应体，把长令牌片段抹掉再进日志
-  return raw.replace(/[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}/gu, "<token>").slice(0, 300)
+  // 错误文本里可能带整段 URL/响应体，把长令牌片段抹掉再进日志。
+  // 1.3.7：头段阈值 {24,} 漏掉 HS256 标准头（eyJhbGciOiJIUzI1NiJ9 仅 20 字符）→ 整枚 JWT 进日志。降到 {8,}。
+  return raw.replace(/[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}/gu, "<token>").slice(0, 300)
 }
 
 function warnRenew(directory, accountKey, error) {
   if (process.env.NODE_TEST_CONTEXT) return
+  const warned = warnedRenew()
   const key = `${str(directory)}|${str(accountKey)}`
   const message = redactRenewError(error)
-  const last = warnedRenew.get(key)
+  const last = warned.get(key)
   if (last && last.message === message && Date.now() - last.at < 3_600_000) return
-  warnedRenew.set(key, { message, at: Date.now() })
-  while (warnedRenew.size > 32) warnedRenew.delete(warnedRenew.keys().next().value)
+  warned.set(key, { message, at: Date.now() })
+  while (warned.size > 32) warned.delete(warned.keys().next().value)
   process.emitWarning?.(`VibeX 令牌保活失败（${str(accountKey) || "默认账号"}）：${message}`, { code: "VIBEX_RENEW_FAIL" })
 }
 
@@ -304,7 +344,9 @@ export function startKeepalive({
   if (existing?.timer) {
     const ctx = existing.ctx ?? {}
     if (ctx.fetchImpl === fetchImpl && ctx.intervalMs === intervalMs && ctx.aheadMs === aheadMs) return existing.timer
-    if (existing.timer.clear) clearInterval(existing.timer)
+    // 1.3.7：Node/Bun 定时器没有 .clear 方法（只有 close/ref/unref），旧守卫 `if (timer.clear)` 恒 falsy
+    // → 旧定时器从不被清，off/on 后带着上一宿主 fetchImpl 永久存活并与新定时器重复巡检。clearInterval 对任意值安全。
+    clearInterval(existing.timer)
     registry.delete(key)
   }
 
@@ -356,7 +398,7 @@ export function stopKeepalive(directory) {
   const keys = directory === undefined ? [...registry.keys()] : [str(directory)]
   for (const key of keys) {
     const entry = registry.get(key)
-    if (entry?.timer?.clear) clearInterval(entry.timer)
+    if (entry?.timer) clearInterval(entry.timer)
     registry.delete(key)
   }
 }
