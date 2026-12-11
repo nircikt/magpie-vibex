@@ -5,6 +5,7 @@ import { num, numMs, pickFetch, request, str } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { FREE_CODING_MODELS, isFreeCodingModel } from "./models.mjs"
 import { resolveChatKey } from "./rh-key.mjs"
+import { ensureFreshWeb, serverRefresh } from "./renew.mjs"
 import { readSession, writeSession } from "./session.mjs"
 import { accountSession, currentCredential } from "./store.mjs"
 import { codingChat } from "./ws-bridge.mjs"
@@ -413,8 +414,19 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     // 只读请求方账号自己的分会话（旧全局文件仅在 userId/指纹一致时收养）
     const { fingerprint: fp, session } = accountSession(directory, { webToken: recordWeb, apiKey: recordApi, userId })
     // 同账号分会话里的轮换令牌优先（RH 按 epoch 轮换，记录可能滞后），其次账号记录本体
-    const webToken = str(session.webToken ?? "").trim() || recordWeb || webCache.get(fp) || ""
+    let webToken = str(session.webToken ?? "").trim() || recordWeb || webCache.get(fp) || ""
     const apiKey = cleanApi(session.apiKey) || recordApi || cleanApi(keyCache.get(fp)) || ""
+    // 自动续期（1.3.0）：access 剩 <30min 时顺手续一次（refresh_token 优先），无需浏览器/用户操作。
+    if (webToken) {
+      const fresh = await ensureFreshWeb(directory, {
+        webToken,
+        refreshToken: str(session.refreshToken),
+        fp,
+        userId: userId || str(session.userId ?? ""),
+        fetchImpl
+      })
+      if (fresh && fresh !== webToken) webToken = fresh
+    }
     if (webToken) webCache.set(fp, webToken)
     if (apiKey) keyCache.set(fp, apiKey)
     return { webToken, apiKey, fp, userId: userId || str(session.userId ?? "") }
@@ -424,6 +436,27 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     // 412/TOKEN_INVALID：先看本账号分会话里有没有更新的令牌，再从本机浏览器取（www 域优先）。
     // N4：收养前必须验归属——浏览器里可能是别的账号的登录态，绝不能把 B 的 token 写进 A 的分会话。
     const scoped = fp ? readSession(directory, fp) : {}
+    // 自动续期（1.3.0）：412 时先走服务端 /uc/token/refresh（refresh_token 48h 窗口），
+    // 成功即写回分会话，完全不需要浏览器；失败才回落「分会话新令牌 / 本机浏览器」。
+    const seed = str(scoped.refreshToken).trim() || str(scoped.webToken).trim() || token
+    const renewed = await serverRefresh(seed, { fetchImpl, timeoutMs: 12_000 })
+    if (renewed.ok) {
+      const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
+      const expected = str(userId || scoped.userId || "")
+      if (!expected || !got || expected === got) {
+        writeSession(
+          directory,
+          {
+            webToken: renewed.accessToken,
+            refreshToken: renewed.refreshToken || str(scoped.refreshToken),
+            userId: got || expected
+          },
+          fp
+        )
+        webCache.set(fp ?? "", renewed.accessToken)
+        return renewed.accessToken
+      }
+    }
     const candidate =
       scoped.webToken && scoped.webToken !== token ? { token: scoped.webToken } : pickBrowserToken()
     if (!candidate?.token || candidate.token === token) return null

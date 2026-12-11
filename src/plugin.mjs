@@ -5,6 +5,8 @@ import { createLoader, fetchCatalog } from "./llm.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { methodsHook, optionApiKey } from "./methods.mjs"
 import { configureProvider, freeCodingEntries, loadModels, modelEntries } from "./models.mjs"
+import { serverRefresh, startKeepalive } from "./renew.mjs"
+import { writeSession } from "./session.mjs"
 import { accountSession } from "./store.mjs"
 import { buildTools } from "./tools.mjs"
 import { usageHook } from "./usage.mjs"
@@ -30,6 +32,9 @@ export function createVibexPlugin(options = {}, fetchImpl) {
   const region = String(options.region ?? "").toLowerCase() === "hk" ? "hk" : DEFAULT_REGION
   const doFetch = options.fetch ?? fetchImpl
   const presetKey = optionApiKey(options)
+
+  // 保活（1.3.0）：进程内单例定时器，空闲时也把 access 续在过期前（48h refresh 窗口内自维持）。
+  startKeepalive({ directory: options.directory, fetchImpl: doFetch })
 
   return {
     config: async (providerConfig) => {
@@ -68,8 +73,39 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           const webToken = str(metadata.vibexToken)
           if (!webToken) return undefined
           const userId = str(metadata.userId) || str(decodeJwt(webToken)?.sub ?? "")
-          const { session } = accountSession(options.directory, { webToken, userId })
+          const { fingerprint: fp, session } = accountSession(options.directory, { webToken, userId })
           const scoped = str(session.webToken)
+          // 自动续期（1.3.0）：宿主调度续期时先走服务端 /uc/token/refresh（refresh_token 优先），
+          // 无需浏览器；成功写回分会话 + 合并 metadata（R2：不覆盖顶层真 API Key）。
+          const seed = str(session.refreshToken) || scoped || webToken
+          const renewed = await serverRefresh(seed, { fetchImpl: doFetch, timeoutMs: 12_000 })
+          if (renewed.ok) {
+            const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
+            if (userId && got && userId !== got) return undefined
+            writeSession(
+              options.directory,
+              {
+                webToken: renewed.accessToken,
+                refreshToken: renewed.refreshToken || str(session.refreshToken),
+                userId: got || userId
+              },
+              fp || undefined
+            )
+            const topKey = str(record?.key ?? record?.access ?? "")
+            const merged = {
+              metadata: {
+                ...metadata,
+                vibexToken: renewed.accessToken,
+                vibexExpiresAt: renewed.expiresAt ?? metadata.vibexExpiresAt ?? null,
+                vibexRefreshToken: renewed.refreshToken || str(metadata.vibexRefreshToken)
+              }
+            }
+            if (credentialKind(topKey) !== "apiKey") {
+              merged.key = renewed.accessToken
+              merged.access = renewed.accessToken
+            }
+            return merged
+          }
           const candidate = scoped && scoped !== webToken ? scoped : str(pickBrowserToken()?.token)
           if (!candidate || candidate === webToken) return undefined
           const verified = await verifyWebToken(candidate, { fetchImpl: doFetch, timeoutMs: 12_000 })

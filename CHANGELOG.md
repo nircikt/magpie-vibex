@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.3.0 — 2026-12-11
+
+自动续期版：**不再需要每天点浏览器**。发现 RH 站点存在 `/uc/token/refresh`（www 与 vibex 双域实测都挂同一套），Bearer 带有效 access 或 refresh_token 即回新 access（+24h）与新 refresh_token（+48h）；每次续期滚动刷新 48h 窗口，只要插件在窗口内跑过一次即可无限续。137/137 单测绿（新增 8 条 renew-auto）+ `scripts/check.mjs` 离线通过 + 真令牌活体验证。
+
+- **新 `src/renew.mjs`**：`serverRefresh()` 双域兜底（www 失败换 vibex，失败如实 `ok:false` 不抛）；`ensureFreshWeb()` 请求路径提前量（剩 <30min 续、单飞去重、sub 归属闸、写回分会话并保留 apiKey）；`startKeepalive()` 进程内单例定时器（30min 巡检，剩 <12h 续，unref 不拖宿主退出）。
+- **接三条触发点**：`llm.credentials()` 每次取凭据顺手续；`llm.freshWebToken()` 遇 412 服务端续期优先，旧的浏览器 leveldb 路径仅作兜底；`plugin.auth.refresh()` 宿主调度续期同样服务端优先。全部只写插件自有 `vibex-session-<fp>.json`，不碰 `plugin-auth.json`。
+- **实测**：旧 access exp `2026-12-12T07:21:42Z` → 服务端续期后 `2026-12-12T07:54:34Z`，同时首次落盘 `refreshToken` exp `2026-12-13T07:54:34Z`；用 refresh_token 作 Bearer 再次续期成功（证明 48h 窗口自举）。
+
 ## 1.2.2 — 2026-12-11
 
 全面自检（第二轮，覆盖 tools 功能面 + 凭据/额度/传输层）后的缺陷修复版。129/129 单测绿 + `scripts/check.mjs` 完全离线通过。本轮重点是一个 P0 凭据泄漏与两个 P1 数据丢失/静默失效。

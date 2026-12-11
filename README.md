@@ -19,7 +19,7 @@
 
 网页令牌为什么不能聊天：VibeX 网页令牌（JWT，`Rh-Accesstoken`）只被站点接口 `/vc/api` 接受；拿它调 LLM 网关实测返回 `APIKEY_USER_NOT_FOUND`（见 docs/KNOWN_ISSUES.md ①⑩）。插件会明确报错并保留登录态（HTTP 401 + `vibex_web_token_is_not_api_key`）。**1.1.0 起登录后自动 `createConsumer` 获取个人对话 API Key（非破坏），此 401 已根除**；也可用 `api_key` 工具手动 create/status/reset。
 
-令牌自动刷新（1.1.0）：网页令牌按 epoch 轮换，浏览器刷新会话后旧令牌一律 412 `TOKEN_INVALID`（实测 14:25 可用 → 14:38 全 412）。站点工具遇 412 会自动从本机浏览器 Local Storage 读最新 www 域（`https://www.runninghub.cn`）`Rh-Accesstoken` 并重试一次——www 域令牌在 vibex `/vc/api` 与 www `/uc/*` 上都有效（实测）。刷新到的会话态存插件自有缓存 `vibex-session.json`，不写 magpie 的 `plugin-auth.json`。
+令牌自动刷新（1.3.0）：网页令牌按 epoch 轮换，浏览器刷新会话后旧令牌一律 412 `TOKEN_INVALID`（实测 14:25 可用 → 14:38 全 412）。**1.3.0 起主路径完全服务端化**：`POST https://www.runninghub.cn/uc/token/refresh`（Bearer 带当前 access 或 refresh_token，www 失败自动换 vibex 域）直接换新 access（+24h）与新 refresh_token（+48h），写回插件自有分会话缓存 `vibex-session-<fp>.json`。三条触发点：① 每次请求前 access 剩 <30min 顺手续；② 进程内保活定时器每 30min 巡检、剩 <12h 就续（空闲也维持）；③ 遇 412 时服务端续期优先，失败才回落旧的「本机浏览器 Local Storage 取令牌」。**access 一旦真过期且 48h refresh 窗口也错过，服务端拒绝续期（实测全端点 412），此时才需手动重登一次。** 不写 magpie 的 `plugin-auth.json`（避免宿主内存态回写风险）。
 
 ### provider 对话模型（35 个 = 30 网关 + 5 免费编码，OpenAI 兼容）
 
@@ -132,7 +132,7 @@ magpie provider on vibex
 
 **429 insufficient_quota**：个人 key 鉴权通过但账户积分 0、钱包余额空（2026-12-10 实测）。免费额度（每日加权 1400 万）只覆盖 VibeX 站内 lite 档编码模型——1.1.0 起 magpie 里的 `free-*` 5 个模型走的正是这条免费通道；网关对话/OpenAPI 按量计费，充值 https://www.runninghub.cn/vip-rights/1 ，或改用 `free-*` 免费对话。
 
-**TOKEN_MISSION / TOKEN_INVALID**（CONTRACT.md §5.1）：`{"code":403,"msg":"TOKEN_MISSION"}` = 未登录（站点跳 SSO、不清 token）；`{"code":412,"msg":"TOKEN_INVALID"}` = token 失效（前端清 token 后跳 SSO）。网页令牌按 epoch 轮换，浏览器刷新会话即让旧令牌 412（KNOWN_ISSUES ⑨）。**1.1.0 起站点工具遇 412 自动从本机浏览器取最新 www 域令牌并重试一次**；重试仍失败才提示重新登录。网页令牌本身还带 JWT `exp`，过期（含 60 秒余量）会在导入时就拒绝。
+**TOKEN_MISSION / TOKEN_INVALID**（CONTRACT.md §5.1）：`{"code":403,"msg":"TOKEN_MISSION"}` = 未登录（站点跳 SSO、不清 token）；`{"code":412,"msg":"TOKEN_INVALID"}` = token 失效（前端清 token 后跳 SSO）。网页令牌按 epoch 轮换，浏览器刷新会话即让旧令牌 412（KNOWN_ISSUES ⑨）。**1.1.0 起站点工具遇 412 自动刷新令牌，1.3.0 起优先走服务端 `/uc/token/refresh`（refresh_token 48h 窗口，无需浏览器），失败再回落本机浏览器取最新 www 域令牌并重试一次**；两条路都失败才提示重新登录。网页令牌本身还带 JWT `exp`，过期（含 60 秒余量）会在导入时就拒绝。
 
 **灵感广场为什么本地过滤**：`GET /vc/api/gallery` 一次匿名返回全量 3765 条 / 4.7MB，实测服务端忽略 `q/search/page/limit` 等过滤参数。插件因此拉一次、缓存 5 分钟、本地按关键词/分类/行业过滤并排序，输出裁剪到 ≤50 条，避免把 4.7MB 塞进模型上下文。
 
