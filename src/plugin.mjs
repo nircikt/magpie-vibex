@@ -6,7 +6,7 @@ import { pickBrowserToken } from "./local-import.mjs"
 import { methodsHook, optionApiKey } from "./methods.mjs"
 import { configureProvider, freeCodingEntries, loadModels, modelEntries } from "./models.mjs"
 import { ensureFreshWeb, startKeepalive } from "./renew.mjs"
-import { accountSession } from "./store.mjs"
+import { accountSession, accountKeys, readCredential, readStore } from "./store.mjs"
 import { buildTools } from "./tools.mjs"
 import { usageHook } from "./usage.mjs"
 
@@ -191,8 +191,19 @@ export function createVibexPlugin(options = {}, fetchImpl) {
         // 目录请求原来写死 20s，冷启动必超时 → out.late，宿主不采用这次结果。
         // 1.3.6：透传宿主取消信号（旧版丢弃全部入参，llm 的 abort 早退守卫对此调用方是死代码）。
         const catalog = await fetchCatalog({ region, fetchImpl: doFetch, timeoutMs: 6_000, signal: ctx?.signal ?? ctx?.abort })
+        // 1.3.11（效率）：free-* 走网页令牌的 app-ws 通道，纯 API Key 账号探它们必 404
+        // vibex_not_logged_in（且 free-deepseek 排在首位 → 连接测试首探必红、5 个条目被记坏模型）。
+        // 账号库里「有账号但全是纯 API Key」时不展开 free-*；完全没账号（首装）保持现状给可选项。
+        let includeFree = true
+        try {
+          const store = readStore(options.directory)
+          const keys = accountKeys(store)
+          if (keys.length > 0) includeFree = keys.some((key) => Boolean(readCredential(store[key]).webToken))
+        } catch {
+          // 账号库读不到（权限/形状异常）按首装处理，宁可多列也不让卡片空掉。
+        }
         const entries = {
-          ...freeCodingEntries(region),
+          ...(includeFree ? freeCodingEntries(region) : {}),
           ...modelEntries({ models: catalog, region })
         }
         // 目录失败回退时打标：宿主不把兜底当权威目录（契约 §P4.1）。

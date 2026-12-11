@@ -1,8 +1,8 @@
 # VibeX（RunningHub）for magpie
 
-一句话：一个 magpie 插件封装 VibeX（RunningHub 出品的 AI 应用构建器，https://vibex.runninghub.cn/）的站点主要功能（17 个工具，覆盖 93 个非管理端契约操作里的 35 个）+ RunningHub LLM 网关对话模型 + 免费编码对话通道（free-*，吃每日免费额度）+ RunningHub OpenAPI 全任务通道（submit/query/upload，借上传解锁 271 个需媒体的 endpoint）——登录一次，卡片里就能免费聊天、选模型、管项目、逛广场、跑生图生视频。
+一句话：一个 magpie 插件封装 VibeX（RunningHub 出品的 AI 应用构建器，https://vibex.runninghub.cn/）的站点主要功能（17 个工具，覆盖 93 个非管理端契约操作里的 35 个）+ RunningHub LLM 网关对话模型 + 免费编码对话通道（free-*，吃每日免费额度）+ RunningHub OpenAPI 全任务通道（submit/query/upload/price-preview，借上传解锁 271 个需媒体的 endpoint）——登录一次，卡片里就能免费聊天、选模型、管项目、逛广场、跑生图生视频。
 
-- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.3.10）
+- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.3.11）
 - 开发反哺：本插件实战补出的 6 条 dsh-plugin-dev 技能原没有的模式（应用池并发/异步激活/role 宽限帧/多账号指纹隔离等）见 [docs/SKILL-LESSONS.md](docs/SKILL-LESSONS.md)，已合入技能 `battle-tested.md` N 章。
 - 前置条件：Node ≥ 20；同一账号在 VibeX 网页登录过一次最方便
 
@@ -13,7 +13,7 @@
 | 路径 | 类型 | 怎么做 | 适合谁 | 结果里的凭据 |
 |---|---|---|---|---|
 | 一键导入本机登录态 | oauth | 直接扫本机 Chrome/Edge/Brave/360/QQ 等 Chromium 系浏览器的 Local Storage LevelDB，读出 Rh-Accesstoken（JWT）并用 `/vc/api/capabilities` 验真，零操作 | 本机浏览器登录过 VibeX 的人（最快） | 网页令牌 + 本机环境变量里若有 RH_API_KEY 会一并作为对话 key |
-| 打开 RunningHub 登录页 | oauth | 打开 `runninghub.cn/sso-login?returnUrl=…`，你登录后插件每 2 秒轮询本机 LevelDB 的新令牌，最多等 3 分钟 | 本机没登录过的人 | 网页令牌（同样自动找对话 key） |
+| 打开 RunningHub 登录页 | oauth | 打开 `runninghub.cn/sso-login?returnUrl=…`，你登录后插件轮询本机 LevelDB 的新令牌（前 30s 每 2s，之后退避 4s/8s；文件 mtime 未变不重读），最多等 3 分钟 | 本机没登录过的人 | 网页令牌（同样自动找对话 key） |
 | 粘贴 VibeX 网页令牌 | api | 从浏览器 cookie 复制 Rh-Accesstoken 的值（粘整条 Cookie 头也行，会自动抽 `Rh-Accesstoken=`）；粘成 API Key 也会被自动识别并按 API Key 收 | 浏览器数据目录自定义 / 远程环境 | 网页令牌（验真通过才收） |
 | 粘贴 RunningHub API Key | api | 从 https://www.runninghub.cn/user-center/api-key 复制（个人 API Key 实测能过网关鉴权；企业级-共享是另一种计费模式，接口返回 `billingRate:6.00`，含义以官方文档为准） | 只想用模型对话/生图生视频，不需要站点功能 | API Key；若本机另有有效网页令牌会顺手带上，站点工具也能用 |
 
@@ -103,11 +103,11 @@
 | 源码写/上传 zip | `POST /apps/{id}/source/*`（§2.2，需 writer_session_id/fencing_token） | **backlog**：写会话/围栏令牌交互未证实，且属完整建站工作流（建议网页操作） |
 | 删评论 | `DELETE /gallery/{id}/comments/{cid}`（§2.4） | **backlog**：低频破坏性操作，暂只封装读+发 |
 | 小程序发布链路 / Agent 渠道 / markup 定价 / 改创作者资料 / admin 端点 | §2.5-2.9 | **backlog**：低频/强交互/管理员专属 |
-| 任务报价预览 | `GET /openapi/v2/price-preview/{endpoint}` | **backlog**：契约里只有 submit/query/upload 三条被站点资产直接引用；报价字段形状未逐字核对，先按余额+实测扣费判断 |
+| 任务报价预览 | `POST /openapi/v2/price-preview/{endpoint}` | **已实现（1.3.11）**：`generate action=price-preview`，payload 与 submit 同构，只读不建任务不扣费；失败不阻塞 submit |
 | 项目改名 / 改描述 | `PATCH /apps/{id}` | **backlog**：写入字段与乐观锁版本号交互未证实（1.3.10 已先消除创建时开能力的这条 PATCH） |
 | 项目封面 / 附件 / 诊断 | `POST /apps/{id}/cover`、`/attachments`、`/diagnostics`、`/memory`、`/oom-witness`、`/refresh-cc-server`、`/ensure-llm-settings` | **backlog**：容器运维面，动到运行中实例，先看网页端行为 |
 | 广场搜索策略 | `GET /gallery?view=search-policy` | **backlog**：只影响搜索权重展示，`gallery` 已支持关键词/排序 |
-| 目录能力位细分 | `video` / `document` / `audioOutput` / `webSearch` / `structuredOutputs` / `contextCache` | **backlog**：目录里有这些位，但插件只暴露 vision/tools/reasoning 三个过滤维度；补过滤是纯枚举扩展，等确有模型靠这些位区分时再加 |
+| 目录能力位细分 | `video` / `document` / `audioOutput` / `webSearch` / `structuredOutputs` / `contextCache` | **已实现（1.3.11）**：`models` 工具新增五个布尔过滤位；`toModelEntry` 透传全部能力位与 `input_modalities`/`output_modalities`；`modelEntries` 输出五布尔 `capabilities.input/output` |
 
 已封装的闭环动作（1.1.11 tools 层修复新增，契约逐字核对）：`app_action action=rollback`（POST `{commit}`，CA@312510）、`app_action action=remix`（POST `{name, llm_provider_id}`，CA@309110）、`capabilities action=set`（PUT `{enabled, expected_config_revision}`，CA@305940）、`comments action=post`（POST `{content}`，CA@322341）。
 

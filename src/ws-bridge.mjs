@@ -51,8 +51,39 @@ const APP_POOL_TTL_MS = 60_000
 // 并行 app 上限：GUI 一次并发探测 5 个模型，每个并发请求占一个 app（回合锁 1 app = 1 轮）。
 const MAX_PARALLEL_APPS = 5
 const appPoolCache = (globalThis.__magpieVibexAppPool ??= new Map())
+// 1.3.11（效率）：fetchAppMetas 本身过去无缓存无单飞——resolveAppMeta 与 codingChat
+// 冷路径背靠背打两遍 GET /apps；GUI 5 并发探测实测 11 次。加 2s memo + 按账号单飞，
+// createDefaultApp / APP_DELETING 清缓存时同步作废。
+const APPS_MEMO_TTL_MS = 2_000
+const appsMemo = (globalThis.__magpieVibexAppsMemo ??= new Map())
+const appsInflight = (globalThis.__magpieVibexAppsInflight ??= new Map())
+export function invalidateAppsCache(token) {
+  const key = accountKeyOf(token)
+  appsMemo.delete(key)
+  appPoolCache.delete(key)
+}
 
-export async function fetchAppMetas({ token, fetchImpl, signal, timeoutMs } = {}) {
+export async function fetchAppMetas(options = {}) {
+  const key = accountKeyOf(options.token)
+  const cached = appsMemo.get(key)
+  if (cached && Date.now() - cached.at < APPS_MEMO_TTL_MS) return cached.value
+  const running = appsInflight.get(key)
+  if (running) return running
+  const job = fetchAppMetasUncached(options)
+    .then((value) => {
+      // 只缓存成功结果；失败（auth/busy）不缓存，避免把瞬时错误粘住 2s。
+      if (value.ok) {
+        appsMemo.set(key, { value, at: Date.now() })
+        capMap(appsMemo)
+      }
+      return value
+    })
+    .finally(() => appsInflight.delete(key))
+  appsInflight.set(key, job)
+  return job
+}
+
+async function fetchAppMetasUncached({ token, fetchImpl, signal, timeoutMs } = {}) {
   const result = await request({
     url: `${API}/apps`,
     headers: vibexHeaders(token),
@@ -166,7 +197,22 @@ export async function createDefaultApp({ token, fetchImpl, signal, timeoutMs, de
     return { ok: false, error: `VibeX 登录态无效或已过期（${describeError(result)}）`, reason: "auth", status: result.status }
   }
   const app = result.json?.app_id ? result.json : result.json?.app || result.json?.data
-  if (!app?.app_id) return { ok: false, error: "自动创建项目失败：响应里没有 app_id", reason: "meta" }
+  if (!app?.app_id) {
+    // 1.3.11：200 业务失败信封（如 FREE_PROJECT_LIMIT_REACHED）旧版被吞成「没有 app_id」+ reason:meta，
+    // llm 侧按 503 瞬时错误退避重试；这里原样保留上游 code/msg 并按 reason:http 走确定性错误分支。
+    const code = str(result.json?.code ?? result.json?.errorCode)
+    const msg = str(result.json?.msg ?? result.json?.message ?? result.json?.errorMessage)
+    if (code && !["0", "200"].includes(code)) {
+      return {
+        ok: false,
+        error: `自动创建项目失败：${code}: ${msg || "上游业务错误"}`,
+        reason: "http",
+        status: result.status,
+        ...(code === "FREE_PROJECT_LIMIT_REACHED" ? { hint: "免费档项目数已达上限：删除/发布一个旧项目，或升级会员后再建。" } : {})
+      }
+    }
+    return { ok: false, error: "自动创建项目失败：响应里没有 app_id", reason: "meta" }
+  }
   // 建完顺手 start 容器（一般失败不致命：平台可能已自动拉起）。
   // 1.3.7：但 start 的鉴权拒绝必须透传——死令牌被吞掉会返回「ok 的未启动容器」，下一轮 prompt 白吃 DEPLOY_ERROR 退避。
   const started = await request({
@@ -181,6 +227,8 @@ export async function createDefaultApp({ token, fetchImpl, signal, timeoutMs, de
   if (isVibexAuthFailure(started.json)) {
     return { ok: false, error: "VibeX 登录态无效或已过期（业务码 412）", reason: "auth", status: started.status }
   }
+  // 新 app 已入列表：作废 2s memo，下一次 fetchAppMetas 会看到它（不影响本次直接用 POST meta）。
+  invalidateAppsCache(token)
   // 返回新 app 自己的 meta（host_ip/host_ports 是新容器的，绝不能借第一个 app 的——P2）。
   return {
     ok: true,
@@ -250,6 +298,12 @@ const PROMPT_STYLE =
  * M6：跳过 harness 注入消息；总长超限时从最旧的历史开始截断（system 与本轮问题优先保留）。
  */
 export function flattenMessages(messages) {
+  return flattenMessagesWithMeta(messages).prompt
+}
+
+// 1.3.11：把截断元数据和 prompt 一起返回，供 codingChat 透传给上游/宿主。
+// 不改 flattenMessages 的字符串签名（既有 20+ 调用方/测试依赖它）。
+export function flattenMessagesWithMeta(messages) {
   const list = Array.isArray(messages) ? messages : []
   const systems = []
   const turns = []
@@ -280,7 +334,7 @@ export function flattenMessages(messages) {
     }
     // tool / function 等角色没有可拍平的文本语义，跳过。
   }
-  if (systems.length === 0 && turns.length === 0) return ""
+  if (systems.length === 0 && turns.length === 0) return { prompt: "", truncatedChars: 0 }
   const systemPart = systems.length > 0 ? `系统要求：\n${systems.join("\n")}` : ""
   const history = lastUser >= 0 ? turns.slice(0, lastUser) : turns
   const lastPart = lastUser >= 0 ? `用户：${turns[lastUser].text}` : ""
@@ -288,9 +342,22 @@ export function flattenMessages(messages) {
     history.length > 0
       ? `对话历史：\n${history.map((turn) => `${turn.role === "user" ? "用户" : "助手"}：${turn.text}`).join("\n")}`
       : ""
-  const budget = MAX_PROMPT_CHARS - PROMPT_STYLE.length - systemPart.length - lastPart.length - 8
-  if (historyPart && budget <= 0) historyPart = ""
-  else if (historyPart.length > budget) historyPart = historyPart.slice(historyPart.length - budget) // 保留最近的历史
+  let truncatedChars = 0
+  const baseBudget = MAX_PROMPT_CHARS - PROMPT_STYLE.length - systemPart.length - lastPart.length - 8
+  // 截断提示本身要占位：不预留的话，拼上提示后总长又超限，下面兜底截断会把提示头切掉（实测）。
+  const MARKER_RESERVE = 64
+  if (historyPart && baseBudget <= 0) { truncatedChars = historyPart.length; historyPart = "" }
+  else if (historyPart.length > baseBudget) {
+    const budget = baseBudget - MARKER_RESERVE
+    if (budget <= 0) { truncatedChars = historyPart.length; historyPart = "" }
+    else {
+      truncatedChars = historyPart.length - budget
+      historyPart = historyPart.slice(historyPart.length - budget) // 保留最近的历史
+    }
+  }
+  // 1.3.11：截断必须可观测——旧版静默丢最旧历史，宿主按 limit.context=1M 永不压缩，
+  // 模型答非所问且没有任何提示。把丢失字数写进 prompt 头，并让调用方能读到 truncatedChars。
+  if (truncatedChars > 0) historyPart = `[提示：对话历史超出本通道上限，已丢弃最早的 ${truncatedChars} 字符]\n${historyPart}`
   // 上游是「AI 写代码」智能体：不加指令会对寒暄类问题生成超长回答/拒绝回答（实测 "hi" 142 秒）
   let out = [PROMPT_STYLE, systemPart, historyPart, lastPart].filter(Boolean).join("\n\n")
   if (out.length > MAX_PROMPT_CHARS) {
@@ -303,7 +370,7 @@ export function flattenMessages(messages) {
     // 连 prompt 风格 + system + 问题都放不下时，从尾部保留（问题 > 风格）
     if (out.length > MAX_PROMPT_CHARS) out = out.slice(out.length - MAX_PROMPT_CHARS)
   }
-  return out
+  return { prompt: out, truncatedChars }
 }
 
 /**
@@ -464,6 +531,7 @@ async function runOnce({
   text,
   providerId,
   signal,
+  truncatedChars = 0,
   timeoutMs = 120_000,
   idleTimeoutMs,
   firstByteMs,
@@ -865,6 +933,7 @@ async function runOnce({
           // ② 兜底链补上 event.result：本轮没有任何 delta 通过过滤器、也没有 assistant 帧时，
           //    上游其实已经生成并计费，旧写法回空串 → 上游 502 empty_content。
           text: sawDelta ? turnText : assistantText || lastAssistantText || str(event.result),
+          ...(truncatedChars > 0 ? { truncated: true, truncatedChars } : {}),
           usage: event.usage ?? null,
           sessionId: str(event.session_id),
           costUsd: num(event.total_cost_usd),
@@ -1117,9 +1186,17 @@ function releaseFreeGate(gateKey) {
 }
 
 // 取 app meta；账号下没有 app 时自动建一个再取（免费通道必须有载体 app）。
+// 1.3.11（效率）：改为一次 fetchAppMetas 并把整份列表随结果带回（metas），
+// codingChat 直接拿它填并发池——原来「resolveAppMeta 取第一个 + codingChat 再拉全列表」
+// 冷路径背靠背两遍 GET /apps；POST 建 app 已回完整 meta 时不再回读列表。
 async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs, deadlineAt }) {
   const tl = () => (num(deadlineAt, 0) > 0 ? Math.max(1_000, deadlineAt - Date.now()) : timeoutMs)
-  let fetched = await fetchAppMeta({ token, fetchImpl, signal, timeoutMs: tl() })
+  let all = await fetchAppMetas({ token, fetchImpl, signal, timeoutMs: tl() })
+  let fetched = all.ok
+    ? all.metas[0]
+      ? { ok: true, meta: all.metas[0], metas: all.metas }
+      : { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个", reason: "no_apps" }
+    : all
   // 1.3.7：按结构化 reason 触发建 app（中文子串只作旧形状兜底）——文案改动不再静默断掉新账号自动建 app。
   if (!fetched.ok && (fetched.reason === "no_apps" || str(fetched.error).includes("没有 VibeX 项目"))) {
     // 1.3.8：复用按需建 app 的单飞锁——新账号 GUI 并发探测多个 free-* 模型时，各调用 metaCache 均 miss
@@ -1130,7 +1207,18 @@ async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs, deadlineAt 
     const created = await raceCreate(createAppOnce({ token, fetchImpl, timeoutMs: createBudget, deadlineAt, key: accountKeyOf(token) }), createBudget)
     if (!created) return { ok: false, error: "建 app 超出本调用剩余预算（共享任务仍在后台进行）", reason: "timeout" }
     if (!created.ok) return created
-    fetched = await fetchAppMeta({ token, fetchImpl, signal, timeoutMs: tl() })
+    // POST /apps 已返回完整 meta（host_ip/host_ports）：直接用，不再补 GET /apps。
+    if (str(created.meta?.host_ip)) {
+      fetched = { ok: true, meta: created.meta, metas: [created.meta] }
+    } else {
+      // 兜底：POST 没回 host_ip（旧上游形状）才回读列表。
+      all = await fetchAppMetas({ token, fetchImpl, signal, timeoutMs: tl() })
+      fetched = all.ok
+        ? all.metas[0]
+          ? { ok: true, meta: all.metas[0], metas: all.metas }
+          : { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个", reason: "no_apps" }
+        : all
+    }
   }
   return fetched
 }
@@ -1163,9 +1251,11 @@ function createAppOnce({ token, fetchImpl, timeoutMs, deadlineAt, key }) {
 async function createPooledApp({ token, fetchImpl, key }) {
   const created = await createAppOnce({ token, fetchImpl, key })
   if (!created.ok) return null
+  // 1.3.11（效率）：POST /apps 已回完整 meta（host_ip/host_ports）时直接用，不再回读列表。
+  if (str(created.meta?.host_ip)) return created.meta
   const listed = await fetchAppMetas({ token, fetchImpl })
   const fresh = listed.ok ? listed.metas.find((m) => str(m.app_id) === created.appId) : null
-  return fresh || (str(created.meta?.host_ip) ? created.meta : null)
+  return fresh || null
 }
 
 export async function codingChat({
@@ -1235,7 +1325,7 @@ export async function codingChat({
       capMap(metaCache)
     }
   }
-  const prompt = flattenMessages(messages)
+  const { prompt, truncatedChars } = flattenMessagesWithMeta(messages)
   if (!prompt) return { ok: false, error: "messages 里没有可用的文本内容", reason: "input" }
   // 并行池：GUI/网关会同时探测多个模型，而 app 回合锁是 1 app = 1 轮。
   // 取「当前没有在跑的 app」；全忙且池未满就按需建一个（首次慢，之后常驻复用）。
@@ -1318,6 +1408,7 @@ export async function codingChat({
       text: prompt,
       providerId,
       signal,
+      truncatedChars,
       // 1.3.3：连接池在过去是死代码——只有测试传 reuse，生产入口从不传，于是每轮都重新
       // TLS + init_root + new_session（注释宣称省下的那 3-5 秒从未省下）。
       reuse: true,
@@ -1343,6 +1434,8 @@ export async function codingChat({
       if (remaining() <= 1_000) return result
       metaCache.delete(key)
       capMap(metaCache)
+      // 2s apps memo 里也可能还留着已删 app，一并作废。
+      appsMemo.delete(key)
       // 1.3.2：既要清 metaCache，也要清**并发池候选表**——appPoolCache 里还留着这个已删除的 app，
       // 下次挑 app 又会选中它（freeGates 冷却一过就中招），表现为「修好了又开始红 APP_DELETING」。
       const stalePool = appPoolCache.get(key)
@@ -1382,6 +1475,7 @@ export async function codingChat({
             text: prompt,
             providerId,
             signal,
+            truncatedChars,
             timeoutMs: perCallTimeout(), deadlineAt: startedAt + budgetMs,
             idleTimeoutMs,
             firstByteMs,
@@ -1409,11 +1503,13 @@ export async function codingChat({
       providerId;
       attempt += 1
     ) {
-      // 1.3.4：每轮都吃 3s 退避 + 一次执行，总预算管住这条循环（否则 3 次重试能把 180s 预算拖穿）。
+      // 1.3.4：每轮都吃退避 + 一次执行，总预算管住这条循环（否则 3 次重试能把 180s 预算拖穿）。
       // 1.3.7：首轮（attempt 0）也查剩余预算——旧版只查 attempt>0，预算耗尽仍白发一次 PATCH + 1s runOnce。
       if (remaining() <= 1_000) break
       if (attempt > 0) {
-        await sleep(Math.min(3_000, remaining()))
+        // 1.3.11（效率）：激活是异步生效的，固定 3s 退避实测白等（fast 上游 3.0s / slow 6.6s）。
+        // 改 800ms/1600ms 阶梯：首轮重试大概率已生效，未生效再等长一点。
+        await sleep(Math.min(attempt === 1 ? 800 : 1_600, remaining()))
       }
       const act = await switchCodingModel({ token, appId: appMeta.app_id, providerId, llmTest: true, fetchImpl, signal, timeoutMs: metaTimeout() })
       if (!act.ok) break
@@ -1423,6 +1519,7 @@ export async function codingChat({
         text: prompt,
         providerId,
         signal,
+        truncatedChars,
         timeoutMs: perCallTimeout(), deadlineAt: startedAt + budgetMs,
         idleTimeoutMs,
         firstByteMs,
@@ -1445,6 +1542,8 @@ export async function codingChat({
 export const poolInternals = {
   connectionPool,
   metaCache,
+  appsMemo,
+  appsInflight,
   lastSwitch,
   freeGates,
   appCooldowns,

@@ -136,10 +136,25 @@ function isRunningHubToken(token) {
 // 且 latin1 再翻一倍内存）。本模块在 oauth 回调与 412 自愈热路径上同步调用，必须设上限。
 const MAX_LEVELDB_BYTES = 8 * 1024 * 1024
 
+// 1.3.11（效率）：SSO 轮询每 2s 全量重扫 LevelDB（180s 预算最多 90 轮），文件没变也整份
+// readFileSync + 3 个全局正则——实测 36MB 夹具单轮 39ms，90 轮同步读 3.17GB、阻塞主线程 3.9s。
+// 按「mtimeMs+size 未变」复用上一轮命中结果（与 json-cache 同款判据）；文件变了才重读。
+const FILE_SCAN_CACHE = new Map()
+const FILE_SCAN_CACHE_MAX = 512
+
 function tokensInFile(path) {
+  let stat
+  try {
+    stat = statSync(path)
+  } catch {
+    FILE_SCAN_CACHE.delete(path)
+    return []
+  }
+  if (stat.size > MAX_LEVELDB_BYTES) return []
+  const cached = FILE_SCAN_CACHE.get(path)
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.hits
   let buffer
   try {
-    if (statSync(path).size > MAX_LEVELDB_BYTES) return []
     buffer = readFileSync(path)
   } catch {
     return []
@@ -162,6 +177,8 @@ function tokensInFile(path) {
     // 否则同 profile 里任何「sub 是数字 + 有 username」的别站 JWT 都可能凭更晚的 exp 抢到第一位。
     for (const match of text.matchAll(JWT)) push(match[0], "", true)
   }
+  if (FILE_SCAN_CACHE.size >= FILE_SCAN_CACHE_MAX) FILE_SCAN_CACHE.clear()
+  FILE_SCAN_CACHE.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, hits })
   return hits
 }
 

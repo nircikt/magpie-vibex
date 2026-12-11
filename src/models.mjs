@@ -54,11 +54,38 @@ export function freeCodingEntries(region = DEFAULT_REGION) {
         input: { ...TEXT_ONLY },
         output: { ...TEXT_ONLY }
       },
-      limit: { context: model.context, output: 8_192 },
+      // 上游未报 output 上限，不编造 limit.output（1.3.11）
+      limit: { context: model.context },
       rate: model.multiplier
     }
   }
   return entries
+}
+
+function modalityOf(model, fallback) {
+  const modalities = model?.modalities
+  if (!modalities || typeof modalities !== "object") return fallback
+  return {
+    input: Array.isArray(modalities.input) ? modalities.input : fallback.input,
+    output: Array.isArray(modalities.output) ? modalities.output : fallback.output
+  }
+}
+
+function boolBits(modalities) {
+  const has = (arr, ...names) => names.some((name) => arr.includes(name))
+  const input = modalities?.input ?? []
+  const output = modalities?.output ?? []
+  return {
+    attachment: modalities.input.includes("image") || modalities.input.includes("audio") || modalities.input.includes("video") || modalities.input.includes("document") || modalities.input.includes("file"),
+    input: {
+      text: has(input, "text"), image: has(input, "image"), audio: has(input, "audio"),
+      video: has(input, "video"), pdf: has(input, "document", "file", "pdf")
+    },
+    output: {
+      text: has(output, "text"), image: has(output, "image"), audio: has(output, "audio"),
+      video: has(output, "video"), pdf: has(output, "document", "file", "pdf")
+    }
+  }
 }
 
 // config() 里的静态表：宁可保守，也不要写错模态/工具能力（写错就是静默失效）。
@@ -66,16 +93,17 @@ export function freeCodingEntries(region = DEFAULT_REGION) {
 function staticTable(models) {
   const table = {}
   for (const model of models) {
-    const vision = model.vision === true
-    const audio = model.audioInput === true
+    const fallbackModalities = {
+      input: ["text", ...(model.vision === true ? ["image"] : []), ...(model.audioInput === true ? ["audio"] : []), ...(model.video === true ? ["video"] : []), ...(model.document === true ? ["document"] : [])],
+      output: [...(Array.isArray(model.outputModalities) ? model.outputModalities : ["text"])]
+    }
+    const modalities = modalityOf(model, fallbackModalities)
+    const bits = boolBits(modalities)
     table[model.id] = {
       name: model.name || model.id,
       limit: { context: model.context || 131_072 },
-      modalities: {
-        input: ["text", ...(vision ? ["image"] : []), ...(audio ? ["audio"] : [])],
-        output: ["text"]
-      },
-      attachment: vision || audio,
+      modalities,
+      attachment: bits.attachment,
       reasoning: model.reasoning === true,
       tool_call: model.tools !== false
     }
@@ -92,7 +120,8 @@ export function conservativeTable(ids) {
       modalities: { input: ["text"], output: ["text"] },
       attachment: false,
       reasoning: false,
-      tool_call: true
+      // 1.3.11：未知目录也要保守——原先无条件 true 与「宁可保守」注释相矛盾。
+      tool_call: false
     }
   }
   return table
@@ -136,8 +165,12 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
   const base = LLM_REGIONS[region] ?? regionBase(region)
   const entries = {}
   for (const model of models) {
-    const vision = model.vision === true
-    const audio = model.audioInput === true
+    const baseModalities = {
+      input: ["text", ...(model.vision === true ? ["image"] : []), ...(model.audioInput === true ? ["audio"] : []), ...(model.video === true ? ["video"] : []), ...(model.document === true ? ["document"] : [])],
+      output: [...(Array.isArray(model.outputModalities) ? model.outputModalities : ["text"])]
+    }
+    const modalities = modalityOf(model, baseModalities)
+    const bits = boolBits(modalities)
     entries[model.id] = {
       id: model.id,
       name: model.name || model.id,
@@ -145,13 +178,15 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
       status: "active",
       capabilities: {
         reasoning: model.reasoning === true,
-        attachment: vision || audio,
+        attachment: bits.attachment,
         // provider.models 里恒为 toolcall（config 静态表里才是 tool_call）
         toolcall: model.tools !== false,
-        input: { ...TEXT_ONLY, image: vision, audio },
-        output: { ...TEXT_ONLY }
+        input: bits.input,
+        output: bits.output
       },
-      limit: { context: model.context || 131_072, output: 8_192 },
+      modalities,
+      // 上游未报 output 上限，不编造 limit.output（1.3.11）
+      limit: { context: model.context || 131_072 },
       ...(Number.isFinite(Number(model.rate)) ? { rate: Number(model.rate) } : {}),
       ...(model.pricing ? { cost: { input: Number(model.pricing.input?.amount ?? model.pricing.input) || 0, output: Number(model.pricing.output?.amount ?? model.pricing.output) || 0 } } : {})
     }

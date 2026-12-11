@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## 1.3.11 — 2026-12-11
+
+**第十一轮「能力位 + 效率 + 自愈」版**：三路并行审计（能力位契约 / 效率热路径 / 凭据自愈）重过 1.3.10，修掉 12 处真实缺陷并补齐两项 backlog 功能。267/267 单测绿（新增 `tests/round13-fixes-1311.test.mjs` 20 条）+ `scripts/check.mjs` 离线通过 + 全库零 FFFD。
+
+- **新增 `generate action=price-preview`（只读报价预览）**：`POST {OPENAPI}/price-preview/<endpoint>`，payload 与 submit 完全同构（证据：站点自身资产 `aigc.pb.js:826`）。返回 `estimatedPrice/estimatedPoint/currency/priceText/freeLimit/isFreeThisCall`；失败只报 `ok:false + note`，不阻塞后续 submit、不建任务、不扣费。schema action 枚举同步扩展。
+- **能力位全透传（`toModelEntry` / `modelEntries` / `models` 工具）**：`video/document/audioInput/audioOutput/webSearch/structuredOutputs/contextCache` 全部从目录透传；`input_modalities`/`output_modalities` 为权威模态位（布尔标志缺省也不漏）；`web_search.enabled` 对象形状兼容；`modelEntries` 输出五布尔 `capabilities.input/output`（契约 §P4.1）；`models` 工具新增五个布尔过滤位（schema + execute 同步）。不再伪造 `limit.output`（上游未报就不写）。
+- **修兜底目录形状不一致**：`fallbackCatalog` 旧版回原始 `capabilities` 形状，工具层读 `model.tools` 得 `undefined`，degraded 模式下 tools/vision/reasoning 过滤全部空集。现统一过 `toModelEntry` 拍平；`KNOWN_NO_TOOLS`（doubao-seed-2.0-pro/lite）声明 `tools:false`（上游实测不支持）。
+- **修 429 恒带 Retry-After（契约铁律）**：`mapGatewayError` 上游没给 Retry-After 时补 60s（无 hint 透传路径也补）；上游给了则原样透传不覆盖。
+- **修 FREE_PROJECT_LIMIT_REACHED 误判瞬时**：`freeErrorResult` 把项目数上限归入 404 + kept（只搁置该模型，不当 503 退避），hint 进正文。
+- **历史截断如实上报**：新增 `flattenMessagesWithMeta` 返回 `{prompt, truncatedChars}`；超限时 prompt 头带「已丢弃最早的 N 字符」提示（预留 64 字符防兜底截断切掉提示头）；`codingChat` 成功帧带 `truncated/truncatedChars`；非流式完成体带 `vibex.truncated`，流式 stop 帧同样带。`flattenMessages` 字符串签名不变（20+ 调用方/测试不受影响）。
+- **效率：apps 列表 2s memo + 单飞**：`fetchAppMetas` 加 `appsMemo`（2s TTL）+ `appsInflight`（per-account 单飞），冷路径 5 路并发只打 1 次 GET；`createDefaultApp` 成功后 `invalidateAppsCache`；APP_DELETING 分支同步清 memo。
+- **效率：POST 建 app 回完整 meta 直接用**：`resolveAppMeta` / `createPooledApp` 在 `created.meta.host_ip` 非空时直接返回，不再补 GET /apps（冷路径 GET 从 3 次降为 2 次）。
+- **效率：LevelDB mtime 复用 + SSO 轮询退避**：`tokensInFile` 按 mtime+size 未变复用上次命中（512 条上限）；SSO 轮询前 30s 保持 2s，之后退避 4s→8s。90 轮全量同步重扫降为「只读真正变过的文件」。
+- **效率：MODEL_UNSUPPORTED 重试退避缩短**：固定 3s 改 800ms/1600ms 阶梯（异步激活大概率首轮已生效）。
+- **纯 API Key 账号不列 free-***：`provider.models` 读账号库，有账号但全是纯 API Key 时不展开 free-*（必 404 的 5 个条目）；无账号（首装）/有网页令牌时保留。
+- **API Key 吊销自动重建**：网关 401 `APIKEY_USER_NOT_FOUND` 且有网页令牌时，清 keyCache/分会话、`ensureApiKey` 重建一次并重发（401 被拒未执行，重发安全）；上游 key 仍在（301 只回掩码）→ 401 + kept + reset 指引，不标账号死。
+- **文档纠偏**：registry-entry / context / methods / tools 里「需企业级-共享 API Key」改为「个人 API Key 即可」（1.1.0 起实测）；README backlog 报价预览/能力位细分标已实现；docs/KNOWN_ISSUES ①② 标已解决；AUDIT-20261211 标历史文档；看门狗默认值注释对齐现行 60s/120s。
+
 ## 1.3.10 — 2026-12-11
 
 **第十轮「功能面」自检版**：这一轮不修崩溃，补的是「能用但够不到」的功能缺口——媒体上传入口、创建即开能力、并发上限识别，外加验真链省两次 RTT。247/247 单测绿（新增 `tests/round12-fixes-1310.test.mjs` 12 条）+ `scripts/check.mjs` 离线通过 + 全库零 FFFD。

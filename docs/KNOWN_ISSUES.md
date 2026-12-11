@@ -1,18 +1,16 @@
-# KNOWN_ISSUES — magpie-vibex 已知限制（1.2.2）
+# KNOWN_ISSUES — magpie-vibex 已知限制（1.3.11）
 
-如实记录，按影响排序。每条注明验证方式与绕行办法。
+如实记录，按影响排序。每条注明验证方式与绕行办法。历史条目保留原文，已解决的在条目内标注。
 
 ## ① 网页令牌不能调 LLM 网关
 
 - **现象**：用 VibeX 网页令牌（Rh-Accesstoken，JWT）请求 `llm.runninghub.cn/v1/chat/completions` 返回 `APIKEY_USER_NOT_FOUND`；站点接口 `/vc/api` 同一令牌 200。
 - **实测**：2026-12-10 登录态实测；插件在 loader 里对 JWT 形状凭据直接返回 401 + `vibex_web_token_is_not_api_key`，并保留登录态（`X-Magpie-Sign-In: kept`），不把账号打死。
-- **绕行**：模型对话用 RunningHub 企业级-共享 API Key（https://www.runninghub.cn/user-center/api-key）。
+- **已解决（1.1.0 起）**：登录后自动 `createConsumer` 获取**个人** API Key（非破坏），无需企业级-共享 key；也可用 `api_key` 工具手动 create/status/reset。1.3.11 起 key 被上游吊销（APIKEY_USER_NOT_FOUND）时自动清缓存重建一次并重发。
 
 ## ② chat completions 未用真实 RH API Key 验证过
 
-- **现状**：目录接口 `/v1/models` 实测 200，但 `/chat/completions`（流式/非流式）尚未用真实企业级-共享 API Key 跑通验证；loader 只做透传（加 Bearer、不动 body），错误由上游状态码表达。
-- **影响**：对话路径的行为（错误信封、限流、计费提示）未实测，文档不宣称已验证。
-- **计划**：拿到可用 API Key 后补实测并更新本文档。
+- **已解决（1.1.x 实测）**：个人 API Key 已跑通流式/非流式对话（见 CHANGELOG 1.1.x 与 docs/MODELS.md）；错误信封/限流/计费提示按实测归一（401 指引建 key、429 恒带 Retry-After、余额不足文案）。本条保留作历史记录。
 
 ## ③ 应用沙箱域名对未发布应用 404；AIGC 走 OpenAPI v2
 
@@ -127,7 +125,7 @@
 
 **待修（深层，1.1.10）**：多账号凭据隔离（store/session/loader 按账号分文件，杜绝串号烧额度）；流式两阶段（首字节前失败按真实状态码抛，不吞成 200）；body 空闲看门狗（真实 delta 续期）+ 首字节分档；prompt 已发后断连不整条重跑（防双倍扣额度）；连接池定时驱逐 + globalThis 共享 + 容量上限；session 原子写 0600 按账号分文件；flatten 跳过 harness 注入条 + 长度截断；tools 写型操作鉴权重试守卫；免费通道按账号串行闸门（回合锁实际 1/app）；store 读盘缓存。
 
-**已修（深层，1.1.10 落地，2026-12-10）**：上述十项全部完成——`store.credentialFingerprint/accountSession` + `vibex-session-<fp>.json`（旧全局会话按 userId/指纹收养）；`llm.freeChatResponse` 两阶段提交（首字节前失败走 `freeErrorResult` 真实状态码，非流空文本 502 `empty_content`）；`ws-bridge` 首字节（stream 120s/非流 20s）/空闲 45s 看门狗 + `num(options.timeoutMs)` 硬上限，并修好 `onPromptSent` 未绑定 `options` 被 try/catch 吞掉（宽限帧此前实际未触发）；`finish()` 带 `promptSent`，已发出后断线只如实 503；池 `putPooled` 定时驱逐 + `POOL_MAX=4` + `globalThis.__magpieVibex{Pool,MetaCache,LastSwitch,FreeGates}`；`writeSession` tmp+rename+0600；`flattenMessages` 跳过注入消息 + 60k 截断；`buildTools` 写工具仅 `authRejected` 重试、鉴权正则收窄 `TOKEN_INVALID|TOKEN_MISSION|412`；免费通道/回合锁 30s 上限 → 429；`json-cache.mjs` 30s/5s + mtime+size 失效。测试 50 → 69。
+**已修（深层，1.1.10 落地，2026-12-10）**：上述十项全部完成——`store.credentialFingerprint/accountSession` + `vibex-session-<fp>.json`（旧全局会话按 userId/指纹收养）；`llm.freeChatResponse` 两阶段提交（首字节前失败走 `freeErrorResult` 真实状态码，非流空文本 502 `empty_content`）；`ws-bridge` 首字节（stream 120s/非流 20s）/空闲 45s 看门狗（1.3.x 现行默认：空闲 60s、首字节 120s，见 package.json options） + `num(options.timeoutMs)` 硬上限，并修好 `onPromptSent` 未绑定 `options` 被 try/catch 吞掉（宽限帧此前实际未触发）；`finish()` 带 `promptSent`，已发出后断线只如实 503；池 `putPooled` 定时驱逐 + `POOL_MAX=4` + `globalThis.__magpieVibex{Pool,MetaCache,LastSwitch,FreeGates}`；`writeSession` tmp+rename+0600；`flattenMessages` 跳过注入消息 + 60k 截断；`buildTools` 写工具仅 `authRejected` 重试、鉴权正则收窄 `TOKEN_INVALID|TOKEN_MISSION|412`；免费通道/回合锁 30s 上限 → 429；`json-cache.mjs` 30s/5s + mtime+size 失效。测试 50 → 69。
 
 ## ⑰ GUI 并发探测 5 模型必红 4 个（免费通道单 app 回合锁）
 

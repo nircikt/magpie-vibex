@@ -34,17 +34,48 @@ function modelName(id) {
     .replace(/\b(Gpt|Glm|Llm|Api|Vl|A3b)\b/gu, (word) => word.toUpperCase())
 }
 
+const KNOWN_NO_TOOLS = new Set(["bytedance/doubao-seed-2.0-pro", "bytedance/doubao-seed-2.0-lite"])
 function fallbackCatalog(region) {
-  return FALLBACK_MODELS.map((id) => ({ id, name: modelName(id), context: 131_072, capabilities: { tools: true, streaming: true }, pricing: null, region }))
+  // 1.3.11：兜底目录不能把所有模型都声明成 tools:true——上游实测 doubao-seed-2.0-pro/lite
+  // 的 capabilities.tools=false（llm-models.json 2723/3440 行），目录拉失败时误标 true
+  // 会让宿主给它们发 tools，模型拒收后工具调用静默失效。其余仍按保守可工具处理。
+  // 1.3.11：兜底也过 toModelEntry 拍平——旧版回原始 capabilities 形状，工具层读 model.tools
+  // 得 undefined，degraded 模式下 tools/vision/reasoning 过滤全部空集。
+  return FALLBACK_MODELS.map((id) =>
+    toModelEntry(
+      { id, context_length: 131_072, capabilities: { tools: !KNOWN_NO_TOOLS.has(id), streaming: true }, pricing: null },
+      region
+    )
+  )
 }
 
 export function toModelEntry(item, region) {
   const capabilities = item?.capabilities ?? {}
   const vision = capabilities.vision === true
   const audioInput = capabilities.audioInput === true
+  const video = capabilities.video === true
+  const document = capabilities.document === true
+  const audioOutput = capabilities.audioOutput === true
   const tools = capabilities.tools === true
-  const reasoning = capabilities.reasoning === true
+  const reasoning = capabilities.reasoning === true || capabilities.thinking === true
   const context = Number(item?.context_length) || 131_072
+  const webSearch = capabilities.webSearch === true ||
+    (capabilities.webSearch && typeof capabilities.webSearch === "object" && capabilities.webSearch.enabled === true) ||
+    (capabilities.web_search && typeof capabilities.web_search === "object" && capabilities.web_search.enabled === true) ||
+    capabilities.web_search === true
+  // 1.3.11：上游 input_modalities/output_modalities 是权威模态位；没有时才退回各布尔标志。
+  const inputModalities = Array.isArray(capabilities.input_modalities)
+    ? capabilities.input_modalities
+    : Array.isArray(item?.input_modalities)
+      ? item.input_modalities
+      : null
+  const outputModalities = Array.isArray(capabilities.output_modalities)
+    ? capabilities.output_modalities
+    : Array.isArray(item?.output_modalities)
+      ? item.output_modalities
+      : null
+  const hasInput = (name, flag) => inputModalities ? inputModalities.includes(name) : flag === true
+  const hasOutput = (name, flag) => outputModalities ? outputModalities.includes(name) : flag === true
   // 上游目录带 discountRate（实测 vibex-re/data/llm-models.json）：透传倍率供 GUI 画「Nx」。
   // 1.3.8：null/空串视为「厂商未报」——Number(null)=0、Number("")=0 均有限，旧版填 rate:0
   // 被 GUI 画「0×」误读为免费（与工具层 optNum 铁律同类）。
@@ -55,13 +86,34 @@ export function toModelEntry(item, region) {
     context,
     region,
     vision,
+    video,
+    document,
+    audioInput,
+    audioOutput,
     tools,
     reasoning,
     streaming: capabilities.streaming !== false,
-    webSearch: capabilities.webSearch === true,
+    webSearch,
     contextCache: capabilities.contextCache === true,
     structuredOutputs: capabilities.structuredOutputs === true,
-    audioInput,
+    inputModalities: inputModalities ? inputModalities.slice() : null,
+    outputModalities: outputModalities ? outputModalities.slice() : null,
+    modalities: {
+      input: {
+        text: hasInput("text", true),
+        image: hasInput("image", vision),
+        audio: hasInput("audio", audioInput),
+        video: hasInput("video", video),
+        pdf: hasInput("document", document) || hasInput("file", document) || hasInput("pdf", document)
+      },
+      output: {
+        text: hasOutput("text", true),
+        image: hasOutput("image", false),
+        audio: hasOutput("audio", audioOutput),
+        video: hasOutput("video", false),
+        pdf: hasOutput("document", false) || hasOutput("file", false) || hasOutput("pdf", false)
+      }
+    },
     ...(Number.isFinite(rate) ? { rate } : {}),
     // 注意：不按价格推断 free（技能铁律：free=是否消耗订阅额度，不是 rate=0）
     pricing: item?.pricing ?? null
@@ -250,7 +302,8 @@ async function readCappedText(response, ms, signal) {
 async function mapGatewayError(response, idleTimeoutMs, signal) {
   if (response.status !== 401 && response.status !== 429) return response
   const retryAfter = response.headers?.get?.("retry-after")
-  const extra = retryAfter ? { "Retry-After": retryAfter } : {}
+  // 1.3.11：契约铁律——429 恒带 Retry-After。上游没给就补 60s，别让宿主在限流窗口里立刻重试放大 429。
+  const extra = retryAfter ? { "Retry-After": retryAfter } : response.status === 429 ? { "Retry-After": "60" } : {}
   const text = await readCappedText(response, numMs(idleTimeoutMs, 10_000), signal)
   if (text === null) {
     return jsonResponse(
@@ -278,6 +331,7 @@ async function mapGatewayError(response, idleTimeoutMs, signal) {
     const headers = new Headers(response.headers)
     headers.delete("content-length")
     headers.delete("content-encoding")
+    for (const [key, value] of Object.entries(extra)) headers.set(key, value)
     return new Response(text, { status: response.status, headers })
   }
   const body = payload && typeof payload === "object" ? payload : { error: { message: text.slice(0, 300) } }
@@ -736,7 +790,39 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
         // 预置成 Authorization: Bearer vibex-web，旧 `if (!has)` 守卫使 ensureApiKey 自愈出的真 key 用不上 → 网关 401。
         headers.set("authorization", `Bearer ${key}`)
         if (!headers.has("content-type")) headers.set("content-type", "application/json")
-        const response = await gatewayFetch(doFetch, input, { ...init, headers }, { timeoutMs })
+        let response = await gatewayFetch(doFetch, input, { ...init, headers }, { timeoutMs })
+        // 1.3.11：key 被上游吊销（APIKEY_USER_NOT_FOUND / API Key 无效）时旧版把裸 401 直接透传，
+        // 宿主标账号死；本地 keyCache/分会话还留着死 key，之后每次请求都拿它撞 401，永不自愈。
+        // 有网页令牌就清缓存重建一次（上游 key 也删了时 create 能拿回完整 key）并重发本请求——
+        // 401 是「请求被拒未执行」，不产生计费，重发安全（与超时歧义的 POST 不重试铁律不冲突）。
+        // 重建失败（上游 key 还在=301 只回掩码）→ 401 + kept + reset 指引，不标账号死。
+        if (response.status === 401 && webToken) {
+          const peek = await readCappedText(response.clone(), 3_000, init?.signal).catch(() => null)
+          if (peek && /APIKEY_USER_NOT_FOUND|API ?Key ?无效|invalid.{0,12}api.?key/iu.test(peek)) {
+            keyCache.delete(fp ?? "")
+            writeSession(directory, { apiKey: "" }, fp)
+            const rebuilt = await ensureApiKey(webToken, fp)
+            if (rebuilt && rebuilt !== key) {
+              keyCache.set(fp ?? "", rebuilt)
+              const retryHeaders = new Headers(headers)
+              retryHeaders.set("authorization", `Bearer ${rebuilt}`)
+              response = await gatewayFetch(doFetch, input, { ...init, headers: retryHeaders }, { timeoutMs })
+            } else {
+              return jsonResponse(
+                401,
+                {
+                  error: {
+                    message:
+                      "API Key 已被上游吊销且无法自动重建（上游只回掩码）：跑 vibex_api_key action=reset confirm:true 重置（旧 key 立即失效），或改用免费编码模型 free-*。",
+                    type: "invalid_request_error",
+                    code: "vibex_api_key_revoked"
+                  }
+                },
+                { "X-Magpie-Sign-In": "kept" }
+              )
+            }
+          }
+        }
         return normalizeGatewayResponse(response, body?.stream === true, idleTimeoutMs, init?.signal)
       }
     }
@@ -769,7 +855,7 @@ function openAiUsage(usage) {
   return { prompt_tokens: input, completion_tokens: output, total_tokens: input + output }
 }
 
-function completionPayload({ id, model, text, usage, finishReason = "stop" }) {
+function completionPayload({ id, model, text, usage, finishReason = "stop", truncated, truncatedChars }) {
   const converted = openAiUsage(usage)
   return {
     id,
@@ -777,7 +863,9 @@ function completionPayload({ id, model, text, usage, finishReason = "stop" }) {
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: finishReason }],
-    ...(converted ? { usage: converted } : {})
+    ...(converted ? { usage: converted } : {}),
+    // 1.3.11：免费通道历史截断如实暴露，宿主/用户能看到而不是静默丢上下文。
+    ...(truncated ? { vibex: { truncated: true, truncatedChars } } : {})
   }
 }
 
@@ -831,7 +919,7 @@ function debugLog(kind, payload) {
 function freeErrorResult(result) {
   const msg = str(result.error) || "VibeX 免费通道调用失败"
   const code = result.code ?? null
-  const body = { error: { message: msg, type: "vibex_free_channel_error", code } }
+  const body = { error: { message: str(result.hint) ? `${msg} · ${result.hint}` : msg, type: "vibex_free_channel_error", code } }
   // 1.3.2：原来是大写敏感，上游若回小写 quota_exceeded / token_limit 就会掉到 502（触发 failover+重试）。
   if (result.reason === "quota" || /quota|token_limit|budget|余额|额度/iu.test(msg)) {
     // N5/A3：文案必须同时命中网关 creditWords+brokeWords（余额不足/充值），否则 429 被按 failRate 指数重试。
@@ -842,8 +930,8 @@ function freeErrorResult(result) {
     // N1：app 回合锁等待超上限 / 免费通道串行排队超时 → 503+kept（瞬时，不标账号坏，也不误判额度/配额）。
     return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" })
   }
-  if (/MODEL_UNSUPPORTED|LLM_PROVIDER_INVALID|MODEL_NOT/u.test(msg)) {
-    return jsonResponse(404, body) // 模型级：只搁置该模型
+  if (/MODEL_UNSUPPORTED|LLM_PROVIDER_INVALID|MODEL_NOT|FREE_PROJECT_LIMIT_REACHED/u.test(msg)) {
+    return jsonResponse(404, body, str(result.hint) ? { "X-Magpie-Sign-In": "kept" } : undefined) // 模型级/项目数上限：只搁置该模型，不当瞬时 503 退避
   }
   if (/CONTENT_POLICY|SECRET_.*BLOCKED|POLICY_BLOCKED/u.test(msg)) {
     return jsonResponse(403, body) // 模型级内容拦截
@@ -900,7 +988,7 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
       debugLog("freeChatResult", { ok: result.ok, ms: Date.now() - startedAt, textLen: str(result.text).length, error: result.ok ? undefined : str(result.error) })
       if (!result.ok) return freeErrorResult(result)
       if (str(result.text) === "") return freeErrorResult(EMPTY_RESULT)
-      return jsonResponse(200, completionPayload({ id, model, text: str(result.text), usage: result.usage }))
+      return jsonResponse(200, completionPayload({ id, model, text: str(result.text), usage: result.usage, truncated: result.truncated, truncatedChars: result.truncatedChars }))
     })()
   }
 
@@ -1077,7 +1165,11 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
               push(chunk({ content: finalText }))
             }
             const streamUsage = openAiUsage(result.usage)
-            push(chunk({}, "stop", streamUsage ? { usage: streamUsage } : {}))
+            const streamExtra = {
+              ...(streamUsage ? { usage: streamUsage } : {}),
+              ...(result.truncated ? { vibex: { truncated: true, truncatedChars: result.truncatedChars } } : {})
+            }
+            push(chunk({}, "stop", streamExtra))
             push(encoder.encode("data: [DONE]\n\n"))
             commit() // 最终结果兜底提交（assistant 兜底文本 / 宽限期内完成）
           }

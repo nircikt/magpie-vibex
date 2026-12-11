@@ -465,10 +465,20 @@ async function toolModels(ctx, args = {}) {
   const wantReasoning = args.reasoning === true
   const wantTools = args.tools === true
   const wantVision = args.vision === true
+  const wantVideo = args.video === true
+  const wantDocument = args.document === true
+  const wantWebSearch = args.webSearch === true
+  const wantStructured = args.structuredOutputs === true
+  const wantContextCache = args.contextCache === true
   let list = models
   if (wantReasoning) list = list.filter((model) => model.reasoning)
   if (wantTools) list = list.filter((model) => model.tools)
   if (wantVision) list = list.filter((model) => model.vision)
+  if (wantVideo) list = list.filter((model) => model.video)
+  if (wantDocument) list = list.filter((model) => model.document)
+  if (wantWebSearch) list = list.filter((model) => model.webSearch)
+  if (wantStructured) list = list.filter((model) => model.structuredOutputs)
+  if (wantContextCache) list = list.filter((model) => model.contextCache)
   const query = str(args.query).toLowerCase()
   if (query) list = list.filter((model) => model.id.toLowerCase().includes(query))
   const limit = Math.min(Math.max(num(args.limit, 30) || 30, 1), 120)
@@ -487,7 +497,8 @@ async function toolModels(ctx, args = {}) {
           warning: "这是插件内置的静态兜底目录（拉动态目录失败，已缓存 30s）：模型 id 可能已下架，context/tools/vision 是估计值，别据此下结论；稍后重试或到 RunningHub 控制台核对。"
         }
       : {}),
-    note: "这些是 RunningHub LLM 网关（OpenAI 兼容）的模型；对话需要企业级-共享 API Key。",
+    // 1.3.11：这些是网关对话 id，不是站内编码 llmProviderId——两个 id 空间不同，明确指引防误填。
+    note: "这些是 RunningHub LLM 网关（OpenAI 兼容）的模型；个人 API Key 即可对话（企业级-共享 key 也可）。此处 id 不是编码模型的 llmProviderId——app_create/switchCodingModel 请用 code_models 工具查到的 id。",
     models: list.slice(0, limit).map((model) => ({
       id: model.id,
       name: model.name,
@@ -495,6 +506,13 @@ async function toolModels(ctx, args = {}) {
       vision: model.vision,
       tools: model.tools,
       reasoning: model.reasoning,
+      video: model.video,
+      document: model.document,
+      webSearch: model.webSearch,
+      structuredOutputs: model.structuredOutputs,
+      contextCache: model.contextCache,
+      inputModalities: model.inputModalities,
+      outputModalities: model.outputModalities,
       inputPrice: model.pricing?.input?.amount ?? undefined,
       outputPrice: model.pricing?.output?.amount ?? undefined,
       priceUnit: model.pricing?.input?.unit ?? undefined
@@ -1179,7 +1197,7 @@ function openApiBizError(json) {
       queued.hint ??
       quotaHint(text) ??
       (/APIKEY|API_KEY|806|1602/u.test(text)
-        ? "API Key 无效或无模型 API 权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true），或到 https://www.runninghub.cn/user-center/api-key 手动复制企业级-共享 key。"
+        ? "API Key 无效或无模型 API 权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true），或到 https://www.runninghub.cn/user-center/api-key 手动复制个人 API Key。"
         : undefined)
   }
 }
@@ -1189,15 +1207,15 @@ async function toolGenerate(ctx, args = {}) {
   // （qurey / poll / cancel）都会落进下面的 submit 分支 —— 也就是「真提交一个付费任务」。
   // 先校验参数还有个好处：缺 key 时不会用「缺少 API Key」盖掉「action 写错了」。
   const action = str(args.action || "submit").toLowerCase()
-  if (action !== "submit" && action !== "query" && action !== "upload") {
-    return { ok: false, error: `不支持的 action: ${action}（只接受 submit | query | upload）` }
+  if (action !== "submit" && action !== "query" && action !== "upload" && action !== "price-preview") {
+    return { ok: false, error: `不支持的 action: ${action}（只接受 submit | query | upload | price-preview）` }
   }
   const credential = currentCredential(ctx?.directory, str(args.account_key).trim() || undefined)
   if (!credential?.apiKey) {
     return {
       ok: false,
       error: "缺少 RunningHub API Key",
-      hint: "先跑 api_key 工具 action=create 自动创建个人 key；或到 https://www.runninghub.cn/user-center/api-key 复制企业级-共享 key 后重新登录 VibeX。"
+      hint: "先跑 api_key 工具 action=create 自动创建个人 key；或到 https://www.runninghub.cn/user-center/api-key 复制个人 API Key 后重新登录 VibeX。"
     }
   }
   const headers = { Authorization: `Bearer ${credential.apiKey}`, "content-type": "application/json" }
@@ -1365,15 +1383,47 @@ async function toolGenerate(ctx, args = {}) {
       return { ok: false, error: "input 必须是 JSON 对象（不能是数组/字符串/数字）" }
     }
   }
+  const isPreview = action === "price-preview"
   const result = await request({
-    url: `${OPENAPI}/${endpoint}`,
+    // 1.3.11：站点自身资产 aigc.pb.js:826 用 POST /openapi/v2/price-preview/<原 endpoint>，
+    // payload 与 submit 完全同构；只读不建任务、不扣费，失败不阻塞后续 submit。
+    url: `${OPENAPI}/${isPreview ? "price-preview/" : ""}${endpoint}`,
     method: "POST",
     headers,
     body: payload,
-    timeoutMs: genTimeout(45_000),
+    timeoutMs: genTimeout(isPreview ? 20_000 : 45_000),
     fetchImpl: ctx.fetchImpl,
     signal: ctx.signal
   })
+  if (isPreview) {
+    // 预览失败只报 ok:false，绝不抛/不重试——调用方照常可以 submit。
+    if (!result.ok) {
+      return {
+        ok: false,
+        status: result.status,
+        reason: result.reason,
+        error: errText(result),
+        ...retryAfterOf(result),
+        hint: quotaHint(errText(result)),
+        note: "报价预览失败不影响 submit；可继续提交任务（以控制台实际扣费为准）。"
+      }
+    }
+    const biz = openApiBizError(result.json)
+    if (biz) return biz
+    const data = result.json?.data && typeof result.json.data === "object" ? result.json.data : result.json ?? {}
+    return {
+      ok: true,
+      action,
+      endpoint,
+      estimatedPrice: data.estimatedPrice,
+      estimatedPoint: data.estimatedPoint ?? null,
+      currency: data.currency || "CNY",
+      priceText: str(data.priceText),
+      freeLimit: data.freeLimit === true,
+      isFreeThisCall: data.isFreeThisCall === true,
+      note: "只读预览，不会创建任务或扣费；实际扣费以提交后的控制台记录为准。"
+    }
+  }
   if (!result.ok) {
     const ambiguous = ambiguousOf(result)
     // 1.3.10：并发上限（TASK_QUEUE_MAXED / 421 / 1520）优先判，别落进通用 hint——否则模型把它当参数错无限重提。
@@ -1397,7 +1447,7 @@ async function toolGenerate(ctx, args = {}) {
         (ambiguous
           ? "提交结果未知（请求已发出但没读到响应）：先到 RunningHub 控制台或 vault 里核对是否已生成任务，别直接重提。"
           : result.status === 401
-            ? "API Key 无效或无模型 API 权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true），或用企业级-共享 key。"
+            ? "API Key 无效或无模型 API 权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true），或换个人 API Key。"
             : undefined)
     }
   }
@@ -1449,7 +1499,7 @@ export const TOOL_DEFINITIONS = {
   },
   models: {
     description:
-      "列出 RunningHub LLM 网关里可用的对话模型（OpenAI 兼容），可按关键词、是否需要思考/工具/看图过滤，含上下文长度与价格。",
+      "列出 RunningHub LLM 网关里可用的对话模型（OpenAI 兼容），可按关键词、思考/工具/看图/视频/文档/联网搜索/结构化输出/上下文缓存过滤，含上下文长度与价格。",
     args: {
       type: "object",
       properties: {
@@ -1458,6 +1508,11 @@ export const TOOL_DEFINITIONS = {
         reasoning: { type: "boolean", description: "只要支持思考的模型" },
         tools: { type: "boolean", description: "只要支持工具调用的模型" },
         vision: { type: "boolean", description: "只要支持看图的模型" },
+        video: { type: "boolean", description: "只要支持视频输入的模型" },
+        document: { type: "boolean", description: "只要支持文档/PDF 输入的模型" },
+        webSearch: { type: "boolean", description: "只要支持联网搜索的模型" },
+        structuredOutputs: { type: "boolean", description: "只要支持结构化输出的模型" },
+        contextCache: { type: "boolean", description: "只要支持上下文缓存的模型" },
         limit: { type: "integer", minimum: 1, maximum: 120, description: "返回条数，默认 30" }
       },
       additionalProperties: false
@@ -1678,11 +1733,11 @@ export const TOOL_DEFINITIONS = {
   },
   generate: {
     description:
-      "用 RunningHub OpenAPI v2 跑任务型模型：action=submit 传 endpoint + input 提交任务拿 taskId，action=query 用 taskId 查状态与结果，action=upload 先把本机图片/音频/视频/zip 上传拿 downloadUrl（注册表里 271 个 endpoint 的媒体入参必须是可访问 URL，没有 upload 就只能靠公网图床）。除图像/视频外，同一 submit 通道也可达上游音频（MiniMax speech/豆包语音/Qwen3-TTS 等 43 个语音端点）与 3D 生成（48 个端点）——无专用工具，endpoint 传对即可。需 API Key（个人 key 可过鉴权，按量计费）。",
+      "用 RunningHub OpenAPI v2 跑任务型模型：action=submit 传 endpoint + input 提交任务拿 taskId，action=query 用 taskId 查状态与结果，action=price-preview 用同款 endpoint+input 只读预览价格/积分（不建任务、不扣费），action=upload 先把本机图片/音频/视频/zip 上传拿 downloadUrl（注册表里 271 个 endpoint 的媒体入参必须是可访问 URL，没有 upload 就只能靠公网图床）。除图像/视频外，同一 submit 通道也可达上游音频（MiniMax speech/豆包语音/Qwen3-TTS 等 43 个语音端点）与 3D 生成（48 个端点）——无专用工具，endpoint 传对即可。需 API Key（个人 key 可过鉴权，按量计费）。",
     args: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["submit", "query", "upload"], description: "默认 submit" },
+        action: { type: "string", enum: ["submit", "query", "upload", "price-preview"], description: "默认 submit；price-preview 只读预览价格/积分不建任务不扣费" },
         endpoint: { type: "string", description: "模型 endpoint（「厂商/模型」slug，最多三段），如 rhart-image-n-pro/text-to-image、bytedance/doubao-seed-tts-2.0" },
         input: { type: "object", description: "模型入参，如 {prompt, aspectRatio, resolution}", additionalProperties: true },
         taskId: { type: "string", description: "action=query 时的任务 id" },

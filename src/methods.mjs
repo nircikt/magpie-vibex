@@ -329,7 +329,8 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
             "已打开 RunningHub 登录页：用手机号/微信登录后会自动跳回 VibeX。登录成功后本窗口会自动完成，无需复制任何东西。",
           async callback(_value, { signal } = {}) {
             const baseline = new Set(scanLocalTokens().map((item) => item.token))
-            const deadline = Date.now() + POLL_BUDGET_MS
+            const startedAt = Date.now()
+            const deadline = startedAt + POLL_BUDGET_MS
             let lastError = ""
             while (Date.now() < deadline) {
               if (signal?.aborted) return { type: "failed", error: "已取消" }
@@ -359,7 +360,11 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
                   extra: { chatKeySource: chat.source, ...(needsReset ? { apiKeyNeedsReset: true } : {}), ...(warning ? { apiKeyWarning: warning } : {}) }
                 })
               }
-              await sleep(POLL_INTERVAL_MS, signal)
+              // 1.3.11（效率）：登录通常 10-30s 内完成——前 30s 保持 2s 轮询，之后退避 4s→8s。
+              // 配合 local-import 的 mtime 复用缓存，90 轮全量同步重扫降为「只读真正变过的文件」。
+              const elapsed = Date.now() - startedAt
+              const interval = elapsed < 30_000 ? POLL_INTERVAL_MS : elapsed < 60_000 ? POLL_INTERVAL_MS * 2 : POLL_INTERVAL_MS * 4
+              await sleep(interval, signal)
             }
             return {
               type: "failed",
@@ -456,11 +461,11 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
         {
           type: "password",
           key: "token",
-          message: `粘贴 RunningHub API Key（企业级-共享，获取地址 ${API_KEY_PAGE}）`,
+          message: `粘贴 RunningHub API Key（个人 key 即可，获取地址 ${API_KEY_PAGE}）`,
           placeholder: "0-9a-f 的 32 位串"
         }
       ],
-      placeholder: "RunningHub 控制台 → API Key（企业级-共享）",
+      placeholder: "RunningHub 控制台 → API Key（个人 key 即可）",
       async authorize(inputs) {
         const raw = normalizeKey(typeof inputs === "string" ? inputs : inputs?.token ?? inputs?.key ?? "")
         if (!raw) return { type: "failed", error: `请粘贴 API Key（获取地址：${API_KEY_PAGE}）` }

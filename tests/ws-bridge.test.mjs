@@ -1,7 +1,13 @@
 import { strict as assert } from "node:assert"
-import test from "node:test"
+import test, { beforeEach } from "node:test"
 
-import { codingChat, fetchAppMeta, flattenMessages, runCodingPrompt, switchCodingModel } from "../src/ws-bridge.mjs"
+import { codingChat, fetchAppMeta, flattenMessages, poolInternals, runCodingPrompt, switchCodingModel } from "../src/ws-bridge.mjs"
+
+// 1.3.11：fetchAppMetas 有 2s memo + 单飞；各用例夹具不同，逐用例清掉避免跨用例串缓存。
+beforeEach(() => {
+  poolInternals.appsMemo.clear()
+  poolInternals.appsInflight.clear()
+})
 
 const TOKEN = "fake.jwt.token"
 const META = {
@@ -299,6 +305,9 @@ test("fetchAppMeta：取第一个 app 组装 meta；空 apps 给建站指引", a
   assert.equal(seen.url, "https://vibex.runninghub.cn/vc/api/apps")
   assert.equal(seen.init.headers.Authorization, `Bearer ${TOKEN}`)
 
+  // 1.3.11：fetchAppMetas 有 2s memo——第二段用不同上游夹具前先作废（等价于 memo 过期）。
+  const { poolInternals } = await import("../src/ws-bridge.mjs")
+  poolInternals.appsMemo.clear()
   const empty = await fetchAppMeta({ token: TOKEN, fetchImpl: async () => new Response(JSON.stringify({ apps: [] }), { status: 200 }) })
   assert.equal(empty.ok, false)
   assert.match(empty.error, /vibex_app_create/u)

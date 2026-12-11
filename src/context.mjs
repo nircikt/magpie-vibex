@@ -18,7 +18,7 @@ export const API = `${VC}/api`
 export const UC_HOST = "https://www.runninghub.cn"
 export const UC = `${UC_HOST}/uc`
 
-// RunningHub LLM 网关：OpenAI 兼容，模型目录公开可读，对话需要「企业级-共享」API Key
+// RunningHub LLM 网关：OpenAI 兼容，模型目录公开可读，对话用个人 API Key 即可（登录后可自动创建；企业级-共享 key 也可）
 export const LLM_REGIONS = {
   cn: "https://llm.runninghub.cn/v1",
   hk: "https://llm.runninghub.ai/v1"
