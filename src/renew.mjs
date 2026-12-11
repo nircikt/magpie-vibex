@@ -108,7 +108,10 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
       continue
     }
     const data = json.data ?? {}
-    const accessToken = str(data.access_token)
+    // 1.3.18：回包令牌统一 trim（四读取器/写入方同源收口）——带 padding 的 access 过不了收养闸
+    // （isJwt/jwtSubject 对空白必失败）→ 续期静默失败返回旧令牌；padding 的 refresh_token 落盘后
+    // 每次 seed 选择都得再 trim。在源头 trim 一次，先 trim 再做空守卫（"   " 不得绕过 shape 分支）。
+    const accessToken = str(data.access_token).trim()
     if (!accessToken) {
       // 1.3.7：code:0 成功信封但缺 access_token（形状漂移）——服务端已宣告成功，一次性 seed 必已轮换，
       // 同样不得拿旧 seed 打第二域。
@@ -121,10 +124,10 @@ export async function serverRefresh(token, { fetchImpl, signal, timeoutMs = 12_0
       ok: true,
       host: base,
       accessToken,
-      refreshToken: str(data.refresh_token),
+      refreshToken: str(data.refresh_token).trim(),
       expireIn: Number(data.expire_in) || null,
       expiresAt: jwtExpiry(accessToken),
-      identify: str(data.identify)
+      identify: str(data.identify).trim()
     }
   }
   return last
@@ -484,8 +487,12 @@ export function startKeepalive({
             userId: str(stored?.userId)
           })
           await ensureFreshWeb(directory, {
-            webToken: str(session.webToken).trim() || webToken,
-            refreshToken: str(session.refreshToken),
+            // 1.3.18：currentCredential 已对「会话/记录」两枚令牌做过 newerWebToken 择优，
+            // 这里必须用择优结果——旧写法 `session.webToken || webToken` 会话无条件优先，是
+            // 1.3.6 修掉的「续期写盘失败后永久用旧 access」同族漏网：宿主记录里的新令牌
+            // 永远不被保活看到（旧会话令牌每 30min 白打 412、空烧一次轮换），会话也修不回来。
+            webToken,
+            refreshToken: str(session.refreshToken).trim(),
             fp: fingerprint,
             userId: str(stored?.userId),
             fetchImpl,

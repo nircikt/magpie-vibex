@@ -198,7 +198,10 @@ export function usageHook({ fetchImpl, directory } = {}) {
     if (!token) {
       return { plan: "RunningHub API Key", windows: [] }
     }
-    const userId = str(metadata.userId)
+    // 1.3.18：与 store/plugin 同源 trim——宿主记录 userId 带前后空白（accounts import 补字段 /
+    // GUI 编辑 metadata）时，accountSession 的 sameUser 比对失配、指纹漂移认领失效，
+    // usage 拿过期记录令牌探针 401 → 粘性 signIn:expired 红卡（对话通道已 trim 不受影响）。
+    const userId = str(metadata.userId).trim()
     const { session } = accountSession(directory, { webToken: token, userId })
     // 1.3.8：与 store/llm 一致择优——会话旧令牌不得无条件压过宿主记录新令牌。
     // ensureFreshWeb 写盘失败仍返回新令牌（1.3.7）→ refresh 写进记录、会话停在旧 token，

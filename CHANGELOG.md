@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## 1.3.18 — 2026-12-12
+
+**第十八轮全面自检版**：三路并行审计（免费通道/流式/WS、凭据/续期/装配/跨文件接缝、工具/模型目录）+ lead 集成复核，修掉 10 处真实缺陷（P2×7、P3×3），另加固 2 处测试（cost-shape 旧断言把编造 0 锁成预期；renew-131 秒界 flake）。497/497 单测绿（新增 round20-{models,free,cred,lead}-1318 共 48 条回归）×2 遍稳定 + check.mjs 离线通过（35/17/4）+ 全库零 FFFD。三路均以 HEAD `bc36b5a` 快照跑同一夹具红绿对照（models 13 红→30 绿；free 4 红→9 绿；cred 8 红→19 绿；lead 1 红→1 绿）。
+
+- **修 P2：ws-bridge 缓存回写绕过 appsEpoch 作废，已删 app 复活**。fetchAppMetas 的 epoch 守卫只拦 appsMemo 回写；在途 GET 撞上 invalidateAppsCache 时旧快照仍被 codingChat 无条件写回 metaCache（5min）与 appPoolCache（60s）→ TTL 内并发请求再选中已删 app 白跑 APP_DELETING。现对 epoch 失配的 ok 快照打 stale 标记，四处共享缓存回写据标记跳过（本轮仍可用，自愈分支兜底）。
+- **修 P2：免费通道 412 刷新重试被 upstreamErrored 闩锁跨轮吞掉**。首轮 WS error 帧置闩后永不复位，重试轮（新令牌、prompt 未发）不起 role 宽限 → 慢首包模型（15-85s）的 200 被拖到首个真实 delta 才提交，宿主探测假 ✗。现 onRetry 复位闩锁（新一轮自己的错误仍重新闩上）。
+- **修 P2：模型倍率畸形值编造「0× 免费」**。toModelEntry 的 discountRate 旧版只挡 null/""，`Number([])/Number(false)/Number(" ")=0` 全有限 → rate:0；`Number([0.5])=0.5` 把畸形数组当有效倍率。现走 bizCodeOf 单一来源（fail-closed），真实 0/"0"/0.5 照报。
+- **修 P2：cost 缺额/畸形编造 {input:0,output:0}**。pricing 存在但缺 input/output 金额（或金额为 []/false/" " 等畸形）时旧版 `Number(...) || 0` 编造 0 单价，宿主把「未报」读成「免费」。现逐侧 bizCodeOf 守卫，畸形侧省略、双侧皆缺整个 cost 省略；cost 仍为上游 CNY/1K 原样透传。
+- **修 P2：local-import 毫秒 exp 诱饵抢第一**。`Number(claims.exp)*1000` 是 1.3.2 在 jwtExpiry 修掉的毫秒强转同类漏网——毫秒 exp 令牌 expiresAt=1.7e15 恒排第一，pickBrowserToken/续期自愈/一键导入兜底取错令牌后整条自愈报废。现走 auth.jwtExpiry 单一来源（秒级区间守卫）。
+- **修 P2：保活 tick 会话令牌无条件优先，绕过 newerWebToken 择优**。startKeepalive 旧写法 `session.webToken || webToken` 让宿主记录里 24h 新令牌永远不被保活看到；会话停旧令牌+已消费 refresh 时每 30min 白打 412 空烧轮换。现直接用 currentCredential 择优结果（refreshToken 顺带 trim）。
+- **修 P2：usage/store userId 未 trim 致指纹漂移认领失效**。宿主记录 userId 带空白（accounts import/GUI 编辑）时 sameUser 比对失配 → usage 拿过期记录令牌探针 401 → 粘性 signIn:expired 红卡。现 usage.metadata 读取与 store.accountSession 入参两处 trim（四读取器全对齐）。
+- **修 P3：SSE CR-only 行尾不认**。arm 正则只认 `\n` 分隔的 data: 行（CR-only 健康流被空闲看门狗误杀）；tail 边界忽略 `\r`（CR-only 流 EOF 的 DONE 整行锚定失配 → 正常完成误报 truncated）。现行首锚定与 tail 边界均扩 `\r`；1.3.17 DONE 锚定与 CRLF/回显守卫不动。
+- **修 P3：serverRefresh 回包令牌未 trim**。带 padding 的 access_token 过不了收养闸（isJwt/jwtSubject 对空白必失败）→ 续期静默失败返回旧令牌；padding refresh_token 落盘污染。现源头 trim（先 trim 再空守卫）。
+- **修 P3：llm.freshWebToken scoped 会话令牌未 trim（1.3.17 plugin.refresh 同型孪生位）**。并发腿写入带空白新令牌后，412 自愈拿它当 candidate → Bearer 头含空格被严格上游 401 → 自愈返 null、浏览器兜底永不被尝试；宽松上游还会落盘污染。现 trim 后比较/返回/落盘，userId 比较两侧同 trim。
+- **测试加固**：cost-shape 第 3 条旧断言（畸形 pricing 仍产出有限 cost）实为锁住编造 0 的缺陷行为，改按契约 6 断言省略；renew-131 单飞条目的 refreshToken 断言改为捕获 fetchImpl 实际铸出的字面量（消除秒界 1 秒 exp flake）。
+- **记录不改（接受项）**：http.mjs PASS（POST 不重试/429 透传/超时 cancel 逐行核对）；json-cache（深拷贝/坏文件永不命中/tmp+rename 原子）；renew 单飞+60s 复用+三闸；local-import hostRank/新鲜度合并；usage buildWindows/toWhen；plugin withExpires 6h 保守估计（文档化设计）；serverRefresh.expireIn 裸 Number（无 src 消费方）；methods 并发接受项未重翻。
+
 ## 1.3.17 — 2026-12-12
 
 **第十七轮全面自检版**：三路并行审计（传输流式与免费通道 / 凭据登录续期与装配层 / 工具与写路径）+ lead 主线程全读 tools.mjs（1999 行）与横切契约核查，修掉 5 处真实缺陷（P2×3、P3×2）另修 1 处注释笔误。450/450 单测绿（新增 `tests/round19-{stream,cred}-1317.test.mjs` 共 24 条回归：stream 5 / cred 19）+ `scripts/check.mjs` 离线通过（35 静态模型 / 17 工具 / 4 登录方式）+ 全库零 FFFD。两路均以 HEAD `69df991` 快照跑同一夹具取修前红/修后绿对照（stream 4 红→5 绿；cred 8 红→19 绿，lead 独立复核 usage 回退 7 红→19 绿）。工具面本轮无功能缺陷。

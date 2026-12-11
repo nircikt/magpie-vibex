@@ -88,7 +88,10 @@ export function toModelEntry(item, region) {
   // 1.3.12：真实目录里 discountRate 在 pricing.discountRate（29/30 条），旧版只读顶层 →
   // 30 个网关模型 rate 全缺失，「GUI 画 Nx」从未生效。pricing 优先、顶层兜底（合成形状兼容）。
   const rawRate = item?.pricing?.discountRate ?? item?.discountRate
-  const rate = rawRate == null || rawRate === "" ? Number.NaN : Number(rawRate)
+  // 1.3.18：走 bizCodeOf 单一来源（与 auth/renew/usage/rh-key 同口径 fail-closed）——旧版只挡 null/""，
+  // Number([])=0、Number(false)=0、Number(" ")=0 全有限 → 畸形 discountRate 被画成「0× 免费」；
+  // Number([0.5])=0.5 还把畸形数组强转成「有效倍率」。bizCodeOf 只认有限数字/非空白数字串，其余 NaN。
+  const rate = bizCodeOf(rawRate)
   return {
     id: str(item?.id),
     name: modelName(item?.id),
@@ -586,10 +589,14 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
             const decoded = decoder.decode(value, { stream: true })
             const prefixChars = tail.length
             const text = tail + decoded
-            if (/(?:^|\n)data:/u.test(text)) arm()
+            // 1.3.18：SSE 规范允许 CR-only 行尾——旧版只认 \n，\r 分隔的 data: 行不续期，
+            // 健康流被空闲看门狗误杀。行首锚定扩到 \r（与 DONE 识别的 [\r\n] 同口径）。
+            if (/(?:^|[\r\n])data:/u.test(text)) arm()
             // 1.2.1：保留最后一条不完整行（封顶 64 字符）——旧版只留 6 字符，
             // "data: [DONE]"（12 字符）跨块被截断就认不出，正常完成被误报 truncated。
-            const lastNl = text.lastIndexOf("\n")
+            // 1.3.18：tail 边界同样认 \r——CR-only 流里旧版 tail 含前面整段 CR 行，
+            // EOF 的 ^data:…[DONE]$ 整行锚定永远匹配不上，正常完成被误报 truncated。
+            const lastNl = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r"))
             tail = (lastNl >= 0 ? text.slice(lastNl + 1) : text).slice(-64)
             // 1.3.13：SSE 规范冒号后空白可选——紧凑 data:[DONE] 旧版认不出，正常完成被误报 truncated。
             // 1.3.14：必须整行锚定——旧版在整块文本里子串匹配，模型正文回显 "data:[DONE]"
@@ -743,7 +750,7 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
       // 只传真正的 refresh_token（缺失时 ensureFreshWeb 内部回落 seedToken）
       refreshToken: str(scoped.refreshToken).trim(),
       fp,
-      userId: str(userId || scoped.userId || ""),
+      userId: str(userId || scoped.userId || "").trim(),
       fetchImpl,
       force: true
     })
@@ -756,15 +763,18 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     // 1.3.8：仅当分会话令牌严格更新时才用它——credentials 已 newerWebToken 取到最大，
     // scoped ≠ token 通常意味着 scoped 更旧（写盘失败的死令牌），旧版只判 ≠ 不判更新，
     // 选旧 scoped 验真必败 → 返回 null，本机浏览器里的新令牌永不被尝试。
+    // 1.3.18：scoped 令牌 trim 后再比较/返回（1.3.17 plugin.refresh 同型孪生位）——带空白时
+    // Bearer 头含空格被严格上游 401，412 自愈返 null、浏览器兜底永不被尝试；宽松上游还会写盘污染。
+    const scopedWeb = str(scoped.webToken).trim()
     const candidate =
-      scoped.webToken && newerWebToken(scoped.webToken, token) !== token ? { token: scoped.webToken } : pickBrowserToken()
+      scopedWeb && newerWebToken(scopedWeb, token) !== token ? { token: scopedWeb } : pickBrowserToken()
     if (!candidate?.token || candidate.token === token) return null
     const verified = await verifyWebToken(candidate.token, { fetchImpl, timeoutMs: 12_000, light: true })
     if (!verified.ok) return null
-    const expected = str(userId || scoped.userId || "")
-    const got = str(verified.userId ?? "")
+    const expected = str(userId || scoped.userId || "").trim()
+    const got = str(verified.userId ?? "").trim()
     if (!expected || !got || expected !== got) return null
-    writeSession(directory, { webToken: candidate.token, userId: verified.userId, name: verified.name }, fp)
+    writeSession(directory, { webToken: candidate.token, userId: str(verified.userId).trim(), name: verified.name }, fp)
     webCache.set(fp ?? "", candidate.token)
     return candidate.token
   }
@@ -1219,6 +1229,10 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
             pushedBuffer = ""
             push(chunk({ content: "" }))
           }
+          // 1.3.18：412 刷新重试是全新一轮（新令牌、prompt 未发过）——首轮的 upstreamErrored
+          // 闩锁不得跨轮吞掉 role 宽限，否则慢首包模型（15-85s）的重试永远等不到宽限帧，
+          // 200 被拖到首个真实 delta 才提交，宿主探测假 ✗。新一轮自己的错误仍会经 onUpstreamError 重新闩上。
+          upstreamErrored = false
         }, onPromptSent, cancelController.signal, onUpstreamError)
         if (graceTimer) {
           clearTimeout(graceTimer)

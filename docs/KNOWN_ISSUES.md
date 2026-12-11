@@ -435,3 +435,25 @@ Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
 验证：450/450 单测绿（新增 `tests/round19-{stream,cred}-1317.test.mjs` 共 24 条：5/19）+ check.mjs 离线通过（35 模型/17 工具/4 登录）+ 全库零 FFFD。HEAD `69df991` 快照红绿对照：stream 4 红→5 绿；cred 8 红→19 绿（lead 独立复核 usage 回退 7 红→19 绿）。
 
 **记录不改（接受项）**：gallery 读工具失败分支不带 authRejected（读工具重试门只认 reason:"auth"，不影响自愈）；methods 并发路径推演无可实证竞态；store currentCredential 未 cleanApi 属防御纵深；usage userId 指纹漂移候选被探针证伪（fingerprint 内部已 trim）。
+
+## BUG #358 / 1.3.18：第十八轮全面自检修复 10 处（P2×7、P3×3）
+
+三路并行审计 + lead 集成复核。免费通道/流式路 3 处、凭据/装配路 4 处、模型目录路 2 处、lead 越界接手 1 处；另加固 2 处测试（cost-shape 旧断言锁住编造 0 行为已改写；renew-131 秒界 flake 已修）。工作区 KNOWN_ISSUES.md BUG #461。
+
+**P2（7 处）**：
+- **ws-bridge 缓存回写绕过 appsEpoch 作废**：fetchAppMetas 的 epoch 守卫只拦 appsMemo；在途 GET 撞 invalidateAppsCache 时旧快照仍被写回 metaCache（5min）/appPoolCache（60s）→ 已删 app 复活、TTL 内并发请求白跑 APP_DELETING。修前探针 poolResurrected/metaResurrected:true → 修后 false（正向对照照常填充）。现 epoch 失配快照打 stale 标记、四处回写跳过。
+- **免费通道 412 刷新重试被 upstreamErrored 闩锁跨轮吞掉**：首轮 WS error 帧置闩永不复位，重试轮（新令牌、prompt 未发）不起 role 宽限 → 慢首包模型（15-85s）的 200 拖到首个真实 delta 才提交、宿主探测假 ✗。修前 committedBeforeDelta:false(4505ms) → 修后 true(3005ms)。现 onRetry 复位闩锁（新一轮自身错误仍重新闩上）。
+- **toModelEntry discountRate 畸形编造「0× 免费」**：旧版只挡 null/""，Number([])/Number(false)/Number(" ")=0 全有限、Number([0.5])=0.5 把畸形数组当有效倍率。现走 bizCodeOf 单一来源。修前 5 种畸形编造红 → 修后全部省略、真实 0/"0"/0.5 照报。
+- **modelEntries cost 缺额/畸形编造 {input:0,output:0}**：pricing 存在但金额缺失/畸形时 `Number(...) || 0` 把「未报单价」编成「免费」。现逐侧 bizCodeOf、畸形侧省略、双侧皆缺整个 cost 省略；cost 仍为上游 CNY/1K 原样透传。cost-shape 旧测试第 3 条实为锁住此缺陷行为，已按契约 6 改写。
+- **local-import 毫秒 exp 诱饵抢第一**：`Number(claims.exp)*1000` 无区间守卫（1.3.2 在 jwtExpiry 修掉的毫秒强转同类漏网），毫秒 exp 诱饵令牌 expiresAt=1.797e15 恒排第一 → pickBrowserToken/续期自愈/一键导入兜底取错令牌、验真失败后整条自愈报废。现走 auth.jwtExpiry 单一来源（秒级区间守卫）。修前诱饵抢第一 → 修后诱饵 null、真令牌第一。
+- **renew 保活 tick 会话令牌无条件优先**：`session.webToken || webToken` 绕过 currentCredential 已做的 newerWebToken 择优——宿主记录里 24h 新令牌永不被保活看到；会话停旧令牌+已消费 refresh 时每 30min 白打 412 空烧一次轮换、会话修不回。现直接用择优结果（refreshToken 顺带 trim）。修前 tick 触发 2 次 fetch → 修后 0 次；会话更新方向对照修前后均绿。
+- **usage/store userId 未 trim 致指纹漂移认领失效**：宿主记录 userId 带前后空白（accounts import 补字段/GUI 编辑 metadata）时 sameUser 比对失配 → usage 拿过期记录令牌探针 401 → 粘性 signIn:expired 红卡（对话通道已 trim 不受影响）。现 usage.metadata 读取 + store.accountSession 入参两处 trim（四读取器全对齐）。修前探针 Authorization=旧令牌 → 修后新令牌。
+
+**P3（3 处）**：
+- **SSE CR-only 行尾不认**：arm 正则只认 `\n` 分隔的 data: 行（SSE 规范允许 CR-only；长行健康流被空闲看门狗误杀）；tail 边界忽略 `\r`（CR-only 流 EOF 的 `^data:[DONE]$` 整行锚定失配 → 正常完成误报 truncated）。现行首锚定与 tail 边界均扩 `\r`；1.3.17 DONE 整行锚定与 CRLF/回显子串守卫不动。修前 aIdleKilled+bFalseTruncated:true → 修后 false、cCrlfOk 保持 true。
+- **serverRefresh 回包令牌未 trim**：带 padding 的 access_token 过不了收养闸（isJwt/jwtSubject 对空白必失败）→ 续期静默失败返回旧令牌；padding refresh_token 落盘污染。现源头 trim（先 trim 再空守卫，"   " 不得绕过 shape 分支）。修前 ensureFreshWeb 返回旧令牌、会话不落盘 → 修后 trim 收养+干净落盘。
+- **llm.freshWebToken scoped 会话令牌未 trim（1.3.17 plugin.refresh 同型孪生位）**：并发腿写入带空白新令牌后，412 自愈拿未 trim 的 scoped.webToken 当 candidate → vibexHeaders 只剥 Bearer 前缀不 trim → `Bearer   <JWT>  ` 被严格上游 401 → verifyWebToken 失败返 null、本机浏览器兜底永不被尝试；宽松上游还会 writeSession 落盘污染。现 trim 后比较/返回/落盘，userId 比较两侧同 trim。修前 e2e 401/1 轮 → 修后 200/2 轮、第二轮令牌干净、落盘无空白。
+
+验证：497/497 单测绿 ×2 遍稳定（新增 round20-{models,free,cred,lead}-1318 共 48 条：30/9/8/1）+ check.mjs 离线通过（35 模型/17 工具/4 登录）+ 全库零 FFFD + diff --check 干净。三路 + lead 均以 HEAD `bc36b5a` 快照跑同一夹具红绿对照（models 13 红→30 绿；free 4 红→9 绿；cred 8 红→19 绿；lead 1 红→1 绿）。
+
+**记录不改（接受项）**：http.mjs PASS（POST 不重试/429 Retry-After 透传/超时 cancel 与 body 重发边界逐行核对）；json-cache（深拷贝/坏文件 found=false 永不命中/tmp+rename 原子/stat-read 竞态无害）；renew 单飞+60s 复用+rotatedRefreshOf 三闸+persistRotatedRefresh；local-import hostRank 只升不降/新鲜度独立合并/verifyCandidate 闸；usage buildWindows 数值路径全走 bizCodeOf/toWhen 秒毫秒 ISO 换算；plugin withExpires 6h 保守估计（文档化设计）；serverRefresh.expireIn 裸 Number（仅信息字段无 src 消费方）；methods seedingTasks/autoChatKey/successOf 接受项未重翻。

@@ -88,7 +88,9 @@ export function accountSession(directory, credential = {}) {
   if (!fp) return { fingerprint: "", session: readSession(directory) }
   const empty = (s) => !s || (!s.webToken && !s.apiKey && !s.userId && !s.refreshToken)
   let session = readSession(directory, fp)
-  const userId = String(credential.userId ?? "")
+  // 1.3.18：入参 userId 统一 trim（调用方除已 trim 的 store/plugin 外，还有 usage/llm 工具路径
+  // 直传的会话/记录值）——带空白的 userId 让 sameUser 比对失配，同账号的漂移认领失效。
+  const userId = String(credential.userId ?? "").trim()
   const webToken = String(credential.webToken ?? "").trim()
   const apiKey = String(credential.apiKey ?? "").trim()
   if (empty(session)) {

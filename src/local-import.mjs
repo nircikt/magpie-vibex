@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
+import { jwtExpiry } from "./auth.mjs"
 import { isFullKey } from "./rh-key.mjs"
 
 // VibeX / RunningHub 把网页令牌同时写在 cookie（Rh-Accesstoken）和 localStorage（Rh-Accesstoken）。
@@ -250,7 +251,10 @@ export function scanLocalTokens({ env = process.env, platform = process.platform
             // 退化为「只比 host/exp/mtime」，兜底 JWT 凭更晚的 exp 挤掉真令牌（KNOWN_ISSUES ⑨）。
             weak: hit.weak === true,
             userId: String(claims?.sub ?? ""),
-            expiresAt: Number(claims?.exp ?? 0) * 1000 || null
+            // 1.3.18：到期时间走 auth.jwtExpiry 单一来源（只认秒级数字/9-11 位数字串，区间守卫）——
+            // 旧 Number(claims.exp)*1000 是 1.3.2 在 jwtExpiry 修掉的毫秒强转同类漏网：毫秒 exp 的
+            // 诱饵令牌 expiresAt 变 1.7e15 永远排第一，pickBrowserToken/续期自愈/一键导入兜底取错令牌。
+            expiresAt: jwtExpiry(token)
           })
         }
       }

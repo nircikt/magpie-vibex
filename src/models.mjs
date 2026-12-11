@@ -1,4 +1,5 @@
 import { DEFAULT_REGION, PROVIDER_SDK, TEXT_ONLY, LLM_REGIONS } from "./context.mjs"
+import { bizCodeOf } from "./auth.mjs"
 import { fetchCatalog, regionBase } from "./llm.mjs"
 
 // 站内编码模型（lite 档）：走 VibeX 的 app-ws 通道，吃每日免费加权额度，不扣钱。
@@ -177,6 +178,16 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
     }
     const modalities = hostModalities(modalityOf(model, baseModalities))
     const bits = boolBits(modalities)
+    // 1.3.18：cost 逐侧走 bizCodeOf（契约6 未报省略不编造）——旧版 `Number(...) || 0` 在 pricing 存在
+    // 但缺 input/output 金额（或金额为 []/false/" " 等畸形）时编造 cost:{input:0,output:0}，
+    // 宿主把「未报单价」读成「免费」。只透传有限数字侧；两侧都未报则整个 cost 省略。
+    // cost 仍为上游 CNY/1K 单价原样透传（仅供展示，不参与路由/倍率；单位语义见 docs/MODELS.md）。
+    const costIn = bizCodeOf(model.pricing?.input?.amount ?? model.pricing?.input)
+    const costOut = bizCodeOf(model.pricing?.output?.amount ?? model.pricing?.output)
+    const cost = {
+      ...(Number.isFinite(costIn) ? { input: costIn } : {}),
+      ...(Number.isFinite(costOut) ? { output: costOut } : {})
+    }
     entries[model.id] = {
       id: model.id,
       name: model.name || model.id,
@@ -194,9 +205,7 @@ export function modelEntries({ models, region = DEFAULT_REGION }) {
       // 上游未报 output 上限，不编造 limit.output（1.3.11）
       limit: { context: model.context || 131_072 },
       ...(Number.isFinite(Number(model.rate)) ? { rate: Number(model.rate) } : {}),
-      // cost 为上游 CNY/1K 单价原样透传（仅供展示，不参与路由/倍率）；宿主若按 per-1M 解释
-      // 需自行 ×1000——契约对单位沉默，此处不擅自换算（1.3.13 审计观察 P3-2，见 docs/MODELS.md）。
-      ...(model.pricing ? { cost: { input: Number(model.pricing.input?.amount ?? model.pricing.input) || 0, output: Number(model.pricing.output?.amount ?? model.pricing.output) || 0 } } : {})
+      ...(Object.keys(cost).length > 0 ? { cost } : {})
     }
   }
   return entries

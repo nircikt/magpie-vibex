@@ -38,11 +38,18 @@ test("1.3.1 单飞：同目录两个账号并发续期，各自拿到自己的�
     const b = mkToken("user-b", 600, "b")
     const freshA = mkToken("user-a", 86400, "a2")
     const freshB = mkToken("user-b", 86400, "b2")
+    // 1.3.18：秒界 flake 修复——refreshToken 断言旧版在断言时用 nowSec() 重铸期望 JWT，
+    // 与 ~20ms 前 fetchImpl 铸出的落盘令牌跨秒即差 1 秒 exp（字面量不等假红）。
+    // 改为捕获 fetchImpl 实际铸出的那枚字面量再断言（语义不变：落盘=上游回包那枚）。
+    let issuedRefreshA = ""
     const fetchImpl = async (url, init) => {
       const seed = String(init.headers.Authorization).replace(/^Bearer /u, "")
       await new Promise((resolve) => setTimeout(resolve, 20))
       // 只接受「本账号」的 seed：串号会把 A 的结果回给 B，这里就会 fail
-      if (seed === a) return new Response(envelope(freshA, mkToken("user-a", 172800, "ar")), { status: 200 })
+      if (seed === a) {
+        issuedRefreshA = mkToken("user-a", 172800, "ar")
+        return new Response(envelope(freshA, issuedRefreshA), { status: 200 })
+      }
       if (seed === b) return new Response(envelope(freshB, mkToken("user-b", 172800, "br")), { status: 200 })
       return new Response(JSON.stringify({ code: 412, msg: "TOKEN_INVALID" }), { status: 200 })
     }
@@ -54,7 +61,7 @@ test("1.3.1 单飞：同目录两个账号并发续期，各自拿到自己的�
     assert.equal(gotB, freshB)
     assert.equal(readSession(dir, "user-a").webToken, freshA)
     assert.equal(readSession(dir, "user-b").webToken, freshB)
-    assert.equal(readSession(dir, "user-a").refreshToken, mkToken("user-a", 172800, "ar"))
+    assert.equal(readSession(dir, "user-a").refreshToken, issuedRefreshA)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

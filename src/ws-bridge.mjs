@@ -60,6 +60,10 @@ const appsInflight = (globalThis.__magpieVibexAppsInflight ??= new Map())
 // 1.3.12：代际计数——invalidate 时 +1；在途 GET 回写前比对代际，不一致就丢弃，
 // 否则「作废后旧快照复活 memo」，2s 内并发请求再次选中已删 app（审计探针 resurrected:true）。
 const appsEpoch = (globalThis.__magpieVibexAppsEpoch ??= new Map())
+// 1.3.18：在途 GET 撞上作废时，旧快照虽不写回 appsMemo，却仍会交给调用方——
+// codingChat 拿它回写 metaCache（5min）/appPoolCache（60s）会让已删 app 复活。
+// 给这种快照打标记，调用方据此跳过共享缓存回写（本轮仍可用，APP_DELETING 分支自愈）。
+const STALE_APPS = Symbol.for("magpie.vibex.staleApps")
 function bumpAppsEpoch(key) {
   appsEpoch.set(key, (appsEpoch.get(key) ?? 0) + 1)
   // 1.3.13：淘汰跳过有在途任务的账号——否则「bump 后条目被挤出」时 get 回落 undefined，
@@ -108,6 +112,9 @@ export async function fetchAppMetas(options = {}) {
         if (value.ok && appsEpoch.get(key) === epoch) {
           appsMemo.set(key, { value, at: Date.now() })
           capMap(appsMemo)
+        } else if (value.ok) {
+          // 1.3.18：快照可能含已删 app——打标记，codingChat 不得拿它回写 metaCache/appPoolCache。
+          try { value[STALE_APPS] = true } catch {}
         }
         return value
       })
@@ -1340,6 +1347,8 @@ async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs, deadlineAt 
       ? { ok: true, meta: all.metas[0], metas: all.metas }
       : { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个", reason: "no_apps" }
     : all
+  // 1.3.18：旧快照标记随结果透传，codingChat 据此跳过 metaCache 回写。
+  if (fetched.ok && all[STALE_APPS]) fetched[STALE_APPS] = true
   // 1.3.7：按结构化 reason 触发建 app（中文子串只作旧形状兜底）——文案改动不再静默断掉新账号自动建 app。
   if (!fetched.ok && (fetched.reason === "no_apps" || str(fetched.error).includes("没有 VibeX 项目"))) {
     // 1.3.8：复用按需建 app 的单飞锁——新账号 GUI 并发探测多个 free-* 模型时，各调用 metaCache 均 miss
@@ -1361,6 +1370,7 @@ async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs, deadlineAt 
           ? { ok: true, meta: all.metas[0], metas: all.metas }
           : { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个", reason: "no_apps" }
         : all
+      if (fetched.ok && all[STALE_APPS]) fetched[STALE_APPS] = true
     }
   }
   return fetched
@@ -1464,8 +1474,11 @@ export async function codingChat({
       const fetched = await resolveAppMeta({ token, fetchImpl, signal, timeoutMs: metaTimeout(), deadlineAt: startedAt + budgetMs })
       if (!fetched.ok) return { ok: false, error: fetched.error, reason: fetched.reason || "meta" }
       appMeta = fetched.meta
-      metaCache.set(key, { meta: appMeta, at: Date.now() })
-      capMap(metaCache)
+      // 1.3.18：作废窗口内的旧快照不得回写 metaCache（5min TTL 会让已删 app 长期复活）。
+      if (!fetched[STALE_APPS]) {
+        metaCache.set(key, { meta: appMeta, at: Date.now() })
+        capMap(metaCache)
+      }
     }
   }
   const { prompt, truncatedChars } = flattenMessagesWithMeta(messages)
@@ -1476,6 +1489,8 @@ export async function codingChat({
   // 1.3.3：这里原来只在 APP_DELETING 分支里 capMap 一次，过期条目永久留在共享 Map 里
   // （键数 = 账号数，长跑进程只增不减）。命中即判过期并顺手删掉。
   let metas = null
+  // 1.3.18：池快照是否来自作废窗口内的旧 GET——建 app 回落 upstreamBase 时据此决定是否回写共享池。
+  let upstreamStale = false
   if (poolHit) {
     if (Date.now() - poolHit.at < APP_POOL_TTL_MS) metas = poolHit.metas.slice()
     else appPoolCache.delete(key)
@@ -1486,11 +1501,15 @@ export async function codingChat({
     // 1.3.7：池拉取的鉴权拒绝直接透传——旧版吞成空 metas 拿缓存 meta 先跑一轮才暴露 auth，自愈延迟。
     if (!listed.ok && listed.reason === "auth") return { ok: false, error: listed.error, reason: "auth" }
     metas = listed.ok ? listed.metas.slice() : []
+    upstreamStale = Boolean(listed[STALE_APPS])
     // ③：失败回落短 TTL（30s），不让一次拉取失败把并发池锁死整整 60s。
     // 1.3.8：缓存存副本——下面 metas.unshift(appMeta) 会原地改数组，旧版把 metaCache 的旧 app
     // （可落后上游 5 分钟、已删/已停）注入共享池，TTL 内被并发请求当「上游在列」候选选中。
-    appPoolCache.set(key, { metas: metas.slice(), at: listed.ok ? Date.now() : Date.now() - APP_POOL_TTL_MS + 30_000 })
-    capMap(appPoolCache)
+    // 1.3.18：作废窗口内的旧快照不得回写共享池（60s TTL 内并发请求会再次选中已删 app）。
+    if (!upstreamStale) {
+      appPoolCache.set(key, { metas: metas.slice(), at: listed.ok ? Date.now() : Date.now() - APP_POOL_TTL_MS + 30_000 })
+      capMap(appPoolCache)
+    }
   }
   // 1.3.9：建 app 竞速回落用的「上游纯净列表」必须在 unshift 本地 appMeta 之前快照——否则竞速期间
   // 池缓存过期时 base 回含 unshift 旧 app 的 metas 并以全新 60s TTL 写回，把已删/已停的 metaCache
@@ -1508,12 +1527,16 @@ export async function codingChat({
     const createdMeta = await raceBudget(createPooledApp({ token, fetchImpl, key }), remaining())
     if (createdMeta) {
       const hit = appPoolCache.get(key)
+      const hitFresh = Boolean(hit && Date.now() - hit.at < APP_POOL_TTL_MS)
       // 1.3.9：缓存过期回落 upstreamBase（unshift 前的上游副本）而非含旧 app 的 metas；写回存 slice。
-      const base = hit && Date.now() - hit.at < APP_POOL_TTL_MS ? hit.metas.slice() : upstreamBase.slice()
+      const base = hitFresh ? hit.metas.slice() : upstreamBase.slice()
       if (!base.some((m) => str(m.app_id) === str(createdMeta.app_id))) base.push(createdMeta)
       metas = base
-      appPoolCache.set(key, { metas: metas.slice(), at: Date.now() })
-      capMap(appPoolCache)
+      // 1.3.18：upstreamBase 来自作废窗口内的旧快照且无新鲜池命中时，不得回写共享池（本轮仍可用）。
+      if (hitFresh || !upstreamStale) {
+        appPoolCache.set(key, { metas: metas.slice(), at: Date.now() })
+        capMap(appPoolCache)
+      }
       picked = metas.filter((m) => str(m.host_ip)).find(ready)
     }
   }
@@ -1611,8 +1634,10 @@ export async function codingChat({
         } else {
           heldGateKey = gateKey
           appMeta = fresh.meta
-          metaCache.set(key, { meta: appMeta, at: Date.now() })
-          capMap(metaCache)
+          if (!fresh[STALE_APPS]) {
+            metaCache.set(key, { meta: appMeta, at: Date.now() })
+            capMap(metaCache)
+          }
           result = await runCodingPrompt({
             token,
             meta: appMeta,
