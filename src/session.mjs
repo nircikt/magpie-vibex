@@ -1,5 +1,5 @@
 import { chmodSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
-import { basename, dirname, join } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 
 import { invalidateJsonCache, readJsonCached } from "./json-cache.mjs"
 import { storePath } from "./store.mjs"
@@ -24,7 +24,10 @@ export function sessionPath(directory, fingerprint) {
 
 function sameStorePath(path, directory) {
   try {
-    return basename(path) === basename(storePath(directory))
+    // 1.3.3：只比 basename 会漏 —— VIBEX_SESSION_FILE 指向**另一个目录**里的同名 plugin-auth.json 时
+    // 判定为「不是账号库」，会话就被改名写到那个目录去（凭据落进别人的目录，ACL 由那边决定）。
+    // 先比解析后的绝对路径，退一步再比基名（storePath 可能因目录不存在而无法解析）。
+    return resolve(path) === resolve(storePath(directory)) || basename(path) === basename(storePath(directory))
   } catch {
     return false
   }

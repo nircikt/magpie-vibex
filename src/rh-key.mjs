@@ -67,6 +67,22 @@ export async function apiKeyStatus(token, { fetchImpl, signal, timeoutMs = 15_00
   }
 }
 
+/**
+ * 1.3.3：把「令牌被拒」如实标成 reason:"auth"。旧写法只回 {ok:false,error}，
+ * 包装层的「鉴权失败 → 自动续期 → 重跑一次」永远不触发（412 轮换后用户只能手动重登）。
+ */
+function authTagged(result, json, error) {
+  const code = Number(json?.code)
+  const rejected =
+    code === 401 || code === 403 || code === 412 || result?.status === 401 || result?.status === 403
+  return {
+    ok: false,
+    error,
+    status: result?.status,
+    ...(rejected ? { reason: "auth", authRejected: true } : {})
+  }
+}
+
 /** 非破坏：首次创建个人 API Key；已存在返回 {ok:false, exists:true}，不会动现有 key */
 export async function createConsumerKey(token, { fetchImpl, signal, timeoutMs = 20_000 } = {}) {
   if (!token) return { ok: false, error: "未登录" }
@@ -84,7 +100,7 @@ export async function createConsumerKey(token, { fetchImpl, signal, timeoutMs = 
   const key = typeof json.data === "string" ? json.data.trim() : str(json.data?.apiKey)
   if (Number(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "create" }
   if (Number(json.code) === 301) return { ok: false, exists: true, error: "个人 API Key 已存在（接口只返回掩码）；要拿完整 key 需重置（action=reset，旧 key 会失效）" }
-  return { ok: false, error: str(json.msg) || "创建 API Key 失败", status: result.status }
+  return authTagged(result, json, str(json.msg) || "创建 API Key 失败")
 }
 
 /** 破坏性：重置个人 API Key，旧 key 立即失效。必须由用户显式确认。 */
@@ -100,7 +116,10 @@ export async function resetOpenapiKey(token, { fetchImpl, signal, timeoutMs = 20
   const json = result.json ?? {}
   const key = typeof json.data === "string" ? json.data.trim() : str(json.data?.apiKey)
   if (Number(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "reset" }
-  return { ok: false, error: str(json.msg) || "重置 API Key 失败", status: result.status }
+  // 重置是破坏性写操作：这里只标 reason:"auth"（让上层提示重新登录），**不**标 authRejected ——
+  // 自动重跑会在用户拿到 key 之后再轮换一次，把刚给出的 key 当场作废。
+  const tagged = authTagged(result, json, str(json.msg) || "重置 API Key 失败")
+  return { ...tagged, authRejected: undefined }
 }
 
 /**

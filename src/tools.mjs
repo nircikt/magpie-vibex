@@ -49,9 +49,10 @@ function trimmed(item) {
     subcategory: str(item.gallery_subcategory),
     industry: str(item.gallery_industry),
     showcase: str(item.showcase_group) || undefined,
-    score: num(item.recommend_score),
-    pv: num(item.pv),
-    favorites: num(item.favorite_users),
+    // 1.3.3：未报的数字用 optNum 省略（num 会填 0 —— 0 分会显示成「踩」，0 次浏览会被当成「没人用」）
+    score: optNum(item.recommend_score),
+    pv: optNum(item.pv),
+    favorites: optNum(item.favorite_users),
     author: str(item.author),
     authorBadge: str(item.author_badge_key) || undefined,
     remixable: item.remixable === true,
@@ -62,7 +63,9 @@ function trimmed(item) {
 
 // 调用方自己的 signal 与共享 promise 竞速：取消只影响本调用方，不连带共享 fetch。
 function raceSignal(promise, signal, onAbort) {
-  if (!signal) return promise
+  // 1.3.3：ctx 里的取消句柄不一定是真 AbortSignal（框架包装/假对象，只有 aborted 字段）。
+  // 没有事件接口就当「不可取消」，别在 addEventListener 上抛掉整次工具调用。
+  if (!signal || typeof signal.addEventListener !== "function") return promise
   if (signal.aborted) return Promise.resolve(onAbort())
   return new Promise((resolve, reject) => {
     const handleAbort = () => resolve(onAbort())
@@ -212,6 +215,14 @@ function ambiguousOf(result) {
   return reason === "timeout" || reason === "network" || reason === "aborted"
 }
 
+// 1.3.3：结果未知时统一附带的标记。旧版只在 generate submit 上带，其余写操作（评论、建项目、
+// 删项目）结果未知时模型会当成普通失败重试 —— 重复发表/重复建项目/白扣额度。
+function ambiguousFields(result) {
+  return ambiguousOf(result)
+    ? { ambiguous: true, hint: "提交结果未知，先核对再重试（上游可能已经执行并扣费）" }
+    : {}
+}
+
 // 1.3.2：appId 形状校验。encodeURIComponent("..") 仍是 ".."，URL 规范化会把
 // /vc/api/apps/.. 改写成 /vc/api/ —— 请求实际打到另一个端点（实测 appId=".." 时 DELETE 落到 /vc/api/）。
 // 上游真实 id 形如 app-601b8d00affc4c0487e401c2cc372802，这里只放行该字符集。
@@ -288,11 +299,19 @@ async function toolAccount(ctx, args = {}) {
   // 包装层的 isAuthFailure 认不出来 → 令牌被轮换后 account 只会说「未登录，去浏览器导入」，
   // 明明服务端续期可用（1.3.0）却永远不触发。
   if (!wallet.ok && wallet.reason === "auth") return { ...fail({ ...wallet, reason: "auth" }), expired: true }
+  // 1.3.3：其余子请求（5xx/超时/形状漂移）不能静默变成 null 还报 ok:true ——
+  // 用户会看到「余额 null」并以为账号余额为零，排障时也看不出是上游挂了。
+  const errors = []
+  if (!wallet.ok) errors.push(`钱包：${str(wallet.error)}`)
+  if (!lite.ok) errors.push(`Lite 额度：${str(lite.error)}`)
+  if (!capability.ok) errors.push(`能力清单：${str(capability.error)}`)
+  if (!coding.ok) errors.push(`编码用量：${str(coding.error)}`)
   const walletData = wallet.ok ? wallet.data ?? {} : null
   const liteData = lite.ok ? lite.data ?? {} : null
   const codingData = coding.ok ? coding.data ?? {} : null
   out.site = {
     loggedIn: true,
+    ...(errors.length > 0 ? { degraded: true, errors, hint: "部分站点数据不可用（null 表示没取到，不是 0）" } : {}),
     capabilities: capability.ok ? capability.data : null,
     // 厂商未报的数字字段一律省略（optNum），绝不填 0：新版计费账号不回 point_balance 等旧字段
     wallet: walletData
@@ -549,7 +568,8 @@ async function toolAppCreate(ctx, args = {}) {
     const extra = /FREE_PROJECT_LIMIT_REACHED/u.test(str(result.error))
       ? { hint: "免费档项目数到顶了：先删/发布一个旧项目，或升级会员。" }
       : undefined
-    return { ...fail(result), ...(extra ?? {}) }
+    // 1.3.3：结果未知（超时/断网）可能已经建好了项目，必须让模型先核对再重试
+    return { ...fail(result), ...(extra ?? {}), ...ambiguousFields(result) }
   }
   const app = result.data?.app ?? result.data ?? {}
   return {
@@ -573,7 +593,9 @@ async function toolAppAction(ctx, args = {}) {
   if (action === "delete") {
     if (args.confirm !== true) return { ok: false, error: "删除项目不可撤销：确认请传 confirm: true" }
     const result = await client.deleteApp(appId)
-    return result.ok ? { ok: true, action, appId } : fail(result)
+    // 1.3.3：删除结果未知时标 ambiguous —— 否则模型会重试删除，第二次命中「项目不存在」被当成新错误
+    if (!result.ok) return { ...fail(result), ...ambiguousFields(result) }
+    return { ok: true, action, appId }
   }
   if (action === "llm-provider") {
     const providerId = str(args.llmProviderId || args.providerId)
@@ -612,8 +634,14 @@ async function toolAppDetail(ctx, args = {}) {
     client.checkpoints(appId)
   ])
   if (!detail.ok) return fail(detail)
+  // 1.3.3：capabilities/checkpoints 挂了不能静默变成 null/[]（旧版让「项目详情」看起来正常，
+  // 只是功能/检查点「没有」，模型据此误判项目状态）。
+  const errors = []
+  if (!capability.ok) errors.push(`capabilities：${str(capability.error)}`)
+  if (!checkpoints.ok) errors.push(`checkpoints：${str(checkpoints.error)}`)
   return {
     ok: true,
+    ...(errors.length > 0 ? { degraded: true, errors, hint: "部分子资源不可用，下面为能取到的部分" } : {}),
     app: appBrief(detail.data ?? {}),
     capabilities: capability.ok ? capability.data : null,
     checkpoints: checkpoints.ok
@@ -634,6 +662,13 @@ async function toolAppSource(ctx, args = {}) {
   if (!appId) return { ok: false, error: "缺少 appId" }
   { const bad = badAppId(appId); if (bad) return bad }
   const path = str(args.path).trim()
+  // 1.3.3：path 会拼进上游 URL，形状不校验就会被路径遍历（../..）带出项目根目录。
+  if (path) {
+    if (path.length > 300) return { ok: false, error: `path 过长（${path.length} 字符，上限 300）` }
+    if (path.split(/[\\/]/u).some((segment) => segment === "..")) {
+      return { ok: false, error: "path 不能包含 ..（只接受项目内相对路径）" }
+    }
+  }
   if (!path) {
     const tree = await client.sourceTree(appId)
     if (!tree.ok) return fail(tree)
@@ -676,6 +711,11 @@ async function toolPublish(ctx, args = {}) {
   const { client, credential, error } = clientFor(ctx, args)
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
+  // 1.3.3：publish 是唯一没做 appId 形状校验的 app 类工具 —— ".." 会让 URL 规范化改写端点。
+  if (appId) {
+    const bad = badAppId(appId)
+    if (bad) return bad
+  }
   const startedAt = Date.now()
   const budgetMs = num(ctx.budgetMs, TOOL_BUDGET_MS) || TOOL_BUDGET_MS
   const remaining = () => budgetMs - (Date.now() - startedAt)
@@ -829,8 +869,18 @@ async function toolActivities(ctx, args = {}) {
         .slice(0, Math.min(Math.max(num(args.limit, 20) || 20, 1), 60))
         .map(trimmed)
     : []
+  // 1.3.3：公告接口鉴权失败（reason:"auth"）必须如实上报 —— 旧写法把它塞进字段里仍然 ok:true，
+  // 包装层的「鉴权失败 → 续期 → 重跑」永不触发，用户拿到一张空表还以为账号就这么空。
+  if (!active.ok && active.reason === "auth") return fail(active)
+  const errors = []
+  if (!active.ok) errors.push(`公告：${str(active.error)}`)
+  if (!surface.ok) errors.push(`横幅/feed：${str(surface.error)}`)
+  if (!loaded.ok) errors.push(`作品流：${str(loaded.error)}`)
   return {
     ok: true,
+    ...(errors.length > 0
+      ? { degraded: true, errors, hint: "部分内容源不可用，下面为能取到的部分（重试或核对网络）" }
+      : {}),
     announcement: active.ok ? shapeAnnouncement(active.data?.announcement) : { error: active.error },
     feed: surface.ok && Array.isArray(surface.data?.feed) ? surface.data.feed.map(shapeAnnouncement) : [],
     banner: surface.ok ? shapeAnnouncement(surface.data?.banner) : null,
@@ -861,7 +911,17 @@ async function toolFavorites(ctx, args = {}) {
   const result = await client.favorites()
   if (!result.ok) return fail(result)
   const items = Array.isArray(result.data?.items) ? result.data.items : []
-  return { ok: true, total: items.length, items: items.slice(0, 50).map(trimmed) }
+  // 1.3.3：固定切成前 50 条会让「我收藏的第 51 个」永久不可见且无从翻页，补 limit/offset。
+  const limit = Math.min(Math.max(num(args.limit, 50) || 50, 1), 200)
+  const offset = Math.max(num(args.offset, 0) || 0, 0)
+  return {
+    ok: true,
+    total: items.length,
+    offset,
+    limit,
+    hasMore: offset + limit < items.length,
+    items: items.slice(offset, offset + limit).map(trimmed)
+  }
 }
 
 async function toolComments(ctx, args = {}) {
@@ -886,7 +946,8 @@ async function toolComments(ctx, args = {}) {
       }
     }
     const posted = await client.postComment(appId, content)
-    if (!posted.ok) return fail(posted)
+    // 1.3.3：评论不可撤回也无从去重，结果未知时必须标 ambiguous，否则模型会重发第二条
+    if (!posted.ok) return { ...fail(posted), ...ambiguousFields(posted) }
     return { ok: true, action, appId, data: posted.data }
   }
   if (action !== "list") return { ok: false, error: `不支持的 action: ${action}（list | post）` }
@@ -954,6 +1015,13 @@ function openApiBizError(json) {
 }
 
 async function toolGenerate(ctx, args = {}) {
+  // 1.3.3：action 白名单放在取凭据之前。旧写法只特判 query，任何拼错/不支持的 action
+  // （qurey / poll / cancel）都会落进下面的 submit 分支 —— 也就是「真提交一个付费任务」。
+  // 先校验参数还有个好处：缺 key 时不会用「缺少 API Key」盖掉「action 写错了」。
+  const action = str(args.action || "submit").toLowerCase()
+  if (action !== "submit" && action !== "query") {
+    return { ok: false, error: `不支持的 action: ${action}（只接受 submit | query）` }
+  }
   const credential = currentCredential(ctx?.directory, str(args.account_key).trim() || undefined)
   if (!credential?.apiKey) {
     return {
@@ -962,7 +1030,6 @@ async function toolGenerate(ctx, args = {}) {
       hint: "先跑 api_key 工具 action=create 自动创建个人 key；或到 https://www.runninghub.cn/user-center/api-key 复制企业级-共享 key 后重新登录 VibeX。"
     }
   }
-  const action = str(args.action || "submit").toLowerCase()
   const headers = { Authorization: `Bearer ${credential.apiKey}`, "content-type": "application/json" }
   if (action === "query") {
     const taskId = str(args.taskId || args.task_id).trim()
@@ -1376,7 +1443,18 @@ export function buildTools(ctx = {}) {
         // P2：刷新本身也吃总预算——按剩余时间收紧验真超时，避免「刷新 30s + 重跑 30s」超宿主 55s 硬限。
         const beforeRefresh = budgetMs - (Date.now() - startedAt)
         const refreshTimeout = Math.max(3_000, Math.min(15_000, beforeRefresh - 5_000))
-        const refreshed = await doRefresh({ ...merged, accountKey, timeoutMs: refreshTimeout })
+        // 1.3.3：刷新与重跑同样要接住异常 —— 原来只有第一次 execute 包在 try/catch 里，
+        // 刷新抛错或第二次 execute 抛 TypeError 会直接逃到宿主，模型只看到「工具崩了」。
+        let refreshed
+        try {
+          refreshed = await doRefresh({ ...merged, accountKey, timeoutMs: refreshTimeout })
+        } catch (error) {
+          return {
+            ...result,
+            refreshError: str(error?.message, String(error)).slice(0, 200),
+            hint: [str(result.hint), "刷新登录态时出错，未重跑；请先在浏览器重新登录 RunningHub。"].filter(Boolean).join(" ")
+          }
+        }
         if (!refreshed?.ok) return result
         // 预算钳制：刷新耗掉的时间算进总预算，剩余不够一次有意义的请求（5s）就不再重跑
         const remaining = budgetMs - (Date.now() - startedAt)
@@ -1390,7 +1468,16 @@ export function buildTools(ctx = {}) {
           }
         }
         // P2：重跑按剩余预算收紧（预算感知工具如 publish 据此钳制各轮超时），不再用满默认 30–40s。
-        const second = await definition.execute({ ...merged, budgetMs: remaining }, args)
+        let second
+        try {
+          second = await definition.execute({ ...merged, budgetMs: remaining }, args)
+        } catch (error) {
+          return {
+            ...result,
+            reason: "internal",
+            error: `刷新登录态后重跑时工具内部错误：${str(error?.message, String(error)).slice(0, 300)}（上游结构可能与预期不符；换参数或稍后重试）`
+          }
+        }
         if (second?.ok === false) {
           return {
             ...second,

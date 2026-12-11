@@ -9,7 +9,15 @@ import { decodeJwt, vibexHeaders } from "./auth.mjs"
 import { describeError, num, numMs, request, str } from "./http.mjs"
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
+// 1.3.3：额度耗尽的分类只写一份 —— 同一条件有两种帧形态（error 帧 / result.is_error 帧），
+// 分开判会让其中一条落到 502，宿主把它当「模型坏了」反复指数重试。
+const QUOTA_WORDS = /FREE_LLM|QUOTA|TOKEN_LIMIT|BUDGET|额度|余额|用量已达上限|配额/iu
+function quotaClassify(text, fallbackReason = "server") {
+  const body = str(text)
+  if (!QUOTA_WORDS.test(body)) return { reason: fallbackReason }
+  // 把额度文案拼进 error，让网关 429 体命中 creditWords+brokeWords（failCredit 立即透传，不指数重试）
+  return { reason: "quota", hint: FREE_QUOTA_HINT, error: `${body} · ${FREE_QUOTA_HINT}` }
+}
 const WS_BASE = `${WEB_ORIGIN.replace(/^http/u, "ws")}/app-ws`
 const CWD = "/workspace/app"
 const PING_INTERVAL_MS = 20_000
@@ -68,7 +76,10 @@ export async function fetchAppMetas({ token, fetchImpl, signal } = {}) {
     (entry) => entry && typeof entry === "object" && !/delet|not_created/iu.test(str(entry.status_cached || entry.status))
   )
   if (apps.length > 0 && usable.length === 0) {
-    return { ok: false, error: "VibeX 项目容器都在部署中（not_created），稍后重试" }
+    // 1.3.3：这是**瞬时**状态（新建项目后几分钟内必然全部 not_created/deleting），
+    // 必须带瞬时的 reason 语义。旧写法不带 reason → codingChat 回落 "meta" → llm 侧没有 meta 分支
+    // → 落到 502「该模型坏了」，宿主计入失败率并把它搁置，用户看到红 ✗ 且短时间内不再尝试。
+    return { ok: false, error: "VibeX 项目容器都在部署中（not_created），稍后重试", reason: "busy" }
   }
   const metas = usable
     .map((app) => ({
@@ -203,7 +214,18 @@ export function flattenMessages(messages) {
   const list = Array.isArray(messages) ? messages : []
   const systems = []
   const turns = []
-  for (const message of list) {
+  // 1.3.3：先记住「原始最后一条 user 消息」的位置。旧写法只看过滤后 turns 里的最后一条 user，
+  // 一旦那条被跳过（空文本 / harness 注入），会**静默回退到上一轮的问题** —— 模型答非所问且毫无提示。
+  let lastUserRaw = -1
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    if (str(list[index]?.role) === "user") {
+      lastUserRaw = index
+      break
+    }
+  }
+  let lastUser = -1
+  for (let index = 0; index < list.length; index += 1) {
+    const message = list[index]
     const role = str(message?.role)
     const text = contentText(message?.content).trim()
     if (!text) continue
@@ -212,15 +234,10 @@ export function flattenMessages(messages) {
     else if (role === "user") {
       if (isHarnessInjection(text)) continue // 注入消息既不进历史也不当本轮问题
       turns.push({ role: "user", text })
+      // 只有原始最后一条 user 真的进来了，才算「本轮问题」；否则宁可不猜。
+      if (index === lastUserRaw) lastUser = turns.length - 1
     }
     // tool / function 等角色没有可拍平的文本语义，跳过。
-  }
-  let lastUser = -1
-  for (let index = turns.length - 1; index >= 0; index -= 1) {
-    if (turns[index].role === "user") {
-      lastUser = index
-      break
-    }
   }
   if (systems.length === 0 && turns.length === 0) return ""
   const systemPart = systems.length > 0 ? `系统要求：\n${systems.join("\n")}` : ""
@@ -462,6 +479,9 @@ async function runOnce({
     const busyCapMs = numMs(busyWaitMs, BUSY_WAIT_CAP_MS)
     let idleTimer = null
     let firstByteTimer = null
+    // 1.3.3：cancel 的 400ms 收尾定时器也要留在 cleanup 能清的槽里（原来是个匿名闭包变量，
+    // 成功收口后仍会到点再调一次 finish，只靠 settled 兜住）。
+    let cancelTimer = null
 
     const onAbort = () => cancelOut("已取消", "aborted")
 
@@ -485,6 +505,10 @@ async function runOnce({
       if (firstByteTimer) {
         clearTimeout(firstByteTimer)
         firstByteTimer = null
+      }
+      if (cancelTimer) {
+        clearTimeout(cancelTimer)
+        cancelTimer = null
       }
       if (!keepOpen && pingTimer) {
         clearInterval(pingTimer)
@@ -552,8 +576,12 @@ async function runOnce({
       send({ type: "cancel" })
       // 留 400ms 让服务端真正处理 cancel 再关连接：立刻 close 会让上一轮继续跑，
       // 下一条请求撞 app 回合锁（SOURCE_TURN_RUNNING）。期间服务端的 cancel 回应只作日志，不作结果。
-      const t = setTimeout(() => finish(cancelPending), 400)
-      if (t.unref) t.unref()
+      if (cancelTimer) clearTimeout(cancelTimer)
+      cancelTimer = setTimeout(() => {
+        cancelTimer = null
+        finish(cancelPending)
+      }, 400)
+      if (cancelTimer.unref) cancelTimer.unref()
     }
 
     // 上游错误一到达就通知上层（llm 的 role 宽限帧据此立即取消——N3：错误先于宽限 → 真实状态码，
@@ -628,7 +656,13 @@ async function runOnce({
       if (settled || cancelling) return
       if (!busySince) busySince = Date.now()
       if (Date.now() - busySince > busyCapMs) {
-        finish({ ok: false, error: "上一轮对话仍在进行中（app 回合锁等待超过 30 秒）", reason: "busy", hint: FREE_QUOTA_HINT })
+        // 1.3.3：秒数按真实阈值拼（busyWaitMs 可被调用方改），并且不再挂额度 hint——
+        // 「忙」被贴成「额度用完」会把用户引到完全错误的动作上。
+        finish({
+          ok: false,
+          error: `上一轮对话仍在进行中（app 回合锁等待超过 ${Math.round(busyCapMs / 1000)} 秒）`,
+          reason: "busy"
+        })
         return
       }
       busyWaiting = true
@@ -716,12 +750,18 @@ async function runOnce({
             enterBusy()
             return
           }
-          finish({ ok: false, error: errText, reason: "result" })
+          // 1.3.3：result 帧的额度耗尽与 error 帧同源，走同一套分类（否则永久性失败被判成 502 反复重试）
+          finish({ ok: false, error: errText, ...quotaClassify(errText, "result") })
           return
         }
         finish({
           ok: true,
-          text: (sawDelta ? turnText : assistantText || lastAssistantText).trim(),
+          // 1.3.3：
+          // ① 不再 trim()——消费方（llm.mjs:912）靠「finalText 是 pushedBuffer 的前缀」判断还差多少，
+          //    delta 原样透传（可能带尾随换行/空格），这里一 trim 前缀关系就断，整段答案被重发一遍。
+          // ② 兜底链补上 event.result：本轮没有任何 delta 通过过滤器、也没有 assistant 帧时，
+          //    上游其实已经生成并计费，旧写法回空串 → 上游 502 empty_content。
+          text: sawDelta ? turnText : assistantText || lastAssistantText || str(event.result),
           usage: event.usage ?? null,
           sessionId: str(event.session_id),
           costUsd: num(event.total_cost_usd),
@@ -733,9 +773,16 @@ async function runOnce({
     function handleFrame(frame) {
       if (settled) return
       const type = str(frame?.type)
+      // 1.3.3：除 ping/pong 外的任何上游帧都是「还活着」的证据。旧版只在真实 text delta 上续期，
+      // 编码智能体在跑构建/读写文件时能安静超过 60s，健康的一轮就被空闲看门狗掐掉了。
+      if (type !== "ping" && type !== "pong") armIdle()
       if (type === "ready") {
+        // 1.3.3：ready 必须幂等。服务端重发 ready（重连回放 init_root 回包）时旧写法会再发一次
+        // new_session —— 正在生成的回合被服务端重置，答非所问；顺带覆盖 settleTimer 泄漏一个定时器。
+        if (sessionRequested) return
         sessionRequested = true
         send({ type: "new_session" })
+        if (settleTimer) clearTimeout(settleTimer)
         settleTimer = setTimeout(sendPrompt, SESSION_SETTLE_MS)
         if (settleTimer.unref) settleTimer.unref()
         return
@@ -754,12 +801,13 @@ async function runOnce({
           enterBusy()
           return
         }
-        const isQuota = /FREE_LLM|QUOTA|TOKEN_LIMIT|BUDGET/iu.test(message) || /FREE_LLM|QUOTA|TOKEN_LIMIT|BUDGET/iu.test(code)
-        const value = { ok: false, error: code && code !== message ? `${message} (${code})` : message, reason: isQuota ? "quota" : "server" }
-        if (isQuota) {
-          value.hint = FREE_QUOTA_HINT
-          // 把额度文案拼进 error，让网关 429 体命中 creditWords+brokeWords（failCredit 立即透传，不指数重试）
-          value.error = `${value.error} · ${FREE_QUOTA_HINT}`
+        // 1.3.3：分类与 result 帧共用（quotaClassify），中文额度文案也认。
+        const value = { ok: false, error: code && code !== message ? `${message} (${code})` : message }
+        const cls = quotaClassify(`${message} ${code}`, "server")
+        value.reason = cls.reason
+        if (cls.reason === "quota") {
+          value.hint = cls.hint
+          value.error = `${value.error} · ${cls.hint}`
         }
         finish(value)
         return
@@ -864,7 +912,7 @@ async function runOnce({
  */
 // M8：免费通道同账号串行闸门（app 回合锁是 1/app，插件侧再抢并发只会撞 SOURCE_TURN_RUNNING）。
 // 排队超时 → 503+kept（reason busy），由调用方如实返回；闸门挂 globalThis，网关/GUI 双份加载共享。
-async function acquireFreeGate(gateKey, waitMs) {
+async function acquireFreeGate(gateKey, waitMs, signal) {
   let gate = freeGates.get(gateKey)
   if (!gate) {
     gate = { active: false, queue: [] }
@@ -874,14 +922,27 @@ async function acquireFreeGate(gateKey, waitMs) {
     gate.active = true
     return true
   }
+  // 1.3.3：排队要能被取消 —— 否则 abort 之后请求还在队列里干等（最多 waitMs），
+  // 轮到自己时还会替一个已取消的请求真发 prompt。取消 = 出队 + 放弃（不把闸门转给下一位）。
+  if (signal?.aborted) return false
   return await new Promise((resolve) => {
     const waiter = { resolve }
     waiter.timer = setTimeout(() => {
       const index = gate.queue.indexOf(waiter)
       if (index >= 0) gate.queue.splice(index, 1)
+      signal?.removeEventListener?.("abort", waiter.onAbort)
       resolve(false)
     }, waitMs)
     if (waiter.timer.unref) waiter.timer.unref()
+    if (typeof signal?.addEventListener === "function") {
+      waiter.onAbort = () => {
+        const index = gate.queue.indexOf(waiter)
+        if (index >= 0) gate.queue.splice(index, 1)
+        clearTimeout(waiter.timer)
+        resolve(false)
+      }
+      signal.addEventListener("abort", waiter.onAbort, { once: true })
+    }
     gate.queue.push(waiter)
   })
 }
@@ -966,12 +1027,19 @@ export async function codingChat({
   // 并行池：GUI/网关会同时探测多个模型，而 app 回合锁是 1 app = 1 轮。
   // 取「当前没有在跑的 app」；全忙且池未满就按需建一个（首次慢，之后常驻复用）。
   const poolHit = appPoolCache.get(key)
-  let metas = poolHit && Date.now() - poolHit.at < APP_POOL_TTL_MS ? poolHit.metas.slice() : null
+  // 1.3.3：这里原来只在 APP_DELETING 分支里 capMap 一次，过期条目永久留在共享 Map 里
+  // （键数 = 账号数，长跑进程只增不减）。命中即判过期并顺手删掉。
+  let metas = null
+  if (poolHit) {
+    if (Date.now() - poolHit.at < APP_POOL_TTL_MS) metas = poolHit.metas.slice()
+    else appPoolCache.delete(key)
+  }
   if (!metas) {
     const listed = await fetchAppMetas({ token, fetchImpl, signal })
     metas = listed.ok ? listed.metas.slice() : []
     // ③：失败回落短 TTL（30s），不让一次拉取失败把并发池锁死整整 60s。
     appPoolCache.set(key, { metas, at: listed.ok ? Date.now() : Date.now() - APP_POOL_TTL_MS + 30_000 })
+    capMap(appPoolCache)
   }
   if (!metas.some((m) => str(m.app_id) === str(appMeta.app_id))) metas.unshift(appMeta)
   const idle = (m) => !freeGates.get(`${str(m.app_id)}:${key}`)?.active
@@ -986,6 +1054,7 @@ export async function codingChat({
       if (!base.some((m) => str(m.app_id) === str(createdMeta.app_id))) base.push(createdMeta)
       metas = base
       appPoolCache.set(key, { metas, at: Date.now() })
+      capMap(appPoolCache)
       picked = metas.find(ready)
     }
   }
@@ -1000,9 +1069,14 @@ export async function codingChat({
   // heldGateKey 只释放自己真正持有的闸门（APP_DELETING 换 app 时先释放旧闸再抢新闸）。
   let gateKey = `${str(appMeta.app_id)}:${key}`
   let heldGateKey = null
-  const acquired = await acquireFreeGate(gateKey, numMs(gateWaitMs, 120_000))
+  // 1.3.3：排队期间客户端可能已经取消（流式取消很常见）。不接取消 = 请求白挂到闸门 120s 到期，
+  // 更糟的是闸门轮到自己后还会替一个已取消的请求发 prompt（白扣额度）。
+  if (signal?.aborted) return { ok: false, error: "已取消", reason: "aborted" }
+  const acquired = await acquireFreeGate(gateKey, numMs(gateWaitMs, 120_000), signal)
   if (!acquired) {
-    return { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
+    return signal?.aborted
+      ? { ok: false, error: "已取消", reason: "aborted" }
+      : { ok: false, error: "免费通道排队超时（免费模型同一项目串行执行），请稍后重试", reason: "busy" }
   }
   heldGateKey = gateKey
   try {
@@ -1012,6 +1086,9 @@ export async function codingChat({
       text: prompt,
       providerId,
       signal,
+      // 1.3.3：连接池在过去是死代码——只有测试传 reuse，生产入口从不传，于是每轮都重新
+      // TLS + init_root + new_session（注释宣称省下的那 3-5 秒从未省下）。
+      reuse: true,
       timeoutMs,
       idleTimeoutMs,
       firstByteMs,
@@ -1025,7 +1102,11 @@ export async function codingChat({
     })
     // 缓存里的 app 已被删除/正在删除（APP_DELETING / APP_NOT_FOUND）：丢缓存重取 app 再试一次。
     // 实测 2026-12-10：旧 app 被删后 metaCache 仍指向它，所有免费模型红 ✗「APP_DELETING」。
-    if (!result.ok && /APP_DELETING|APP_NOT_FOUND/iu.test(str(result.error))) {
+    // 1.3.3：重跑必须证明「本轮还没往客户端吐过字」——否则用户会看到
+    // 「第一段 + 第二段 + 又一遍完整答案」，而且白扣一次免费额度（与 412 重试的守卫一致）。
+    // 注意不能要求「prompt 未发出」：APP_DELETING / MODEL_UNSUPPORTED 恰恰都是 prompt 已发之后才报，
+    // 那时 prompt 根本没被执行（app 已删 / 路由未激活），重跑不会重复计费。
+    if (!result.ok && !result.deltasEmitted && /APP_DELETING|APP_NOT_FOUND/iu.test(str(result.error))) {
       metaCache.delete(key)
       capMap(metaCache)
       // 1.3.2：既要清 metaCache，也要清**并发池候选表**——appPoolCache 里还留着这个已删除的 app，
@@ -1080,7 +1161,15 @@ export async function codingChat({
     }
     // 模型代理路由没激活（VIBEX_CODING_PROXY_MODEL_UNSUPPORTED）：用 llm_test:true 激活再重试。
     // 激活是异步生效的，首次重试可能仍报 unsupported → 退避 3s 再激活+重试，最多 3 轮。
-    for (let attempt = 0; attempt < 3 && !result.ok && /MODEL_UNSUPPORTED/iu.test(str(result.error)) && providerId; attempt += 1) {
+    for (
+      let attempt = 0;
+      attempt < 3 &&
+      !result.ok &&
+      !result.deltasEmitted &&
+      /MODEL_UNSUPPORTED/iu.test(str(result.error)) &&
+      providerId;
+      attempt += 1
+    ) {
       if (attempt > 0) await sleep(3000)
       const act = await switchCodingModel({ token, appId: appMeta.app_id, providerId, llmTest: true, fetchImpl, signal })
       if (!act.ok) break

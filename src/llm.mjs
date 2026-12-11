@@ -909,9 +909,18 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
             // 兜底路径（没有任何 delta）或补齐漏掉的尾巴。
             // turnText 是全回合累计：finalText 已流过的部分绝不整段重发（多文本消息回合重复吐字的根因）。
             if (finalText) sendRole()
-            if (finalText && finalText.startsWith(pushedBuffer)) {
-              if (finalText.length > pushedBuffer.length) push(chunk({ content: finalText.slice(pushedBuffer.length) }))
-            } else if (finalText && !pushedBuffer.endsWith(finalText)) {
+            // 1.3.3：比较前把已推送的缓冲 trim 一次。桥返回的 text 与 delta 之间可能有纯空白差异
+            // （尾随换行/空格），一旦前缀关系断掉，就整段重发一遍答案（用户看到回答重复两次）。
+            const pushed = pushedBuffer
+            const pushedTrim = pushed.trim()
+            if (finalText && finalText.startsWith(pushed)) {
+              if (finalText.length > pushed.length) push(chunk({ content: finalText.slice(pushed.length) }))
+            } else if (finalText && pushedTrim.endsWith(finalText)) {
+              // 已经全部流过了（只差尾随空白）：补上空格再收尾，绝不重发正文
+              if (pushed.length > pushedTrim.length) push(chunk({ content: pushed.slice(pushedTrim.length) }))
+            } else if (finalText && finalText.startsWith(pushedTrim)) {
+              push(chunk({ content: finalText.slice(pushedTrim.length) }))
+            } else if (finalText) {
               push(chunk({ content: finalText }))
             }
             const streamUsage = openAiUsage(result.usage)

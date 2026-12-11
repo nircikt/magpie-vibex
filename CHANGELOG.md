@@ -1,5 +1,43 @@
 # CHANGELOG
 
+## 1.3.3 — 2026-12-11
+
+**第三轮自检版**：从三条独立审计线（宿主契约 / 存储与续期 / WS 桥与工具）重新过一遍 1.3.2 的每条路径，修掉 5 个会把错误状态静默成成功的问题 + 一批竞态与泄漏。160/160 单测绿（新增 `tests/round5-fixes-133.test.mjs` 6 条）+ `scripts/check.mjs` 离线通过。
+
+- **修 P1 `generate` 未知 action 掉进付费提交分支**：旧实现只特判 `action === "query"`，其余（`qurey` / `poll` / `cancel` / 拼错）全部落到 submit —— 也就是**真的提交一个计费任务**。现先做白名单校验，且校验在取凭据之前（缺 key 时不会用「缺少 API Key」盖掉「action 写错了」）。
+- **修 P1 `activities` 吞掉鉴权失败**：公告接口回 `reason:"auth"` 时旧版仍 `ok:true`，把错误塞进字段里 —— 包装层的「鉴权失败 → 续期 → 重跑」永不触发，用户看到一张空表还以为账号就这么空。现鉴权失败整条 `fail()`，其余子请求失败标 `degraded + errors`。
+- **修 P1 `account` / `app_detail` 静默 null**：钱包/Lite/能力/编码用量（或 capabilities/checkpoints）取不到时旧版只把字段置 `null` 仍报 `ok:true`，用户会以为「余额为零 / 这个项目没有功能」，排障也看不出是上游挂了。现标 `degraded + errors`。
+- **修 P1 `api_key` 失败不带 `reason:"auth"`**：令牌被轮换后 `create/reset` 只回「失败」，续期链路走不到。现 `code ∈ {401,403,412}` 或 `status ∈ {401,403}` 标 `reason:"auth"`；`create` 另标 `authRejected`（已存在会回 301，重跑安全），**`reset` 不标** —— 自动重跑会把用户刚拿到的 key 当场再作废一次。
+- **修 P1 写操作结果未知当普通失败**：`ambiguousOf`（超时/断网/取消）原来只用在 `generate submit`，评论/建项目/删项目结果未知时模型会重试 → 重复发表、重复建项目、白扣额度。现统一 `ambiguous + hint`。
+- **修 P1 保活/续期写盘失败谎报**：`/uc/token/refresh` 一旦成功，旧 `refresh_token` 已在服务端轮换作废。旧实现落盘失败就回旧令牌（内存与磁盘「一致」，但两者都已是废凭据，用户被迫重登）。现优先返回**新铸令牌**并在单飞槽里标 `unsaved`。
+- **修 P1 `seedRefreshToken` 擦掉 48h refresh**：patch 无条件写 `refreshToken`，取不到时写空串，浅合并会把已有的 refresh_token 抹掉（下次续期必 412）。现只在有值时才写。
+- **修 P2 续期单飞按 seed 分裂**：同账号并发续期（工具路径 / 保活 / 宿主 refresh）各自一把锁 → 轮换型 refresh_token 被并发烧穿。现作用域已知时按账号合并，作用域未知才回落到 seed。
+- **修 P2 保活定时器不重建**：`startKeepalive` 命中 `globalThis` 槽就复用它，插件 `off`→`on` 后 `fetchImpl` 已换（旧闭包指向已关闭的网关），保活静默失效。现比对 `fetchImpl/intervalMs/aheadMs`，不一致就重建。
+- **修 P2 `isAuthReject` 把 CDN 403 当令牌失效**：第二域名（海外域）遇到 WAF/Cloudflare 的 403 时旧版直接判「凭据被拒」并停止尝试。现 403 只在响应体是 JSON 对象时才算拒绝（401/412 不变）。
+- **修 P2 连接池 `reuse` 在生产从未生效**：`runCodingPrompt` 三处调用都没传 `reuse:true`，`appPoolCache`/连接池是死代码 —— 每次对话都重新建连、重新挑 app。现全部传 `reuse:true`。
+- **修 P2 空闲看门狗被非 delta 帧关掉**：`armIdle` 原来只在 delta 时续期，长工具/编译阶段收到 ready/ping 就停止续期，长时间静默被误杀成超时。现在每帧（除 ping/pong）都续期。
+- **修 P2 `ready` 非幂等**：复用连接重连时服务端可能再发 `ready`，旧版会重复 `new_session`（会话被换掉，上下文丢失）。现幂等并清理 settle 定时器。
+- **修 P2 免费闸门不响应取消**：`acquireFreeGate` 排队期间完全无视 `signal`，宿主 55s 超时后排队者仍占位，后来者继续排队。现 abort 即时出队（清理定时器与监听器），返回 `reason:"aborted"`。
+- **修 P2 重跑守卫过严/过松并存**：`APP_DELETING` / `MODEL_UNSUPPORTED` 重试原来会连跑三遍并重复吐字；收紧成「仅在还没往客户端吐过字时重跑」（promptSent 不再作为条件 —— 这两种错误恰恰都是 prompt 发出后才报）。
+- **修 P2 最终正文被 `trim()` 吃掉空白**：成功帧的 `text` 曾 `.trim()`，代码块首行缩进/末尾换行被破坏（Markdown 渲染错位）。现原样保留，并补 `event.result` 兜底。
+- **修 P2 未识别帧被静默丢弃**：解析失败的帧与二进制帧（`[object Blob]`）原来直接 return，上游改协议时表现为「一直没输出」。现记录并计入诊断。
+- **修 P2 `appPoolCache` 只增不减**：过期条目从不清理（长跑进程里键数只增），且只有 APP_DELETING 分支调 `capMap`。现命中即清过期 + 每次写入 `capMap`。
+- **修 P2 `fetchAppMetas` 全 `not_created` 无 reason**：这是建项目后几分钟内的**瞬时**状态，旧版不带 `reason` → 落到 502「该模型坏了」，宿主计入失败率并搁置模型。现 `reason:"busy"`（网关回 503 + `kept`）。
+- **修 P2 `publish` 不校验 appId**：唯一漏掉 `badAppId()` 的 app 类工具，`appId=".."` 会被 URL 规范化改写端点。
+- **修 P3 `app_source` 路径遍历**：`path` 直接拼进上游 URL，`../..` 可越出项目根。现拒绝含 `..` 段与超长路径。
+- **修 P3 `raceSignal` 遇假 signal 抛错**：宿主 ctx 里的取消句柄不一定是真 `AbortSignal`，无 `addEventListener` 时整次工具调用被抛掉。现当「不可取消」处理。
+- **修 P3 收藏只能看前 50 条**：固定切片且无翻页，第 51 个收藏永久不可见。现 `limit/offset + hasMore`。
+- **修 P3 未报数字填 0**：`trimmed()` 的 `score/pv/favorites` 走 `num()` 默认 0 —— 0 分会显示成「踩」、0 浏览会被当成「没人用」。现 `optNum()` 省略。
+- **修 P3 包装层 try/catch 覆盖不全**：刷新调用与刷新后的第二次 `execute` 都在 try 之外，抛错直接逃到宿主（模型只看到「工具崩了」）。现两处都收口成结构化失败。
+- **修 P3 工具 `cancelTimer` 泄漏**：`cancelOut` 的 400ms 定时器是匿名闭包变量，成功收口后仍会到点再调一次 `finish`（只靠 `settled` 兜住）。现纳入 `cleanup`。
+- **修 P3 排队文案硬编码**：「等待超过 30 秒」写死，且把「忙」贴成额度提示（`FREE_QUOTA_HINT`）会把用户引到完全错误的动作上。现按真实阈值拼秒数，并去掉额度 hint。
+- **修 P3 `flattenMessages` 回退到上一轮问题**：只过滤后 `turns` 里的最后一条 user，一旦那条被跳过（空文本 / harness 注入）就静默用**上一轮的问题**当本轮问题。现只有原始最后一条 user 真的进了上下文才算本轮问题，否则宁可不猜。
+- **修 P3 `usage` 的 `used` 塞进 raw token 数**：宿主契约里 `used` 是 **0–100 百分比**（份额计算/进度条），`amount/limit/unit` 才是窗口自己的计数。旧版把 `tokens_weighted` 直接塞进 `used` → 进度条爆表。现百分比进 `used`、token 数进 `amount/limit/unit`（数据一点没丢）。
+- **修 P3 最终文本与已推增量对账**：最终 `text` 与已推 `pushedBuffer` 既不是前缀也不是后缀时会重复整段拼接；现按「前缀/后缀/去空白前缀」三种关系精确补齐，只补差量。
+- **修 P3 `sameStorePath` 只比全等**：符号链接/不同分隔符写法会被判成「不是同一路径」，导致会话文件被写到第二份位置。现再按 basename 兜一层。
+
+**已知遗留（下一轮）**：① WS 桥尚无全局 deadline，`gateWait + deployWait + timeout` 叠加可能超宿主 55s 预算（llm 侧未透传这几个参数）；② 二进制/非 JSON 帧仍按「丢弃」处理，只记录不解析；③ 多模态输入里的 image block 仍被静默丢弃（模型看不到图）；④ `capabilities action=set` 只靠 `expectedConfigRevision` 防并发，没有 `confirm` 门；⑤ `budgetMs` 仍只有 `publish` 消费；⑥ `store.accountSession` 的指纹在 `userId` 与凭据哈希之间切换，宿主改写 `metadata.userId` 后旧会话文件会读不到；⑦ `json-cache` 返回缓存对象本身（调用方可改到缓存）且会把 `found:false` 缓存 2s。
+
 ## 1.3.2 — 2026-12-11
 
 **宿主契约对齐版**：直接从 `magpie.exe` 内嵌的 host.js 读出续期/登录的真实调用形状，逐条对照插件实现，修掉 1 个 P0（续期从未生效）+ 3 个 P1 + 6 个 P2/P3。154/154 单测绿（新增 `tests/refresh-contract-132.test.mjs` 4 条）+ `scripts/check.mjs` 离线通过。

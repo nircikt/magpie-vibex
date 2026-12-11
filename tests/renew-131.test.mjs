@@ -127,7 +127,7 @@ test("1.3.1 收养闸：新令牌无 sub（不可归属）→ 拒绝收养", asy
 
 // ---------------------------------------------------------------- 写盘失败不谎报
 
-test("1.3.1 写盘失败：续期成功但落盘失败 → 返回旧令牌（不谎报续期成功）", async () => {
+test("1.3.3 写盘失败：仍返回服务端新铸的令牌（旧 refresh 已被轮换作废，回退等于钉死在废凭据上）", async () => {
   const dir = tempDir()
   try {
     const current = mkToken("user-a", 600, "cur")
@@ -136,7 +136,9 @@ test("1.3.1 写盘失败：续期成功但落盘失败 → 返回旧令牌（不
     mkdirSync(sessionPath(dir, "user-a"), { recursive: true })
     const fetchImpl = async () => new Response(envelope(fresh, ""), { status: 200 })
     const got = await ensureFreshWeb(dir, { webToken: current, userId: "user-a", fp: "user-a", fetchImpl })
-    assert.equal(got, current, "落盘失败必须回旧令牌，避免内存与磁盘状态不一致")
+    // 1.3.1 曾断言「回旧令牌」，1.3.3 改掉：这次 /uc/token/refresh 已经把旧 refresh_token
+    // 在服务端轮换作废了，返回旧令牌只会让下一次续期必 412（用户被迫重登）。
+    assert.equal(got, fresh, "服务端已作废旧 refresh：内存继续用新令牌，落盘失败只影响下次启动")
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

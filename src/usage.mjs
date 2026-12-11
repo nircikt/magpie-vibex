@@ -25,13 +25,26 @@ function toWhen(value) {
   return text
 }
 
-function windowOf({ id, name, label, used, limit, unit, display, aside, resetAt, resetsAt }) {
-  // 契约权威字段是 name/resetsAt（resetAt 宿主不认）；used 与 limit 解耦：
-  // 厂商报了 used 就原样给，limit 缺失用 display/aside 兜，绝不因 limit 缺失丢 used。
+function windowOf({ id, name, label, used, amount, limit, unit, balance, display, aside, resetAt, resetsAt }) {
+  // 契约权威字段是 name/resetsAt（resetAt 宿主不认）。
+  // 1.3.3：宿主 usage 契约写得很明确——`used` 是 **0–100 的百分比**，
+  // 「窗口自己的计数」走 `amount / limit / unit`（原文：“amount? / limit? / unit?
+  // (the window's own count, when it counts in amounts: amount of limit used, in unit)”）。
+  // 旧版把 raw token 数塞进 used（例如 1234567），GUI 按百分比渲染 → 进度条爆表。
   const window = { id, name: name || label, ...(display ? { display } : {}) }
-  if (Number.isFinite(used)) {
-    window.used = used
+  if (Number.isFinite(used) && used >= 0 && used <= 100) window.used = used
+  if (Number.isFinite(amount)) {
+    window.amount = amount
     if (Number.isFinite(limit) && limit > 0) window.limit = limit
+    if (unit) window.unit = unit
+  } else if (Number.isFinite(limit) && limit > 0 && unit) {
+    // 只有总量没有已用量：仍要把它报给宿主（路由按 unit 比较）
+    window.limit = limit
+    window.unit = unit
+  }
+  // 预付费钱包（积分）：没有总量，按契约用 balance，不给 used
+  if (Number.isFinite(balance)) {
+    window.balance = balance
     if (unit) window.unit = unit
   }
   if (aside) window.aside = aside
@@ -85,10 +98,12 @@ function buildWindows({ lite, points }) {
       windowOf({
         id: "vibex-lite-daily",
         label: "VibeX 每日 Lite 额度",
-        // limit 缺失时仍原样报 used（raw tokens），不丢厂商数据
-        used: pct !== undefined ? pct : (hasUsed ? used : undefined),
-        limit: pct !== undefined ? 100 : undefined,
-        unit: pct !== undefined ? "%" : (hasUsed ? "tokens" : undefined),
+        // 契约：used 只放百分比；窗口自己的计数走 amount / limit / unit（1.3.3，旧版把 raw token
+        // 塞进 used → GUI 按百分比渲染，进度条爆表）。两套都给：份额用 used，明细用 amount/limit。
+        used: pct,
+        amount: hasUsed ? used : undefined,
+        limit: hasUsed && hasLimit ? limit : undefined,
+        unit: hasUsed ? "tokens" : undefined,
         display: hasUsed
           ? `${(used / 10_000).toFixed(1)} 万${hasLimit ? ` / ${(limit / 10_000).toFixed(0)} 万` : ""} tokens`
           : undefined,
@@ -107,6 +122,9 @@ function buildWindows({ lite, points }) {
       windowOf({
         id: "vibex-points",
         label: "RunningHub 积分余额",
+        // 契约：预付费钱包没有总量 → 用 balance + unit（宿主据此在账号间按余额排序，plugins#3950）
+        balance: hasBalance ? balance : undefined,
+        unit: hasBalance ? (str(points.balanceUnit) || "point") : undefined,
         display: hasBalance
           ? `${balance.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} ${str(points.balanceUnit) || "point"}`
           : undefined,

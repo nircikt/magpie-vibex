@@ -197,7 +197,9 @@ test("usage：name/resetsAt 字段 + used 无 limit 时原样报 used（不丢�
   assert.equal(lite.resetsAt, "2026-12-11T00:00:00+08:00")
   assert.equal(lite.used, 50)
   assert.equal(lite.limit, 100)
-  assert.equal(lite.unit, "%")
+  // 1.3.3：窗口自己的计数单位是 tokens（used 的 50 是百分比，不是 50 tokens）
+  assert.equal(lite.unit, "tokens")
+  assert.equal(lite.amount, 50)
   assert.ok(lite.display)
 
   // used 有、limit 没有：used 原样报（raw tokens），不填 0、不丢
@@ -210,7 +212,10 @@ test("usage：name/resetsAt 字段 + used 无 limit 时原样报 used（不丢�
   }
   const value2 = await usageHook({ fetchImpl: fetchImpl2 })(async () => ({ key: token2, metadata: { vibexToken: token2 } }))
   const lite2 = value2.windows.find((item) => item.id === "vibex-lite-daily")
-  assert.equal(lite2.used, 12345)
+  // 1.3.3：宿主契约里 used 是**百分比**（0–100）。没有总量时把 12345 tokens 塞进 used 会让宿主的
+  // 份额/进度条爆表，所以 raw tokens 走窗口自己的计数 amount/limit/unit —— 数据一点没丢，只是放对字段。
+  assert.equal(lite2.used, undefined)
+  assert.equal(lite2.amount, 12345)
   assert.equal(lite2.limit, undefined)
   assert.equal(lite2.unit, "tokens")
 })

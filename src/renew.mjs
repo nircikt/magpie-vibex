@@ -1,6 +1,6 @@
 import { decodeJwt, jwtExpiry } from "./auth.mjs"
 import { UC, WEB_ORIGIN } from "./context.mjs"
-import { request, str } from "./http.mjs"
+import { request, numMs, str } from "./http.mjs"
 import { writeSession } from "./session.mjs"
 import { accountKeys, accountSession, currentCredential, readStore } from "./store.mjs"
 
@@ -45,7 +45,11 @@ function isAuthReject(result) {
   const code = Number(result?.json?.code)
   const msg = str(result?.json?.msg)
   if (code === 401 || code === 403 || code === 412) return true
-  if (result?.status === 401 || result?.status === 403 || result?.status === 412) return true
+  // 1.3.3：HTTP 401/412 是鉴权层的明确拒绝，换域无意义；HTTP 403 不是——
+  // CDN/WAF/限流也会回 403（响应体是 HTML，json 为 null）。只有能解析出 JSON 信封时才当鉴权拒绝，
+  // 否则继续走第二域兜底，避免把「一次 WAF 拦截」误判成「令牌已废」白丢一个续期窗口。
+  if (result?.status === 401 || result?.status === 412) return true
+  if (result?.status === 403 && result?.json && typeof result.json === "object") return true
   return msg === "TOKEN_INVALID" || msg === "TOKEN_MISSION"
 }
 
@@ -123,13 +127,26 @@ function adoptable(candidate, current, expected) {
  */
 export async function ensureFreshWeb(
   directory,
-  { webToken, refreshToken, fp, userId, fetchImpl, aheadMs = RENEW_AHEAD_MS, force = false } = {}
+  {
+    webToken,
+    refreshToken,
+    fp,
+    userId,
+    fetchImpl,
+    signal,
+    aheadMs = RENEW_AHEAD_MS,
+    timeoutMs,
+    force = false
+  } = {}
 ) {
   const current = str(webToken).trim()
   const refresh = str(refreshToken).trim()
   const expiry = jwtExpiry(current)
   const remaining = expiry === null ? null : expiry - Date.now()
-  if (!force && remaining !== null && remaining > aheadMs) return current
+  // 1.3.3：aheadMs 可能是 undefined/NaN（宿主或旧调用点传进来）：`remaining > NaN` 恒 false
+  // → 每个请求都续一次，60s 复用槽根本挡不住（RECENT_MS 也是 60s），refresh_token 会被烧穿。
+  const ahead = numMs(aheadMs, RENEW_AHEAD_MS)
+  if (!force && remaining !== null && remaining > ahead) return current
   const seed = refresh || current
   if (!seed) return current
   // access 已死且没有 refresh_token：服务端一定 412，省掉两次无用往返，把失败原因留给调用方判。
@@ -138,10 +155,12 @@ export async function ensureFreshWeb(
   const scope = str(fp).trim()
   const expected = str(userId).trim()
   const tasks = taskMap()
-  // 单飞键 = 目录 + 账号作用域 + 完整 seed。fp 为空（无账号作用域）时不能把不同账号并成一个任务；
-  // 更不能用 seed 的尾段做键——JWT 尾部是签名（测试里同签名、生产里同哈希前缀都可能撞），
-  // 一旦撞键就会把别的账号正在续的那把令牌当成本账号的续期结果返回（串号）。
-  const taskKey = `${str(directory)}|${scope}|${seed}`
+  // 单飞键 = 目录 + 账号作用域（+ 无作用域时的完整 seed）。
+  // 1.3.3：原来键里恒带 seed —— 同一账号的两条路径（一条只拿到 access、一条有 refresh_token）
+  // 拿着不同 seed 时不会合并，各自打一次网络，同一 refresh_token 被轮换两次，
+  // 服务端只保留最后一次，另一次当场作废（下次 412）。
+  // 有 scope（账号指纹）时按账号合并是安全的；scope 为空时不同账号可能撞键，仍然带上 seed。
+  const taskKey = `${str(directory)}|${scope}|${scope ? "" : seed}`
   const inflight = tasks.get(taskKey)
   if (inflight) {
     // 同键即同 seed，结果按理可用；仍过一遍收养闸——否则「同 seed 但手上已有更新令牌」的调用方
@@ -153,10 +172,13 @@ export async function ensureFreshWeb(
   const task = (async () => {
     // 三条触发点（请求前 / 保活 / 宿主 refresh）× 多实例可能同时续同一个账号：
     // 60s 内刚续过且新令牌仍够用就复用，避免拿同一个 refresh_token 二次轮换被 412。
-    const recent = recentMap().get(`${scope}|${str(directory)}`)
-    if (recent?.access && Date.now() - recent.at < RECENT_MS && adoptable(recent.access, current, expected)) {
+    // 1.3.3：复用槽必须带账号作用域才可用 —— scope 为空时槽键只剩目录，多个无作用域调用共用一格，
+    // 会把 B 的新令牌当成 A 的续期结果（串号）；另外即使有 scope，槽里的 userId 也要和这次的一致。
+    const recent = scope ? recentMap().get(`${scope}|${str(directory)}`) : null
+    const sameAccount = !expected || !recent?.userId || recent.userId === expected
+    if (recent?.access && sameAccount && Date.now() - recent.at < RECENT_MS && adoptable(recent.access, current, expected)) {
       const live = jwtExpiry(recent.access)
-      if (live === null || live - Date.now() > aheadMs) {
+      if (live === null || live - Date.now() > ahead) {
         const saved = writeSession(
           directory,
           { webToken: recent.access, refreshToken: recent.refresh || refresh, userId: recent.userId },
@@ -165,7 +187,7 @@ export async function ensureFreshWeb(
         if (saved?.ok) return recent.access
       }
     }
-    const renewed = await serverRefresh(seed, { fetchImpl })
+    const renewed = await serverRefresh(seed, { fetchImpl, signal, timeoutMs })
     if (!renewed.ok) return current
     const got = str(decodeJwt(renewed.accessToken)?.sub ?? "")
     // 归属闸：新令牌必须带 sub；有账号作用域时 sub 必须相等。任一方缺失一律拒绝收养
@@ -176,17 +198,24 @@ export async function ensureFreshWeb(
     const nextRefresh = renewed.refreshToken || refresh
     const saved = writeSession(
       directory,
-      { webToken: renewed.accessToken, refreshToken: nextRefresh, userId: got },
+      {
+        webToken: renewed.accessToken,
+        userId: got,
+        ...(nextRefresh ? { refreshToken: nextRefresh } : {})
+      },
       scope || undefined
     )
-    // 写盘失败不能谎报续期成功：否则内存以为换过，磁盘仍是旧令牌，下次再续又消耗一次轮换。
-    if (!saved?.ok) return current
+    // 1.3.3：写盘失败时**仍然返回**这把新令牌。服务端这次已经把旧 refresh_token 轮换作废了，
+    // 「回退到旧令牌」等于把本地状态钉死在一把已被作废的凭据上 —— 下次续期必 412，用户被迫重登。
+    // 内存里继续用新的，并记进复用槽（下次命中会再尝试落盘），比谎报「没变」更接近真相。
     recentMap().set(`${scope}|${str(directory)}`, {
       access: renewed.accessToken,
       refresh: nextRefresh,
       userId: got,
-      at: Date.now()
+      at: Date.now(),
+      ...(saved?.ok ? {} : { unsaved: true })
     })
+    if (!saved?.ok) return renewed.accessToken
     return renewed.accessToken
   })().finally(() => tasks.delete(taskKey))
 
@@ -210,15 +239,18 @@ export async function seedRefreshToken(
   const expected = str(userId).trim()
   if (!got) return current
   if (expected && expected !== got) return current
+  // 1.3.3：refreshToken 只在「本次响应真的给了」时才写。writeSession 是浅合并，
+  // `refreshToken: ""` 会把已存盘的 48h refresh_token 抹掉（下一次续期就只剩 access）。
+  const keepRefresh = str(renewed.refreshToken) || str(refreshToken).trim()
   const saved = writeSession(
     directory,
-    { webToken: renewed.accessToken, refreshToken: renewed.refreshToken || str(refreshToken), userId: got },
+    { webToken: renewed.accessToken, userId: got, ...(keepRefresh ? { refreshToken: keepRefresh } : {}) },
     str(fp).trim() || undefined
   )
   if (!saved?.ok) return current
   recentMap().set(`${str(fp).trim()}|${str(directory)}`, {
     access: renewed.accessToken,
-    refresh: renewed.refreshToken || str(refreshToken),
+    refresh: keepRefresh,
     userId: got,
     at: Date.now()
   })
@@ -238,7 +270,15 @@ export function startKeepalive({
   const registry = keepaliveRegistry()
   const key = str(directory)
   const existing = registry.get(key)
-  if (existing?.timer) return existing.timer
+  // 1.3.3：注册表挂 globalThis，插件 off/on 后新实例会拿到**旧实例**的定时器，
+  // 而旧定时器闭包里握着上一个宿主上下文的 fetchImpl —— 重载后续期静默失效（还每 30 分钟白打一次）。
+  // 参数变了就换掉旧定时器重建。
+  if (existing?.timer) {
+    const ctx = existing.ctx ?? {}
+    if (ctx.fetchImpl === fetchImpl && ctx.intervalMs === intervalMs && ctx.aheadMs === aheadMs) return existing.timer
+    if (existing.timer.clear) clearInterval(existing.timer)
+    registry.delete(key)
+  }
 
   const tick = async () => {
     try {
