@@ -193,6 +193,8 @@ try {
   // username 类 JWT 声明不是凭据，跳过；其余一律按真 key 报。
   const HEX32 = new RegExp("\\b" + "[0-9a-f]{32}" + "\\b", "gu")
   const SYNTHETIC_LINE = /fake|mock|stub|synthetic|username|user_name|displayname/iu
+  // 上游 app id 就是 app-<32hex>（示例/错误文案里必然出现），它不是凭据，按行放行。
+  const APP_ID_LINE = /app-[0-9a-f]{32}/iu
 
   function walk(dir, out = []) {
     for (const name of readdirSync(dir)) {
@@ -212,7 +214,7 @@ try {
     }
     for (const line of text.split("\n")) {
       HEX32.lastIndex = 0
-      if (HEX32.test(line) && !SYNTHETIC_LINE.test(line)) {
+      if (HEX32.test(line) && !SYNTHETIC_LINE.test(line) && !APP_ID_LINE.test(line)) {
         check(false, `${where} 疑似粘了真 32 位 hex API Key`)
         break
       }

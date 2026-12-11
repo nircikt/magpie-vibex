@@ -1,5 +1,34 @@
 # CHANGELOG
 
+## 1.3.2 — 2026-12-11
+
+**宿主契约对齐版**：直接从 `magpie.exe` 内嵌的 host.js 读出续期/登录的真实调用形状，逐条对照插件实现，修掉 1 个 P0（续期从未生效）+ 3 个 P1 + 6 个 P2/P3。154/154 单测绿（新增 `tests/refresh-contract-132.test.mjs` 4 条）+ `scripts/check.mjs` 离线通过。
+
+- **修 P0 自动续期对 vibex 从未生效**：宿主 `renewAt()` 只给 `type:"oauth"` 且 `expires>0` 的账号排程，而 `save()` 的判定是 `"refresh" in result`。旧版登录结果只带 `key`，落盘成 `type:"api"` → 宿主的调度续期与 `keepSignedIn` 一次都没跑过（只剩插件自己的保活）。现网页令牌账号的结果带 `refresh`（真 refresh_token，没有就用 access 本身，实测 Bearer 照样能续）与毫秒级 `expires`。本机 `plugin-auth.json` 里 vibex 记录确实是 `type:"api"`、无 `expires`、无 `refresh`——即这条链路上从未写过 oauth 形状。
+
+- **修 P0 续期签名用错**：宿主 `renewLocked` 调的是 `provider.auth.refresh(记录对象, provider)`，**不是** `refresh(getAuth)`。旧实现把它当函数调用 → `record is not a function` → 每次续期失败。现兼容两种形态（函数则先 await 取记录），并用记录本身取令牌/账号。
+- **修 P0 续期返回不带 `expires`**：宿主拿 `expires` 算下次续期点，缺失时 `renewAt` 返回 0 → 每个请求都来续一次（轮换型 refresh_token 会被烧穿）。现成功路径统一经 `withExpires()` 补毫秒到期时间；**失败**路径仍返回 `undefined`，让宿主走 `failedRenewal` 的指数退避（不谎报续期成功）。
+- **修 P1 两条粘贴登录宿主自己弹框**：`keyAsked()` 要求 api 型方法同时有 password prompt 才由插件接管，否则宿主弹自己的 key 框、答案从 `key` 参数进来，`authorize` 收到的 `inputs` 是空的。现已给两条粘贴方法补 `prompts:[{type:"password"}]` 并兼容 `inputs.token ?? inputs.key`。
+- **修 P1 空白 apiKey 抹掉已铸 key**：登录写盘 patch 原来无条件写 `apiKey: backupApiKey`，备份为空时把刚铸好的 key 覆盖成空串。现只在有备份时才写。
+- **修 P1 工具路径读错目录**：`buildTools()` 没接 `options.directory`，工具与 `auth.refresh` 用的不是同一个会话目录，`plugin-auth.json` 里留着 key 但工具侧永远读不到 refresh_token。现已透传。
+- **修 P1 `flattenMessages` 截断丢问题**：超长时原来 `slice(0, MAX)` 从**头部**切，被砍掉的正是末尾的「用户：<本轮问题>」——system 很大时模型答的是上一轮。现优先丢历史、再压 system，本轮问题永远留在尾部。
+- **修 P1 `sendPrompt` 不重置帧状态**：busy 重发/重连时 `turnStarted`、`textBlockOpen`、`deltaText` 仍是上一轮的值，新一轮 `message_start` 之前的 delta 会被当本轮内容累计，用户看到两轮正文粘在一起。现每次 prompt 前重置；`send()` 改为返回布尔，连接已断时不再谎报「prompt 已发出」。
+- **修 P2 `provider.models` 预算超宿主 `listWait`**：目录请求写死 20s，冷启动必超时 → `out.late`，宿主不采用这次结果（首装用户看到空/旧目录）。现按钩子预算 6s 请求，并在调用方已取消（`ctx.abort`）时直接回兜底目录不发网络。
+- **修 P2 共享 inflight 继承首个调用者的 signal**：一个调用方取消会把所有等这份目录的调用一起 abort（别人莫名拿到兜底目录）。现共享请求只用内部预算，取消只在调用入口生效。
+- **修 P2 保活只续第一个账号**：`tick` 原来只读 `accountKeys()[0]`，多账号进程里其余账号永不续期。现遍历全部账号，每个账号独立 try/catch。
+- **修 P2 `freeCodingEntries` 忽略 region**：免费模型条目的 `api` 永远指向默认域，切到海外域时 URL 还是国内。
+- **修 P2 登录后 `userId` 缺失**：粘贴令牌分支的 `userId` 只取验真返回值，验真没回时为空 → 分会话无账号作用域、收养闸会误拒。现回落到 JWT 的 `sub`。
+- **修 P2 配额错误大小写敏感**：`/QUOTA|TOKEN_LIMIT|BUDGET/u` 是小写敏感，上游回 `quota_exceeded` 就掉到 502（触发 failover+重试）。现 `/iu`。
+- **修 P2 412 重试条件**：加 `!result.promptSent`——prompt 已发给 app 后再重试会把同一轮问题再跑一遍（重复扣额度、会话里两条相同提问）。
+- **修 P2 非流式响应体无看门狗**：200 但 body 涓流挂死时 `mapped.text()` 无限等（SSE 分支早有看门狗）。现同一 `idleTimeoutMs` 兜底，到点 504+`kept`。
+- **修 P3 `resetsAt` 被 `str()` 变成字符串**：宿主 `when()` 只对数字做秒→毫秒换算，字符串 epoch 会 `Invalid Date` → 重置时间整条丢失。现统一成数字毫秒。
+- **修 P3 `request()` 仍可能抛**：`timeoutSignal()` 的 `addEventListener` 在 try 之外、`response.status` 在 catch 里访问——非标准 signal / 非 Response 的 fetch 桩会让它抛出去，破掉「永不抛」的承诺。现两处都收口。
+- **修 P3 `credentials()` 的 `??` 链**：`auth.key` 是空串时短路成空、不去看 `access`，老记录会被误判未登录。现改 `||` 链。
+- **修 P3 `cancel` 监听器泄漏**：宿主 signal 上挂匿名监听器且永不摘除（长会话越积越多）。现具名并在终态摘除。
+- **修 P3 `APP_DELETING` 只清 `metaCache`**：并发池候选表 `appPoolCache` 里还留着已删除的 app，下次挑 app 又选中它。现一并剔除。
+- **`deployWaitMs` 透传**：`codingChat` 内部的重试原来一律按默认 150s 判定，外层被取消后里层还在重连。现已透传（llm 会把它压进宿主 55s 预算）。
+- **自检脚本放行 app id**：`app-<32hex>` 是上游 app id 形状（示例/错误文案必然出现），不再误报为 API Key。
+
 ## 1.3.1 — 2026-12-11
 
 自动续期的**审计修复版**：1.3.0 的续期方向对，但三只独立审计代理交叉核对出 5 个 HIGH + 6 个 MEDIUM 缺陷，全部在本版修掉。150/150 单测绿（新增 `tests/renew-131.test.mjs` 12 条）+ `scripts/check.mjs` 离线通过。

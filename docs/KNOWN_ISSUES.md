@@ -222,3 +222,59 @@ Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
 
 ### 活体自检注记（2026-12-11 14:49）
 本轮活体复测时存储的网页令牌已过期（exp 06:37Z，复测 06:49Z），本机浏览器无 RunningHub 登录态可供刷新 → 免费通道如实 401 `TOKEN_INVALID`（直接调 loader 流式/非流式均 401，证明插件不假 ✓）；付费网关 API Key 仍有效但余额空 → 429 文案命中 creditWords/brokeWords。这是凭据过期环境态，非代码缺陷；需在浏览器重新登录 VibeX 刷新令牌后免费通道恢复。
+
+---
+
+## 1.3.2 宿主契约审计（2026-12-11，直接从 `magpie.exe` 内嵌 host.js 取证据）
+
+### 结论：续期链路在此前一整代版本里从未真正接上
+
+host.js 里的三处权威代码（原文摘录，非推测）：
+
+```js
+async function renewLocked(key) { ... got ??= await inScope(provider, key, () =>
+  a.refresh(JSON.parse(JSON.stringify(was)), provider)) ... }
+function renewAt(a, stored) { if (typeof a?.refresh !== "function" || stored?.type !== "oauth") return 0
+  const exp = Number(stored.expires); return Number.isFinite(exp) && exp > 0 ? Math.max(1, exp - leadOf(a)) : 0 }
+async function save(...) { if ("refresh" in result) setAuth(key, { type:"oauth", refresh, access, expires, ...extra })
+  else if ("key" in result || apiKey) setAuth(key, { type:"api", key: ..., ...metadata }) }
+```
+
+由此得出三条硬约束，旧实现全部违反：
+
+| # | 宿主真相 | 旧实现的后果 |
+|---|---|---|
+| 1 | `renewAt` 只给 `type:"oauth" && expires>0` 排程 | 登录结果只带 `key` → 落成 `type:"api"` → **宿主调度续期与 `keepSignedIn` 一次都没跑过** |
+| 2 | `renewLocked` 传的是**记录对象**（JSON 克隆），不是 `getAuth` 函数 | 把记录当函数调用 → 每次续期 `not a function` 失败 |
+| 3 | `save` 用 `"refresh" in result` 判 oauth | 没有 refresh 字段 → 永远不会落成可续期形状 |
+
+**环境侧佐证**：本机 `%USERPROFILE%\.config\magpie\plugin-auth.json` 里 vibex 账号是 `type:"api"`、无 `expires`、无 `refresh`——这就是约束 #1/#3 的直接后果，不是配置错误。
+
+### 修复后的形状
+
+- 网页令牌账号的登录/导入结果带 `refresh`（真 refresh_token，没有则用 access 本身——实测 `/uc/token/refresh` 认 `Bearer <access>`）与毫秒级 `expires`。
+- **静态 API Key 账号不带** `refresh`/`expires`：它没有续期端点，声明了宿主会每 24h 调一次并最终在 `failedRenewal` 里把账号标成续期失败，比不续期更糟。
+- `auth.refresh` 兼容两种入参（记录对象 / 旧式 getAuth 函数），成功路径统一补 `expires`，**失败路径返回 `undefined`**（交给宿主指数退避，不谎报成功——否则宿主会不停重试并把轮换 refresh_token 烧穿）。
+
+### 复发检测（可执行）
+
+```powershell
+$node="D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe"
+Set-Location "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-vibex"
+& $node --test tests/refresh-contract-132.test.mjs   # 4 项应绿
+# 实测盘上形状（登录一次后应出现 type:"oauth" + refresh + expires）
+(Get-Content "$env:USERPROFILE\.config\magpie\plugin-auth.json" -Raw | ConvertFrom-Json).vibex
+```
+
+### 其它本轮修掉的真缺陷（非契约类）
+
+- `provider.models` 目录请求写死 20s > 宿主 `listWait` 20s → 冷启动必 `out.late`，宿主采用旧目录；现按钩子预算 6s，且调用方已 `ctx.abort` 时直接回兜底不发网络。
+- `flattenMessages` 超长时 `slice(0, MAX)` 从头部切，砍掉的正是末尾本轮问题（system 大时模型答上一轮）；现优先丢历史。
+- `sendPrompt` 不重置 `turnStarted/textBlockOpen/deltaText` → busy 重发后两轮正文粘连；`send()` 改为返回布尔，连接已断不再谎报已发送。
+- 保活 `tick` 只处理第一个账号（多账号其余永不续期）；`freeCodingEntries` 忽略 region；`resetsAt` 被 `str()` 变成字符串导致宿主 `when()` 得 `Invalid Date`。
+- `request()` 的 `addEventListener` 在 try 之外、`response.status` 在 catch 里访问，非标准 signal/非 Response 桩会让它抛出去（破「永不抛」承诺）；`credentials()` 的 `??` 链遇 `key:""` 短路不去看 `access`。
+
+### 仍留档（不修，说明理由）
+
+- **`json-cache` 同毫秒等长覆盖发现不了**：命中判定已加 `ctimeMs`/`ino` 并把 TTL 收到 2s，但 NTFS 的 mtime/ctime 粒度就是 1ms，任何 stat-only 方案都无解。影响仅限「同一毫秒内把文件改成等长内容」，实际场景（配置外部编辑）不会发生。
+- **Windows 上 `mode: 0o600` 是 no-op**：会话文件实际 ACL 是 `Authenticated Users:(M)` / `Users:(RX)`。已改为 chmod + 一次性 `VIBEX_LOOSE_PERMS` 警告；真加固需 `icacls`（会与宿主备份/迁移脚本互相干扰，暂不做）。

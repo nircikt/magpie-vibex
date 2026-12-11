@@ -43,7 +43,16 @@ export async function apiKeyStatus(token, { fetchImpl, signal, timeoutMs = 15_00
   })
   const json = result.json ?? {}
   if (!result.ok || Number(json.code) !== 0) {
-    return { ok: false, status: result.status, error: str(json.msg) || "读取 API Key 失败", reason: Number(json.code) === 412 ? "auth" : "network" }
+    const auth = Number(json.code) === 412 || Number(json.code) === 403 || Number(json.code) === 401 || result.status === 401 || result.status === 403
+    return {
+      ok: false,
+      status: result.status,
+      error: str(json.msg) || "读取 API Key 失败",
+      reason: auth ? "auth" : "network",
+      // 1.3.2：这是只读请求（POST /apiKey/get 不改状态），鉴权层拒绝可证明未执行——带上 authRejected
+      // 包装层才允许「刷新令牌后重跑」，否则令牌轮换后连「查 key 状态」都永久失败。
+      ...(auth ? { authRejected: true } : {})
+    }
   }
   const data = json.data ?? {}
   return {

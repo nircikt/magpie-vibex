@@ -33,6 +33,20 @@ export function createVibexClient({ token, fetchImpl, signal, timeoutMs = 30_000
       // 200 也可能藏业务错误信封（code≠0/200）：归一为失败，避免 17 个工具假成功（坑 A9/K3）。
       const bizCode = result.json?.code
       if (bizCode !== undefined && bizCode !== null && Number(bizCode) !== 0 && Number(bizCode) !== 200) {
+        const code = Number(bizCode)
+        // 1.3.2：业务信封里的鉴权码与 HTTP 401/403 同义。原来一律归成 reason:"http"，
+        // 于是「令牌被 epoch 轮换」的 412 在工具层表现为「已登录但余额 null / 项目读不到」，
+        // 既不触发刷新重跑，又让 account 报 ok:true signedIn:true（静默假成功）。
+        if (isVibexAuthFailure(result.json) || code === 401 || code === 403 || code === 412) {
+          return {
+            ok: false,
+            reason: "auth",
+            authRejected: true,
+            status: result.status,
+            error: `VibeX 登录态无效或已过期（业务码 ${code}）`,
+            json: result.json
+          }
+        }
         return { ok: false, reason: "http", status: result.status, error: describeError(result), json: result.json }
       }
       return { ok: true, reason: "ok", status: result.status, data: result.json ?? result.text }

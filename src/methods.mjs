@@ -36,6 +36,9 @@ export function optionApiKey(options = {}) {
 function chatKeyFor({ webToken, options, localApiKey }) {
   const fromOptions = optionApiKey(options)
   if (fromOptions) return { key: fromOptions, source: "options" }
+  // 优先用户自己的（环境变量/options 里的）key：计费与限额都算在他自己账号上；
+  // webToken 是兜底。注意 localApiKey 一定已过 isFullKey（scanLocalApiKey 1.3.2 起校验形状），
+  // 不存在「形状不对的 RH_API_KEY 顶掉有效兜底」那条路了。
   if (localApiKey?.key) return { key: localApiKey.key, source: localApiKey.source }
   if (webToken) return { key: webToken, source: "web-token" }
   return { key: "", source: "none" }
@@ -90,7 +93,10 @@ async function successOf({
       fp: fp0,
       fetchImpl,
       signal,
-      timeoutMs: 8_000
+      // 1.3.2：seedRefreshToken 会把 timeoutMs **原样传给每域请求**，而它内部串行试两个域
+      // （UC + web /uc）——原来写 8_000 最坏就是 16s，叠加前面的验真 8s = 24s，违反 authorize
+      // 秒回铁律。这里给每域 2s（总 ≤4s），够本机/正常网络；超时就回落浏览器原令牌，稍后保活再续。
+      timeoutMs: 2_000
     })
     if (seeded && seeded !== token) {
       token = seeded
@@ -102,6 +108,16 @@ async function successOf({
   const record = {
     access: chatKey || token,
     accountId: accountLabel({ name, userId }),
+    // 1.3.2（P0）：宿主 renewAt 只认「type==="oauth" && expires>0」的账号，而 save() 的判定是
+    // `"refresh" in result` —— 返回里带 refresh 才落成 oauth 形状。原来只给 key，落成 type:"api"，
+    // 于是宿主的调度续期与 keepSignedIn 对 vibex 从未生效过（只剩插件自己的保活）。
+    // refresh 用 /uc/token/refresh 认的长期凭据：有真 refresh_token 用它，否则用 webToken 本身
+    // （实测 Bearer <access> 也能续 24h）。expires 是**毫秒绝对时间**，宿主拿它算下次续期点。
+    // 只有网页令牌账号才声明续期：静态 API Key 没有续期端点，声明了宿主会每 24h 调一次 refresh
+    // 并在失败后退避标号——比不续期更糟。缺 expires 时 renewAt 返回 0，宿主不续（安全回退）。
+    ...(credentialKind(token) === "web" && jwtExpiry(token)
+      ? { refresh: refreshToken || token, expires: jwtExpiry(token) }
+      : {}),
     metadata: {
       userId: str(userId),
       displayName: str(name),
@@ -127,7 +143,10 @@ async function successOf({
       directory,
       {
         webToken: token,
-        apiKey: backupApiKey,
+        // 1.3.2：空串不进 patch。writeSession 是浅合并，`apiKey: ""` 会把上次登录铸好并已存盘的
+        // 有效 key 抹掉（第二次登录时 autoChatKey 因 key 已存在只返回 needsReset → chatKey 退化成
+        // 网页 JWT → 这里写 ""），表现为 chatReady 变 false、网关对话转 401 直到手动 reset。
+        ...(backupApiKey ? { apiKey: backupApiKey } : {}),
         userId: str(userId),
         name: str(name),
         ...(refreshToken ? { refreshToken } : {})
@@ -296,9 +315,21 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
     {
       type: "api",
       label: "粘贴 VibeX 网页令牌（Rh-Accesstoken）",
+      // 1.3.2（P1）：api 型方法必须自己声明 password prompt。宿主 keyAsked() 的判定是
+      // `type==="api" && prompts 里有 password && 有 authorize`——不满足时宿主会**自己再弹一个 key 框**，
+      // 用户输入被塞进 save() 的 apiKey 参数，而 authorize 只拿到（空的）prompt 答案，
+      // 表现就是「明明粘了，永远提示请粘贴」。声明 prompt 后宿主不再弹自己的框。
+      prompts: [
+        {
+          type: "password",
+          key: "token",
+          message: "粘贴浏览器 cookie 里 Rh-Accesstoken 的值（vibex.runninghub.cn）",
+          placeholder: "eyJhbGciOi…"
+        }
+      ],
       placeholder: "eyJhbGciOi…（浏览器里 cookie Rh-Accesstoken 的值）",
       async authorize(inputs) {
-        const raw = normalizeKey(typeof inputs === "string" ? inputs : inputs?.key ?? inputs?.token ?? "")
+        const raw = normalizeKey(typeof inputs === "string" ? inputs : inputs?.token ?? inputs?.key ?? "")
         if (!raw) return { type: "failed", error: "请粘贴 Rh-Accesstoken 的值" }
         if (credentialKind(raw) === "apiKey") {
           // 粘顺手粘成 API Key 了：按 API Key 收，站点工具再靠「一键导入」补
@@ -327,7 +358,10 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
           .catch(() => {})
         return successOf({
           webToken: raw,
-          userId: verified.userId,
+          // 1.3.2：verifyFast 超时返回 {ok:true, unverified:true} 且**没有 userId**。userId 缺失会让
+          // 账号指纹退化成 sha256(令牌) —— 令牌轮换后指纹跟着变，refresh_token 落点漂移、分会话碎片化。
+          // JWT 里的 sub 本地就能解，不需要网络。
+          userId: str(verified.userId) || str(decodeJwt(raw)?.sub ?? ""),
           name: verified.name,
           plan: verified.wallet?.billing_version,
           chatKey: base.key,
@@ -345,9 +379,18 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
     {
       type: "api",
       label: "粘贴 RunningHub API Key（模型对话用）",
+      // 1.3.2（P1）：与上一条同理——没有 password prompt 宿主会自己弹 key 框，authorize 永远收到空答案。
+      prompts: [
+        {
+          type: "password",
+          key: "token",
+          message: `粘贴 RunningHub API Key（企业级-共享，获取地址 ${API_KEY_PAGE}）`,
+          placeholder: "0-9a-f 的 32 位串"
+        }
+      ],
       placeholder: "RunningHub 控制台 → API Key（企业级-共享）",
       async authorize(inputs) {
-        const raw = normalizeKey(typeof inputs === "string" ? inputs : inputs?.key ?? inputs?.token ?? "")
+        const raw = normalizeKey(typeof inputs === "string" ? inputs : inputs?.token ?? inputs?.key ?? "")
         if (!raw) return { type: "failed", error: `请粘贴 API Key（获取地址：${API_KEY_PAGE}）` }
         if (credentialKind(raw) === "web") {
           return { type: "failed", error: "这看起来是网页令牌（JWT）。模型对话要 RunningHub API Key；站点功能请用「一键导入本机登录态」。" }

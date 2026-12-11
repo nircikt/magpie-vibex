@@ -36,7 +36,8 @@ export function accountKeys(store = readStore()) {
 export function readCredential(auth) {
   const metadata = auth?.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
   // 契约 B3：key 优先（续期写回顶层 key 后，旧 access 不得压掉新值）；与 llm.mjs 读取器同序。
-  const top = String(auth?.key ?? auth?.access ?? "").trim()
+  // 1.3.2：`??` 只跳过 null/undefined，不跳空串——{key:"", access:<JWT>} 的老记录会被判成未登录（整号 401）。
+  const top = (String(auth?.key ?? "").trim() || String(auth?.access ?? "").trim() || String(auth?.apiKey ?? "").trim())
   const webToken = String(metadata.vibexToken ?? "").trim()
   // P3：与 auth.mjs/llm.mjs 用同一个 isJwt 判据（三段各 ≥8 字符），消除「store 认 web、loader 认 apiKey」的分类分歧。
   const isWeb = isJwt(top)
@@ -56,8 +57,12 @@ export function readCredential(auth) {
  * 只用于分文件/分缓存，绝不进日志或返回值里的凭据字段。
  */
 export function credentialFingerprint({ webToken, apiKey, userId } = {}) {
-  const uid = String(userId ?? "").trim().replace(/[^A-Za-z0-9_-]/gu, "")
-  if (uid) return uid
+  const rawUid = String(userId ?? "").trim()
+  const uid = rawUid.replace(/[^A-Za-z0-9_-]/gu, "")
+  // 1.3.2：只接受「无损、且长度安全」的 userId 直接当文件名。
+  //  - 240 字符的指纹会拼出 >260 字符路径 → Windows MAX_PATH 写入失败，令牌轮换永远落不了盘；
+  //  - sanitize 有损时 "a/b" 与 "ab" 折叠成同一文件 → 两个账号共用一个会话，串用令牌。
+  if (uid && uid === rawUid && uid.length <= 64) return uid
   const seed = String(webToken || apiKey || "").trim()
   if (!seed) return ""
   return createHash("sha256").update(seed).digest("hex").slice(0, 16)

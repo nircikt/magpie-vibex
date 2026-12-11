@@ -12,33 +12,58 @@ export function normalizeKey(raw) {
   if (value.includes("Rh-Accesstoken=")) {
     // 有人会把整条 Cookie 头粘进来
     const match = value.match(/Rh-Accesstoken=([^;\s]+)/iu)
-    if (match) value = decodeURIComponent(match[1])
+    if (match) {
+      // 1.3.2：畸形 percent-encoding（%zz、%E4%B8 这种截断序列）会让 decodeURIComponent 抛
+      // URIError，而 normalizeKey 在 authorize / loader 热路径上被同步调用 → 整条登录路径失败。
+      // 解不开就按原样用（真令牌本身不含 %，含 % 的多半就是原始 cookie 值）。
+      try {
+        value = decodeURIComponent(match[1])
+      } catch {
+        value = match[1]
+      }
+    }
   }
   return value
 }
 
 export function isJwt(key) {
-  return /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/u.test(str(key))
+  // 1.3.2：形状像三段 JWT 还不够——带两个点的普通 API Key 也会命中（三段各 ≥8 字符）。
+  // 真正的网页令牌必须载荷能解析成对象（decodeJwt 非空），否则会被错塞进 webToken 槽。
+  const shape = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/u.test(str(key))
+  return shape && decodeJwtShape(key) !== null
 }
 
-export function decodeJwt(key) {
-  if (!isJwt(key)) return null
+// 只按形状解析载荷（不看是否 JWT 形状）：decodeJwt 与 isJwt 共用，避免两者互相递归。
+function decodeJwtShape(key) {
   try {
-    const payload = str(key).split(".")[1].replace(/-/gu, "+").replace(/_/gu, "/")
+    const parts = str(key).split(".")
+    if (parts.length !== 3) return null
+    const payload = parts[1].replace(/-/gu, "+").replace(/_/gu, "/")
     const padded = payload.padEnd(payload.length + ((4 - (payload.length % 4)) % 4), "=")
     const binary = atob(padded)
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0))
-    return JSON.parse(new TextDecoder().decode(bytes))
+    const parsed = JSON.parse(new TextDecoder().decode(bytes))
+    return parsed && typeof parsed === "object" ? parsed : null
   } catch {
     return null
   }
 }
 
+export function decodeJwt(key) {
+  if (!isJwt(key)) return null
+  return decodeJwtShape(key)
+}
+
 // Rh-Accesstoken 的 JWT 载荷是 {sub, epoch, exp, created, username, userRegion}（实测）
 export function jwtExpiry(key) {
   const claims = decodeJwt(key)
-  const exp = Number(claims?.exp)
+  const raw = claims?.exp
+  // 1.3.2：只认秒级数字。原来 Number(exp) 把 true 变 1（1970，视作永久过期）、把毫秒数原样乘 1000
+  // （9.99e15，永不过期永不续期）、把缺失当「永不溢出」。判定不了就返回 null，由调用方当「需续期」处理。
+  const exp = typeof raw === "number" ? raw : typeof raw === "string" && /^\d{9,11}$/u.test(raw.trim()) ? Number(raw.trim()) : Number.NaN
   if (!Number.isFinite(exp) || exp <= 0) return null
+  // 秒级时间戳的合理区间（2001-09 ~ 2286）：超出说明单位不是秒，别猜
+  if (exp < 1_000_000_000 || exp > 10_000_000_000) return null
   return exp * 1000
 }
 

@@ -12,10 +12,17 @@ const payloadOf = (claims) => Buffer.from(JSON.stringify(claims)).toString("base
 const HEADER = "eyJGYWtlSGVhZGVyMQ"
 
 test("scanLocalApiKey 读环境变量", () => {
-  assert.deepEqual(scanLocalApiKey({ env: { RH_API_KEY: "rh-123" } }), { key: "rh-123", source: "env:RH_API_KEY" })
+  // RunningHub 真 key 是 32 位无点串；1.3.2 起必须过 isFullKey（非掩码、非 JWT、≥16 字符）
+  const full = "0123456789abcdef0123456789abcdef" // synthetic fixture，非真实凭据
+  assert.deepEqual(scanLocalApiKey({ env: { RH_API_KEY: full } }), { key: full, source: "env:RH_API_KEY" })
   assert.deepEqual(scanLocalApiKey({ env: {} }), null)
   const jwt = `${HEADER}.${payloadOf({ sub: "1" })}.c2lnSig01`
   assert.deepEqual(scanLocalApiKey({ env: { RH_API_KEY: jwt } }), null)
+  // 形状不对的值不能再被当 API Key 收下（否则顶掉可用的 web-token 兜底 → 每次对话 401）
+  assert.equal(scanLocalApiKey({ env: { RH_API_KEY: "1" } }), null)
+  assert.equal(scanLocalApiKey({ env: { RH_API_KEY: "abc def\u0000x" } }), null)
+  // 掩码（xxxx****xxxx）也不行：那不是可用 key
+  assert.equal(scanLocalApiKey({ env: { RH_API_KEY: "0123456789abcdef********" } }), null)
 })
 
 test("scanLocalTokens 从 LevelDB 文件里挖出 RunningHub 令牌（键名同块）", () => {
@@ -139,3 +146,4 @@ test("usage：tokens_weighted 缺失时不写 used（绝不填 0）", async () =
   assert.equal(liteWindow.used, undefined)
   assert.equal(liteWindow.display, undefined)
 })
+

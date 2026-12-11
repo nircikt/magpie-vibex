@@ -91,6 +91,11 @@ async function galleryItems(client, { signal, fetchImpl } = {}) {
         const result = await sharedClient.gallery(undefined, { timeout: 40_000 })
         if (!result.ok) return { ok: false, error: result.error, reason: result.reason }
         const items = Array.isArray(result.data?.items) ? result.data.items : []
+        // 1.3.2：正常广场是 3700+ 条，空数组只可能是上游异常/字段改名。原来无条件写缓存，
+        // 于是一次坏响应把「广场为空」钉死 5 分钟（后续 gallery/activities 全空且 ok:true）。
+        if (items.length === 0) {
+          return { ok: false, reason: "http", error: "广场返回空列表（上游异常或字段漂移：预期 items[] 非空），未写入缓存，请稍后重试" }
+        }
         galleryCache.items = items
         galleryCache.at = Date.now()
         return { ok: true, items }
@@ -194,6 +199,31 @@ function clientFor(ctx = {}, args = {}) {
   return { client, credential }
 }
 
+// 1.3.2：失败分支统一取错误文本。http.mjs 的 network/timeout/aborted 早退体**没有 text 字段**，
+// 直接 `result.text.slice(...)` 会抛 TypeError（工具崩溃、宿主只看到内部错误、且诱导模型重试=重复扣费）。
+function errText(result, cap = 400) {
+  return str(result?.text).slice(0, cap) || str(result?.error).slice(0, cap) || "上游请求失败（无错误体）"
+}
+
+// 1.3.2：提交类写操作的「结果未知」语义——POST 已发出但没读到响应（超时/断网/取消），
+// 上游可能已经建了任务并扣费，必须让调用方先核对而不是无脑重试。
+function ambiguousOf(result) {
+  const reason = str(result?.reason)
+  return reason === "timeout" || reason === "network" || reason === "aborted"
+}
+
+// 1.3.2：appId 形状校验。encodeURIComponent("..") 仍是 ".."，URL 规范化会把
+// /vc/api/apps/.. 改写成 /vc/api/ —— 请求实际打到另一个端点（实测 appId=".." 时 DELETE 落到 /vc/api/）。
+// 上游真实 id 形如 app-601b8d00affc4c0487e401c2cc372802，这里只放行该字符集。
+const APP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u
+function badAppId(appId) {
+  if (APP_ID_RE.test(appId)) return null
+  return {
+    ok: false,
+    error: `appId 形状不合法：${String(appId).slice(0, 64)}（应形如 app-601b8d00affc4c0487e401c2cc372802，不能含 . / \\ 空格 或为空）`
+  }
+}
+
 function fail(result) {
   return {
     ok: false,
@@ -208,7 +238,10 @@ function fail(result) {
 
 function appBrief(app) {
   return {
+    // 1.3.2：同时给 appId——下游 app_detail/app_source/app_action/publish/favorites/comments
+    // 的参数名都是 appId，只回 id 会让模型把 id 当别的字段，转述时传错键。
     id: str(app.app_id),
+    appId: str(app.app_id),
     name: str(app.name),
     type: str(app.app_type),
     flow: str(app.flow) || undefined,
@@ -251,7 +284,10 @@ async function toolAccount(ctx, args = {}) {
     client.capabilities(),
     client.codingUsage({ days: 7 })
   ])
-  if (!wallet.ok && wallet.reason === "auth") return { ...NOT_LOGGED_IN, expired: true }
+  // 1.3.2：鉴权失败要走 fail()（带 reason:"auth"），否则 NOT_LOGGED_IN 里没有 reason，
+  // 包装层的 isAuthFailure 认不出来 → 令牌被轮换后 account 只会说「未登录，去浏览器导入」，
+  // 明明服务端续期可用（1.3.0）却永远不触发。
+  if (!wallet.ok && wallet.reason === "auth") return { ...fail({ ...wallet, reason: "auth" }), expired: true }
   const walletData = wallet.ok ? wallet.data ?? {} : null
   const liteData = lite.ok ? lite.data ?? {} : null
   const codingData = coding.ok ? coding.data ?? {} : null
@@ -310,7 +346,9 @@ async function toolApiKey(ctx, args = {}) {
     const status = await apiKeyStatus(credential.webToken, opts)
     const session = readSession(ctx?.directory, fp)
     const saved = str(session.apiKey)
-    if (!status.ok) return { ok: false, reason: status.reason, error: status.error, status: status.status }
+    // 1.3.2：走 fail() 而不是手拼——status 是只读请求，412 时鉴权层已拒、可证明未执行，
+    // 带上 authRejected 包装层才会刷新令牌后重跑（否则「读 key 状态」在轮换后永远失败）。
+    if (!status.ok) return fail(status)
     return {
       ...status,
       sessionKeySaved: Boolean(saved),
@@ -365,12 +403,21 @@ async function toolModels(ctx, args = {}) {
   const query = str(args.query).toLowerCase()
   if (query) list = list.filter((model) => model.id.toLowerCase().includes(query))
   const limit = Math.min(Math.max(num(args.limit, 30) || 30, 1), 120)
+  // 1.3.2：目录拉失败时 fetchCatalog 会回退写死的静态表并打 fellBack 标记，原先工具层不转出，
+  // 于是模型把编造的 context/tools 当权威去选模型（选到不存在的能力）。如实标记。
+  const degraded = models[Symbol.for("magpie.fellBack")] === true
   return {
     ok: true,
     region,
     baseUrl: LLM_REGIONS[region],
     total: models.length,
     matched: list.length,
+    ...(degraded
+      ? {
+          degraded: true,
+          warning: "这是插件内置的静态兜底目录（拉动态目录失败，已缓存 30s）：模型 id 可能已下架，context/tools/vision 是估计值，别据此下结论；稍后重试或到 RunningHub 控制台核对。"
+        }
+      : {}),
     note: "这些是 RunningHub LLM 网关（OpenAI 兼容）的模型；对话需要企业级-共享 API Key。",
     models: list.slice(0, limit).map((model) => ({
       id: model.id,
@@ -432,6 +479,7 @@ async function toolCapabilities(ctx, args = {}) {
     // CONTRACT.md §2.8 / CA@305940 `Hm`：PUT /apps/{id}/capabilities {enabled, expected_config_revision}
     const appId = str(args.appId || args.app_id).trim()
     if (!appId) return { ok: false, error: "保存能力需要 appId" }
+    { const bad = badAppId(appId); if (bad) return bad }
     if (!Array.isArray(args.enabled)) {
       return { ok: false, error: "保存能力需要 enabled（能力名数组，可为空数组=只保留必选；先用 app_detail 查当前配置）" }
     }
@@ -464,8 +512,9 @@ async function toolCapabilities(ctx, args = {}) {
     appType: str(data.app_type) || appType,
     flow: str(data.flow) || appType,
     catalogVersion: str(data.catalog_version) || undefined,
-    required: (data.required ?? []).map(shape),
-    optional: (data.optional ?? []).map(shape)
+    // 1.3.2：形状守卫——上游把数组改成对象（字段漂移）时 .map 会抛 TypeError
+    required: (Array.isArray(data.required) ? data.required : []).map(shape),
+    optional: (Array.isArray(data.optional) ? data.optional : []).map(shape)
   }
 }
 
@@ -516,6 +565,7 @@ async function toolAppAction(ctx, args = {}) {
   const appId = str(args.appId || args.app_id).trim()
   const action = str(args.action).toLowerCase()
   if (!appId) return { ok: false, error: "缺少 appId" }
+  { const bad = badAppId(appId); if (bad) return bad }
   if (action === "start") {
     const result = await client.startApp(appId)
     return result.ok ? { ok: true, action, appId, data: result.data } : fail(result)
@@ -555,6 +605,7 @@ async function toolAppDetail(ctx, args = {}) {
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
   if (!appId) return { ok: false, error: "缺少 appId" }
+  { const bad = badAppId(appId); if (bad) return bad }
   const [detail, capability, checkpoints] = await Promise.all([
     client.app(appId),
     client.appCapabilities(appId, "zh-CN"),
@@ -566,7 +617,7 @@ async function toolAppDetail(ctx, args = {}) {
     app: appBrief(detail.data ?? {}),
     capabilities: capability.ok ? capability.data : null,
     checkpoints: checkpoints.ok
-      ? (checkpoints.data?.checkpoints ?? []).slice(0, 20).map((item) => ({
+      ? (Array.isArray(checkpoints.data?.checkpoints) ? checkpoints.data.checkpoints : []).slice(0, 20).map((item) => ({
           commit: str(item.commit).slice(0, 12),
           turn: num(item.turn),
           subject: str(item.subject || item.message).slice(0, 100) || undefined,
@@ -581,6 +632,7 @@ async function toolAppSource(ctx, args = {}) {
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
   if (!appId) return { ok: false, error: "缺少 appId" }
+  { const bad = badAppId(appId); if (bad) return bad }
   const path = str(args.path).trim()
   if (!path) {
     const tree = await client.sourceTree(appId)
@@ -651,8 +703,14 @@ async function toolPublish(ctx, args = {}) {
     }
   }
   if (!appId) {
+    // 1.3.2：静态策略/URL 能力拿不到时不能再 ok:true——原来会返回 policy:null 配一句
+    // 「发布要看单个项目」，把一次 5xx 说成正常。
+    if (!policy && !urlCapability) {
+      return { ok: false, degraded: true, policy, urlCapability, error: "发布静态策略与 URL 能力都没取到，请稍后重试。" }
+    }
     return {
       ok: true,
+      ...(policy && urlCapability ? {} : { degraded: true }),
       policy,
       urlCapability,
       hint: "发布要看单个项目：传 appId 查就绪度与 slug 可用性。"
@@ -685,18 +743,19 @@ async function toolPublish(ctx, args = {}) {
     slugSuggestion: suggest.ok ? suggest.data : null,
     ...(slugCheck ? { slugCheck: slugCheck.ok ? slugCheck.data : { error: slugCheck.error } } : {})
   }
-  if (!readiness.ok && readiness.reason === "timeout") {
-    // 超时不再 ok:true 内嵌 error：如实 ok:false + timed_out，附已拿到的部分数据
-    return { ok: false, timed_out: true, ...partial, error: readiness.error }
-  }
-  // P1：就绪度鉴权失败同样如实 ok:false + reason:auth，触发包装层刷新重跑（不吞成 ok:true）。
-  if (!readiness.ok && readiness.reason === "auth") {
-    return { ...fail(readiness), ...partial }
+  if (!readiness.ok) {
+    // 1.3.2：除超时/鉴权外的失败（5xx、网络错误）原来也返回 ok:true，等于把一次失败的请求说成
+    // 「发布检查通过」，模型据此直接去发布。一律如实失败，并保留已拿到的部分数据。
+    return {
+      ...fail(readiness),
+      ...partial,
+      ...(readiness.reason === "timeout" ? { timed_out: true } : { degraded: true })
+    }
   }
   return {
     ok: true,
     ...partial,
-    readiness: readiness.ok ? readiness.data : { error: readiness.error }
+    readiness: readiness.data
   }
 }
 
@@ -794,13 +853,14 @@ async function toolFavorites(ctx, args = {}) {
   }
   if (action === "add" || action === "remove") {
     if (!appId) return { ok: false, error: "收藏/取消收藏需要 appId" }
+    { const bad = badAppId(appId); if (bad) return bad }
     const result = action === "add" ? await client.favorite(appId) : await client.unfavorite(appId)
     if (!result.ok) return fail(result)
     return { ok: true, action, appId }
   }
   const result = await client.favorites()
   if (!result.ok) return fail(result)
-  const items = result.data?.items ?? []
+  const items = Array.isArray(result.data?.items) ? result.data.items : []
   return { ok: true, total: items.length, items: items.slice(0, 50).map(trimmed) }
 }
 
@@ -809,11 +869,22 @@ async function toolComments(ctx, args = {}) {
   if (error) return error
   const appId = str(args.appId || args.app_id).trim()
   if (!appId) return { ok: false, error: "需要 appId" }
+  { const bad = badAppId(appId); if (bad) return bad }
   const action = str(args.action || "list").toLowerCase()
   if (action === "post") {
     // CONTRACT.md §2.4 / CA@322341 `Fg`：POST /gallery/{id}/comments {content}
-    const content = str(args.content).trim()
+    // 1.3.2：公开评论不可撤回（客户端侧没有删除接口），与 app_action delete / api_key reset 同级，
+    // 必须显式 confirm:true；且 str() 兜底会把对象写成 "[object Object]" 照样发出去，类型不对直接拒。
+    if (typeof args.content !== "string") return { ok: false, error: "content 必须是字符串（不能是对象/数组）" }
+    const content = args.content.trim()
     if (!content) return { ok: false, error: "发评论需要 content" }
+    if (args.confirm !== true) {
+      return {
+        ok: false,
+        error: "发评论需要 confirm:true（公开评论一旦发出不可撤回，本客户端没有删除接口）",
+        preview: content.slice(0, 500)
+      }
+    }
     const posted = await client.postComment(appId, content)
     if (!posted.ok) return fail(posted)
     return { ok: true, action, appId, data: posted.data }
@@ -841,8 +912,14 @@ async function toolStats(ctx, args = {}) {
   if (error) return error
   const [revenue, profile] = await Promise.all([client.revenue(), client.creatorProfile()])
   if (!revenue.ok && revenue.reason === "auth") return fail(revenue)
+  // 1.3.2：两个都失败（5xx/网络）时不再 ok:true——原来会返回 {revenue:{error}, creator:{error}}
+  // 且 ok:true，模型会把「拿不到」读成「收益为零」。
+  if (!revenue.ok && !profile.ok) {
+    return { ok: false, ...fail(revenue), revenue: { error: revenue.error }, creator: { error: profile.error } }
+  }
   return {
     ok: true,
+    ...(revenue.ok && profile.ok ? {} : { degraded: true }),
     revenue: revenue.ok ? revenue.data : { error: revenue.error },
     creator: profile.ok ? profile.data : { error: profile.error }
   }
@@ -900,16 +977,26 @@ async function toolGenerate(ctx, args = {}) {
       fetchImpl: ctx.fetchImpl,
       signal: ctx.signal
     })
-    if (!result.ok) return { ok: false, status: result.status, error: result.text.slice(0, 400), hint: quotaHint(result.text) }
+    if (!result.ok) {
+      return {
+        ok: false,
+        status: result.status,
+        reason: result.reason,
+        error: errText(result),
+        hint: quotaHint(errText(result))
+      }
+    }
     const biz = openApiBizError(result.json)
     if (biz) return biz
-    const status = str(result.json?.status)
+    // 1.3.2：上游信封两种形状都认（顶层 / 嵌在 data 里）——同一函数给 results 兼容了 data，
+    // status 却只读顶层，末页会得到 ok:false + "unknown" 却同时带着 results。
+    const status = str(result.json?.status ?? result.json?.data?.status)
     return {
       ok: Boolean(status),
       taskId,
       status: status || "unknown",
       done: ["SUCCESS", "FAILED", "CANCEL"].includes(status),
-      results: capPayload(result.json?.results ?? result.json?.data ?? null),
+      results: capPayload(result.json?.results ?? result.json?.data?.results ?? result.json?.data ?? null),
       raw: status === "FAILED" ? capPayload(result.json, 2_000) : undefined,
       ...(status ? {} : { error: "上游未返回任务状态（status 缺失），请稍后重试 query 或核对 taskId。" })
     }
@@ -926,7 +1013,25 @@ async function toolGenerate(ctx, args = {}) {
   if (!/^[\w.-]+(?:\/[\w.-]+){1,2}$/u.test(endpoint) || endpoint.includes("..")) {
     return { ok: false, error: `endpoint 形状不合法：${endpoint.slice(0, 80)}（必须是「厂商/模型」slug，如 rhart-image-n-pro/text-to-image）` }
   }
-  const payload = args.input && typeof args.input === "object" ? args.input : {}
+  // 1.3.2：input 必须是对象。原来非对象（含模型常犯的「把 JSON 当字符串传」）被静默换成 {}，
+  // 于是空入参照样提交建任务、照样扣费，上游只回 1007/参数错。
+  let payload = {}
+  if (args.input !== undefined && args.input !== null) {
+    if (typeof args.input === "string") {
+      const raw = args.input.trim()
+      if (!raw) return { ok: false, error: "input 是空字符串；要么省略 input，要么给一个 JSON 对象" }
+      try {
+        payload = JSON.parse(raw)
+      } catch {
+        return { ok: false, error: `input 不是合法 JSON：${raw.slice(0, 200)}（应传对象，例如 {"prompt":"cat"}）` }
+      }
+    } else {
+      payload = args.input
+    }
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+      return { ok: false, error: "input 必须是 JSON 对象（不能是数组/字符串/数字）" }
+    }
+  }
   const result = await request({
     url: `${OPENAPI}/${endpoint}`,
     method: "POST",
@@ -937,25 +1042,34 @@ async function toolGenerate(ctx, args = {}) {
     signal: ctx.signal
   })
   if (!result.ok) {
+    const ambiguous = ambiguousOf(result)
     return {
       ok: false,
       status: result.status,
-      error: result.text.slice(0, 400),
+      reason: result.reason,
+      // 1.3.2：超时/断网/取消时 POST 可能已被上游受理并扣费——必须显式告知「结果未知」，
+      // 否则模型会把 status:0 当参数错而无脑重提，白烧一次配额。
+      ...(ambiguous ? { ambiguous: true } : {}),
+      error: errText(result),
       hint:
-        quotaHint(result.text) ??
-        (result.status === 401
-          ? "API Key 无效或无模型 API 权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true），或用企业级-共享 key。"
-          : undefined)
+        quotaHint(errText(result)) ??
+        (ambiguous
+          ? "提交结果未知（请求已发出但没读到响应）：先到 RunningHub 控制台或 vault 里核对是否已生成任务，别直接重提。"
+          : result.status === 401
+            ? "API Key 无效或无模型 API 权限：先跑 api_key 工具 action=create（已存在则 action=reset + confirm:true），或用企业级-共享 key。"
+            : undefined)
     }
   }
-  const taskId = str(result.json?.taskId || result.json?.task_id || result.data?.taskId)
+  // 1.3.2：taskId 的嵌套信封兜底写在 json.data 下——原来写的是 result.data（request() 从不返回该字段，
+  // 是死代码），上游把 taskId 放 data 里时会被判成「未返回 taskId，提交可能未成功」。
+  const taskId = str(result.json?.taskId || result.json?.task_id || result.json?.data?.taskId || result.json?.data?.task_id)
   const biz = openApiBizError(result.json)
   if (biz) return biz
   return {
     ok: Boolean(taskId),
     endpoint,
     taskId: taskId || undefined,
-    status: str(result.json?.status) || "submitted",
+    status: str(result.json?.status ?? result.json?.data?.status) || "submitted",
     next: taskId ? "用 action=query + taskId 轮询（建议 5 秒一次，别超过 30 分钟）" : undefined,
     raw: taskId ? undefined : capPayload(result.json, 2_000),
     ...(taskId ? {} : { error: "上游未返回 taskId，提交可能未成功；请核对 endpoint 与 input 后重试。" })
@@ -1190,6 +1304,7 @@ export const TOOL_DEFINITIONS = {
         appId: { type: "string", description: "作品 id" },
         action: { type: "string", enum: ["list", "post"], description: "默认 list" },
         content: { type: "string", description: "action=post 时必填：评论内容" },
+        confirm: { type: "boolean", description: "action=post 必须显式 true：公开评论不可撤回" },
         limit: { type: "integer", minimum: 1, maximum: 50, description: "list 条数，默认 20" },
         account_key: ACCOUNT_KEY_ARG
       },
@@ -1238,7 +1353,19 @@ export function buildTools(ctx = {}) {
         const startedAt = Date.now()
         // 总预算 45s（宿主 55s 硬超时内留余量）；ctx.budgetMs 仅供宿主/测试覆盖
         const budgetMs = num(merged.budgetMs, TOOL_BUDGET_MS) || TOOL_BUDGET_MS
-        const result = await definition.execute(merged, args)
+        // 1.3.2：上游字段形状漂移（例如 checkpoints 从数组变成对象）会让工具内部抛 TypeError，
+        // 异常直接逃到宿主，模型只看到「工具崩溃」且刷新重试整体被跳过。这里统一归一成失败结果。
+        let result
+        try {
+          result = await definition.execute(merged, args)
+        } catch (error) {
+          return {
+            ok: false,
+            reason: "internal",
+            tool: name,
+            error: `工具内部错误：${str(error?.message, String(error)).slice(0, 300)}（上游返回结构可能与预期不符，已拦截；重试一次通常无用，请换参数或先跑 account 看登录态）`
+          }
+        }
         if (!isAuthFailure(result)) return result
         // M7：写工具（建项目/删项目/收藏/提交任务/改 key）只有「鉴权层明确拒绝、可证明首个请求
         // 未执行」时才允许刷新后重跑；网络中断/5xx/无标记的 auth 失败一律不重跑，防重复写。

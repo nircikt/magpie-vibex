@@ -235,7 +235,16 @@ export function flattenMessages(messages) {
   else if (historyPart.length > budget) historyPart = historyPart.slice(historyPart.length - budget) // 保留最近的历史
   // 上游是「AI 写代码」智能体：不加指令会对寒暄类问题生成超长回答/拒绝回答（实测 "hi" 142 秒）
   let out = [PROMPT_STYLE, systemPart, historyPart, lastPart].filter(Boolean).join("\n\n")
-  if (out.length > MAX_PROMPT_CHARS) out = out.slice(0, MAX_PROMPT_CHARS)
+  if (out.length > MAX_PROMPT_CHARS) {
+    // 1.3.2（P1）：原来从**头部**切 out.slice(0, MAX) —— 被切掉的正是末尾的「用户：<本轮问题>」，
+    // 模型于是答的是上一轮（system 很大时必现）。正确优先级：先丢历史，再压 system，本轮问题永远留。
+    const tail = [systemPart, lastPart].filter(Boolean).join("\n\n")
+    const room = MAX_PROMPT_CHARS - PROMPT_STYLE.length - tail.length - 4
+    const keepHistory = room > 0 && historyPart ? historyPart.slice(Math.max(0, historyPart.length - room)) : ""
+    out = [PROMPT_STYLE, keepHistory, tail].filter(Boolean).join("\n\n")
+    // 连 prompt 风格 + system + 问题都放不下时，从尾部保留（问题 > 风格）
+    if (out.length > MAX_PROMPT_CHARS) out = out.slice(out.length - MAX_PROMPT_CHARS)
+  }
   return out
 }
 
@@ -522,11 +531,18 @@ async function runOnce({
     }
 
     function send(frame) {
+      // 1.3.2：返回「是否真的写进 socket」。原来恒 undefined，sendPrompt 里 promptSent=true 与
+      // onPromptSent 无论有没有发出去都会触发 —— 连接已断时 llm 会先发 role 帧、等 55 秒才超时，
+      // 上层看到的却是「prompt 已发送」。
       try {
-        if (ws && ws.readyState === 1) ws.send(JSON.stringify(frame))
+        if (ws && ws.readyState === 1) {
+          ws.send(JSON.stringify(frame))
+          return true
+        }
       } catch {
         // 发送失败由 onerror/onclose/超时兜底
       }
+      return false
     }
 
     function cancelOut(error, reason) {
@@ -579,11 +595,21 @@ async function runOnce({
       lastAssistantText = ""
       turnText = ""
       sawDelta = false
+      // 1.3.2（P1）：帧状态必须随每次 prompt 重置。busy 重发 / 会话重连时 turnStarted 与 textBlockOpen
+      // 仍是上一轮的 true，deltaText 里还留着上一轮正文——新一轮 message_start 之前到达的 delta 会被
+      // 当成本轮内容累计进兜底文本，用户看到「上一轮的回答 + 这一轮」粘在一起。
+      turnStarted = false
+      textBlockOpen = false
+      deltaText = ""
       if (settleTimer) {
         clearTimeout(settleTimer)
         settleTimer = null
       }
-      send({ type: "prompt", text: prompt, permission_mode: "dontAsk" })
+      if (!send({ type: "prompt", text: prompt, permission_mode: "dontAsk" })) {
+        // 没写进 socket：撤销「已发送」，交给 onclose/超时路径如实报错，别让上层以为在等模型。
+        promptSent = false
+        return
+      }
       if (!sawDelta) armFirstByte() // 从 prompt 发出起算首字节窗口
       // 通知上层「prompt 已发出」：llm 据此在短宽限后发 role 帧。
       // 注意这不是服务端 ack——上游早期错误（busy/模型未激活）会经 onUpstreamError 清掉宽限（N3）。
@@ -912,6 +938,9 @@ export async function codingChat({
   firstByteMs,
   busyWaitMs,
   gateWaitMs,
+  // 1.3.2：app 部署等待要能透传（llm 会把它压到宿主 55s 预算内），否则 codingChat 内部的重试
+  // 一律按默认 150s 判定「还要不要等」，外层被取消后里层还在重连。
+  deployWaitMs,
   onDelta,
   onPromptSent,
   onUpstreamError,
@@ -987,6 +1016,7 @@ export async function codingChat({
       idleTimeoutMs,
       firstByteMs,
       busyWaitMs,
+      deployWaitMs,
       onDelta,
       onPromptSent,
       onUpstreamError,
@@ -997,6 +1027,17 @@ export async function codingChat({
     // 实测 2026-12-10：旧 app 被删后 metaCache 仍指向它，所有免费模型红 ✗「APP_DELETING」。
     if (!result.ok && /APP_DELETING|APP_NOT_FOUND/iu.test(str(result.error))) {
       metaCache.delete(key)
+      capMap(metaCache)
+      // 1.3.2：既要清 metaCache，也要清**并发池候选表**——appPoolCache 里还留着这个已删除的 app，
+      // 下次挑 app 又会选中它（freeGates 冷却一过就中招），表现为「修好了又开始红 APP_DELETING」。
+      const stalePool = appPoolCache.get(key)
+      if (stalePool?.metas) {
+        appPoolCache.set(key, {
+          metas: stalePool.metas.filter((m) => str(m.app_id) !== str(appMeta.app_id)),
+          at: stalePool.at
+        })
+        capMap(appPoolCache)
+      }
       const fresh = await resolveAppMeta({ token, fetchImpl, signal })
       if (fresh.ok && str(fresh.meta.app_id) !== str(appMeta.app_id)) {
         const oldEntry = connectionPool.get(poolKey(token, appMeta))
@@ -1025,6 +1066,7 @@ export async function codingChat({
             idleTimeoutMs,
             firstByteMs,
             busyWaitMs,
+            deployWaitMs,
             onDelta,
             onPromptSent,
             onUpstreamError,
@@ -1052,6 +1094,7 @@ export async function codingChat({
         idleTimeoutMs,
         firstByteMs,
         busyWaitMs,
+        deployWaitMs,
         onDelta,
         onPromptSent,
         onUpstreamError,

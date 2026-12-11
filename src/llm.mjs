@@ -70,15 +70,26 @@ export function toModelEntry(item, region) {
  * 拉 RunningHub LLM 模型目录（公开接口，无需鉴权，实测 200）。
  * 失败只短缓存 30 秒，并回落到静态兜底，保证卡片永远有模型可选。
  */
-export async function fetchCatalog({ region = DEFAULT_REGION, fetchImpl, force = false, signal } = {}) {
+export async function fetchCatalog({ region = DEFAULT_REGION, fetchImpl, force = false, signal, timeoutMs } = {}) {
   const base = regionBase(region)
   const now = Date.now()
   const cached = cache.get(base)
   if (!force && cached && cached.expiresAt > now) return cached.models
+  // 1.3.2：调用方已经取消（ctx.abort）就别发网络，直接回兜底目录。这点很重要——共享 inflight
+  // 不能继承某个调用者的 signal（他一取消会把所有等这份目录的调用一起 abort），所以取消只在这里
+  // 生效，网络请求本身由预算兜底。
+  if (signal?.aborted) {
+    const models = cached?.models?.length ? cached.models.slice() : fallbackCatalog(region)
+    models[FELL_BACK] = true
+    return models
+  }
   if (!force && inflight.has(base)) return inflight.get(base)
 
   const task = (async () => {
-    const result = await request({ url: `${base}/models`, timeoutMs: 20_000, fetchImpl, signal })
+    // 1.3.2：① budgetMs 可传（provider.models 钩子的剩余预算只有几秒，原来写死 20s 必超时 →
+    // 宿主 out.late，首装用户看到空/旧目录）；② 共享 inflight 绝不继承第一个调用者的 signal ——
+    // 他一取消会把所有等这份目录的调用一起 abort（别人莫名拿到兜底目录）。取消由预算兜底。
+    const result = await request({ url: `${base}/models`, timeoutMs: numMs(timeoutMs, 20_000), fetchImpl, signal: undefined })
     if (result.ok && Array.isArray(result.json?.data)) {
       const models = result.json.data
         .filter((item) => item && typeof item.id === "string")
@@ -197,7 +208,23 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs) {
   if (mapped.status !== 200) return mapped
   const contentType = str(mapped.headers?.get?.("content-type")).toLowerCase()
   if (contentType.includes("text/event-stream")) return wrapGatewaySseIdle(mapped, numMs(idleTimeoutMs, 60_000))
-  const text = await mapped.text().catch(() => "")
+  // 1.3.2：200 但响应体涓流/挂死时 text() 会一直等下去（SSE 分支早有看门狗，这条非流式路径没有）。
+  // 用同一个 idleTimeoutMs 兜底：到点 504+kept（瞬时，不标账号坏，可 failover）。
+  const bodyIdleMs = numMs(idleTimeoutMs, 60_000)
+  let bodyTimer = null
+  const bodyGuard = new Promise((resolve) => {
+    bodyTimer = setTimeout(() => resolve(null), bodyIdleMs)
+    if (bodyTimer.unref) bodyTimer.unref()
+  })
+  const text = await Promise.race([mapped.text().catch(() => ""), bodyGuard])
+  if (bodyTimer) clearTimeout(bodyTimer)
+  if (text === null) {
+    return jsonResponse(
+      504,
+      { error: { message: `VibeX 网关超时（${Math.round(bodyIdleMs / 1000)}s 未读完响应体）`, type: "vibex_gateway_timeout" } },
+      { "X-Magpie-Sign-In": "kept" }
+    )
+  }
   let json = null
   try {
     json = JSON.parse(text)
@@ -394,7 +421,8 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
     const auth = (await getAuth?.()) ?? {}
     const metadata = auth?.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
     // 契约 B3：key 优先，老记录 access-only 也要认（否则静默串到第一个账号）。
-    const top = str(auth?.key ?? auth?.access ?? auth?.apiKey).trim()
+    // 1.3.2：`??` 链遇到 `key: ""` 会短路成空串——空 key + 有 access 的老记录会误判未登录。
+    const top = (str(auth?.key).trim() || str(auth?.access).trim() || str(auth?.apiKey).trim())
     const kind = credentialKind(top)
     const recordWeb = str(metadata.vibexToken ?? "").trim() || (kind === "web" ? top : "")
     const recordApi = kind === "apiKey" ? top : ""
@@ -665,7 +693,8 @@ function freeErrorResult(result) {
   const msg = str(result.error) || "VibeX 免费通道调用失败"
   const code = result.code ?? null
   const body = { error: { message: msg, type: "vibex_free_channel_error", code } }
-  if (result.reason === "quota" || /QUOTA|TOKEN_LIMIT|BUDGET|余额|额度/u.test(msg)) {
+  // 1.3.2：原来是大写敏感，上游若回小写 quota_exceeded / token_limit 就会掉到 502（触发 failover+重试）。
+  if (result.reason === "quota" || /quota|token_limit|budget|余额|额度/iu.test(msg)) {
     // N5/A3：文案必须同时命中网关 creditWords+brokeWords（余额不足/充值），否则 429 被按 failRate 指数重试。
     if (!/余额不足/u.test(msg)) body.error.message = `${msg} · ${FREE_QUOTA_HINT}`
     return jsonResponse(429, body, { "Retry-After": "60" })
@@ -700,7 +729,9 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
   // 412 轮换重试：只在还没有吐出任何 delta 前做，避免流里重复内容
   const runWithRefresh = async (onDelta, onRetry, onPromptSent, signal, onUpstreamError) => {
     let result = await runOnce(token, onDelta, onPromptSent, signal, onUpstreamError)
-    if (!result.ok && !result.deltasEmitted && /412|TOKEN_INVALID|令牌/u.test(String(result.error))) {
+    // 1.3.2：`promptSent` 也要拦——prompt 已经发给 app 之后再「重试」会把同一轮问题再跑一遍
+    // （重复扣额度、会话里出现两条相同提问），而且必然与第一轮的结果拼接。
+    if (!result.ok && !result.deltasEmitted && !result.promptSent && /412|TOKEN_INVALID|令牌|TOKEN_MISSION/iu.test(String(result.error))) {
       const refreshed = await freshWebToken?.(token)
       if (refreshed) {
         onRetry?.()
@@ -730,9 +761,23 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
 
   // L4：客户端 cancel → AbortController → 桥 signal（上游真正停跑，不再白烧额度）
   const cancelController = new AbortController()
+  // 1.3.2：具名监听器 + 终态摘除。原来是匿名箭头函数，挂在宿主的 signal 上永不摘除——同一个长命
+  // signal 上每请求留下一个闭包（长会话越积越多），cancelController 也无法回收。
+  const onCancel = () => cancelController.abort()
+  const detachCancel = () => {
+    if (init.signal && typeof init.signal.removeEventListener === "function") {
+      try {
+        init.signal.removeEventListener("abort", onCancel)
+      } catch {
+        // 摘不掉不影响本次请求
+      }
+    }
+  }
   if (init.signal) {
     if (init.signal.aborted) cancelController.abort()
-    else init.signal.addEventListener("abort", () => cancelController.abort(), { once: true })
+    else if (typeof init.signal.addEventListener === "function") {
+      init.signal.addEventListener("abort", onCancel, { once: true })
+    }
   }
 
   return new Promise((resolveResponse) => {
@@ -774,6 +819,7 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
     const close = () => {
       if (finished) return
       finished = true
+      detachCancel()
       if (committed) {
         try {
           controller.close()
@@ -784,6 +830,7 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
     }
     const failBeforeCommit = (result) => {
       finished = true
+      detachCancel()
       backlog.length = 0
       resolveResponse(freeErrorResult(result))
     }

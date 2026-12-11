@@ -2,6 +2,8 @@ import { readFileSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
+import { isFullKey } from "./rh-key.mjs"
+
 // VibeX / RunningHub 把网页令牌同时写在 cookie（Rh-Accesstoken）和 localStorage（Rh-Accesstoken）。
 // cookie 库（LevelDB 之外的 SQLite Cookies）在 Chrome 运行时被独占锁定，读不了；
 // 而 Local Storage 的 leveldb .log/.ldb 允许共享读 —— 实测能直接 readFileSync。
@@ -38,7 +40,37 @@ const PROFILE_DIR = /^(?:Default|Profile \d+|Guest Profile)$/u
 const JWT = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu
 const TOKEN_AFTER_KEY = /Rh-Accesstoken[^A-Za-z0-9]{0,24}(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/giu
 const HOST_TOKEN =
-  /(https?:\/\/[a-z0-9.]*runninghub\.[a-z.]+)[^A-Za-z0-9]{0,40}Rh-Accesstoken[^A-Za-z0-9]{0,24}(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/giu
+  /(https?:\/\/[a-z0-9.:[\]-]+)[^A-Za-z0-9]{0,40}Rh-Accesstoken[^A-Za-z0-9]{0,24}(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/giu
+
+// 1.3.2：域名必须真的落在 RunningHub 之下。原来的 `[a-z0-9.]*runninghub\\.[a-z.]+` 等于
+// 「runninghub. 出现在 :// 之后任何位置」，https://runninghub.evil.com、
+// https://attack.runninghub.cn.evil.com、https://runninghub.cn.attacker.net 全部命中，
+// 再叠加「www 域优先」就会被诱饵顶掉真令牌（实测 pickBrowserToken 返回诱饵的 uid）。
+export function isRunningHubHost(raw) {
+  try {
+    const hostname = new URL(String(raw)).hostname.toLowerCase()
+    return (
+      hostname === "runninghub.cn" ||
+      hostname.endsWith(".runninghub.cn") ||
+      hostname === "runninghub.com" ||
+      hostname.endsWith(".runninghub.com")
+    )
+  } catch {
+    return false
+  }
+}
+
+// 0=无 host（弱），1=runninghub 子域，2=www.runninghub.cn（UC + /vc/api 都能用）
+function hostRank(raw) {
+  if (!raw) return 0
+  try {
+    const hostname = new URL(String(raw)).hostname.toLowerCase()
+    if (hostname === "www.runninghub.cn") return 2
+    return isRunningHubHost(raw) ? 1 : 0
+  } catch {
+    return 0
+  }
+}
 
 export const LOCAL_IMPORT_HINT =
   "没在本机找到 VibeX 登录态：请先用浏览器打开 https://vibex.runninghub.cn/ 登录一次（RunningHub 账号），再点「一键导入本机登录态」；如果浏览器是自定义数据目录，改成粘贴 Rh-Accesstoken。"
@@ -100,26 +132,35 @@ function isRunningHubToken(token) {
   return Boolean(claims.username || claims.userRegion || claims.epoch)
 }
 
+// 1.3.2：leveldb 的 .log 在重度使用的 profile 里能到几十上百 MB（实测 40MB 单文件同步读 57ms，
+// 且 latin1 再翻一倍内存）。本模块在 oauth 回调与 412 自愈热路径上同步调用，必须设上限。
+const MAX_LEVELDB_BYTES = 8 * 1024 * 1024
+
 function tokensInFile(path) {
   let buffer
   try {
+    if (statSync(path).size > MAX_LEVELDB_BYTES) return []
     buffer = readFileSync(path)
   } catch {
     return []
   }
   const text = buffer.toString("latin1")
   const hits = []
-  const push = (token, host) => {
+  const push = (token, host, weak = false) => {
     if (hits.some((item) => item.token === token)) return
     if (!isRunningHubToken(token)) return
-    hits.push({ token, host: host || "" })
+    hits.push({ token, host: host || "", weak })
   }
   // 先按「域名 + 键名」精确取：www 域的令牌能同时用于 UC 与 /vc/api，vibex 域的只能用于 /vc/api（实测）
-  for (const match of text.matchAll(HOST_TOKEN)) push(match[2], match[1])
+  for (const match of text.matchAll(HOST_TOKEN)) {
+    if (!isRunningHubHost(match[1])) continue
+    push(match[2], match[1])
+  }
   for (const match of text.matchAll(TOKEN_AFTER_KEY)) push(match[1], "")
   if (hits.length === 0) {
-    // 键名被拆到别的块里时的兜底：只看载荷形状
-    for (const match of text.matchAll(JWT)) push(match[0], "")
+    // 键名被拆到别的块里时的兜底：只看载荷形状。兜底候选没有域名佐证，必须标 weak——
+    // 否则同 profile 里任何「sub 是数字 + 有 username」的别站 JWT 都可能凭更晚的 exp 抢到第一位。
+    for (const match of text.matchAll(JWT)) push(match[0], "", true)
   }
   return hits
 }
@@ -154,11 +195,15 @@ export function scanLocalTokens({ env = process.env, platform = process.platform
       }
     }
   }
-  // www 域的令牌优先（UC + /vc/api 都能用），其次按 exp 新、文件新排
+  // 排序：有域名佐证的优先于兜底扫描；www.runninghub.cn 优先（UC + /vc/api 都能用）；
+  // 同级再按 exp 新、文件新。原来只比 `www\.runninghub` 裸正则 + exp，host 为空时两边都是 0，
+  // 别站 JWT 只要 exp 更晚就能抢到 candidates[0]（实测 7777777 挤掉真账号 1111111）。
   return found.sort((left, right) => {
-    const leftWww = /www\.runninghub/iu.test(left.host) ? 1 : 0
-    const rightWww = /www\.runninghub/iu.test(right.host) ? 1 : 0
-    if (leftWww !== rightWww) return rightWww - leftWww
+    const leftWeak = left.weak ? 1 : 0
+    const rightWeak = right.weak ? 1 : 0
+    if (leftWeak !== rightWeak) return leftWeak - rightWeak
+    const byHost = hostRank(right.host) - hostRank(left.host)
+    if (byHost !== 0) return byHost
     const byExp = (right.expiresAt ?? 0) - (left.expiresAt ?? 0)
     return byExp !== 0 ? byExp : right.mtime - left.mtime
   })
@@ -177,7 +222,10 @@ export function pickBrowserToken(options = {}) {
 export function scanLocalApiKey({ env = process.env } = {}) {
   for (const name of ["RH_API_KEY", "RUNNINGHUB_API_KEY", "VIBEX_RH_API_KEY"]) {
     const value = String(env[name] ?? "").trim()
-    if (value && !/^eyJ/u.test(value)) return { key: value, source: `env:${name}` }
+    // 1.3.2：必须过 isFullKey（非掩码、非 JWT、≥16 字符）。原来「不是 eyJ 开头」就算 key，
+    // 于是 RH_API_KEY="1" 被当成 API Key 收下并**顶掉可用的 web-token 兜底** → 对话必 401，
+    // 且 chatReady 因 key 非空被当成「已就绪」。
+    if (isFullKey(value)) return { key: value, source: `env:${name}` }
   }
   return null
 }

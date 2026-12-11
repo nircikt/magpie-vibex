@@ -12,6 +12,15 @@ import { usageHook } from "./usage.mjs"
 
 const FELL_BACK = Symbol.for("magpie.fellBack")
 
+// 宿主 renewAt(a, stored) = `stored.expires - lead`（毫秒绝对时间），refresh 返回体里不带 expires
+// 就会被当成「已到期」，每个请求都触发一次续期——spent-once 的 refresh_token 会被烧穿。
+// 所以每次续期都要回一个到期时间：优先令牌自己的 exp；拿不到就保守估一段（真实令牌一定带 exp）。
+function withExpires(fields, token, hint) {
+  const at =
+    jwtExpiry(token) ?? (typeof hint === "number" && hint > 0 ? hint : null) ?? Date.now() + 6 * 3_600_000
+  return { ...fields, expires: at }
+}
+
 /**
  * 一张卡片装下 VibeX：
  *   provider —— RunningHub LLM 网关（OpenAI 兼容）的对话模型
@@ -63,13 +72,19 @@ export function createVibexPlugin(options = {}, fetchImpl) {
       }),
       usage: usageHook({ fetchImpl: doFetch, directory: options.directory }),
       // 网页令牌按 epoch 轮换：宿主调度续期时从本账号分会话/浏览器取更新令牌（验归属）。
-      // 合并语义：返回值不带 type:"success"；瞬态失败返 undefined 保留旧 token（A5/A6）。
+      // 合并语义：返回值不带 type；瞬态失败返 undefined 保留旧 token（A5/A6）。
       // 静态 API Key 无续期端点，不伪造（到期 401 即可）。
-      async refresh(getAuth) {
+      //
+      // 1.3.2（P0）：宿主 renewLocked 的实调是 `a.refresh(JSON.parse(JSON.stringify(was)), provider)`
+      // ——入参是账号记录对象，不是 usage 那种 getAuth 回调。1.3.0 按 getAuth 写（`await getAuth?.()`），
+      // 调用时抛 TypeError 又被下面 catch 吞掉，宿主续期对 vibex 从未生效且不留日志。两种形态都接受。
+      async refresh(record) {
         try {
-          const record = (await getAuth?.()) ?? {}
-          const metadata = record?.metadata && typeof record.metadata === "object" ? record.metadata : {}
-          const webToken = str(metadata.vibexToken)
+          const stored = typeof record === "function" ? ((await record()) ?? {}) : record ?? {}
+          const metadata = stored?.metadata && typeof stored.metadata === "object" ? stored.metadata : {}
+          // metadata.vibexToken 优先；纯 web 型记录（metadata 缺该字段）时顶层 key/access 就是网页令牌。
+          const topKey = str(stored?.key ?? stored?.access ?? "")
+          const webToken = str(metadata.vibexToken) || (credentialKind(topKey) === "web" ? topKey : "")
           if (!webToken) return undefined
           const userId = str(metadata.userId) || str(decodeJwt(webToken)?.sub ?? "")
           const { fingerprint: fp, session } = accountSession(options.directory, { webToken, userId })
@@ -91,7 +106,6 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           // 只有「服务端真的铸了新令牌」（≠ 传进去的 seed）才算续期成功；
           // seed 只是分会话里已有的令牌时，下面仍要走验真 + 归属闸才敢收养。
           if (renewed && renewed !== seedToken) {
-            const topKey = str(record?.key ?? record?.access ?? "")
             const merged = {
               metadata: {
                 ...metadata,
@@ -103,9 +117,12 @@ export function createVibexPlugin(options = {}, fetchImpl) {
               merged.key = renewed
               merged.access = renewed
             }
-            return merged
+            return withExpires(merged, renewed)
           }
           const candidate = scoped && scoped !== webToken ? scoped : str(pickBrowserToken()?.token)
+          // 拿不到更新令牌 = 本次续期没成功：返回 undefined 让宿主走 failedRenewal 的指数退避
+          // （返回一个「令牌没变但假装成功」的对象会把失败掩盖掉，还会让宿主不停重试）。
+          // 「每请求都续」的防护只加在成功路径上（下面 withExpires）。
           if (!candidate || candidate === webToken) return undefined
           const verified = await verifyWebToken(candidate, { fetchImpl: doFetch, timeoutMs: 12_000 })
           if (!verified?.ok) return undefined
@@ -114,7 +131,6 @@ export function createVibexPlugin(options = {}, fetchImpl) {
           if (!userId || !verified.userId || userId !== verified.userId) return undefined
           // R2：混合账号（顶层是真 API Key + metadata.vibexToken 并存）只续 metadata 里的网页令牌，
           // 绝不用 JWT 覆盖顶层 API Key；只有 web 型记录才更新 key/access。
-          const top = str(record?.key ?? record?.access ?? "")
           const updated = {
             metadata: {
               ...metadata,
@@ -122,11 +138,11 @@ export function createVibexPlugin(options = {}, fetchImpl) {
               vibexExpiresAt: verified.expiresAt ?? metadata.vibexExpiresAt ?? null
             }
           }
-          if (credentialKind(top) !== "apiKey") {
+          if (credentialKind(topKey) !== "apiKey") {
             updated.key = candidate
             updated.access = candidate
           }
-          return updated
+          return withExpires(updated, candidate, verified.expiresAt)
         } catch {
           return undefined
         }
@@ -136,9 +152,11 @@ export function createVibexPlugin(options = {}, fetchImpl) {
     provider: {
       id: PROVIDER,
       models: async () => {
-        const catalog = await fetchCatalog({ region, fetchImpl: doFetch })
+        // 1.3.2：这个钩子的预算只有几秒（宿主 listWait=20s，且前面的 fresh() 已扣过一部分），
+        // 目录请求原来写死 20s，冷启动必超时 → out.late，宿主不采用这次结果。
+        const catalog = await fetchCatalog({ region, fetchImpl: doFetch, timeoutMs: 6_000 })
         const entries = {
-          ...freeCodingEntries(),
+          ...freeCodingEntries(region),
           ...modelEntries({ models: catalog, region })
         }
         // 目录失败回退时打标：宿主不把兜底当权威目录（契约 §P4.1）。
@@ -147,6 +165,8 @@ export function createVibexPlugin(options = {}, fetchImpl) {
       }
     },
 
-    tool: buildTools({ fetchImpl: doFetch })
+    // 1.3.2：必须把宿主给的插件目录透传下去，否则工具/usage 读写的会话缓存与 auth 钩子
+    // （options.directory）不是同一个目录 —— 工具那条路径永远读不到登录时写的 refresh_token。
+    tool: buildTools({ fetchImpl: doFetch, directory: options.directory })
   }
 }

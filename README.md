@@ -2,7 +2,7 @@
 
 一句话：一个 magpie 插件封装 VibeX（RunningHub 出品的 AI 应用构建器，https://vibex.runninghub.cn/）的全部站点功能 + RunningHub LLM 网关对话模型 + 免费编码对话通道（free-*，吃每日免费额度）+ RunningHub OpenAPI 图像/视频/音频/3D 任务——登录一次，卡片里就能免费聊天、选模型、管项目、逛广场、跑生图生视频。
 
-- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.3.1）
+- 插件 id / provider id：`vibex`（显示名 VibeX，包名 magpie-vibex，1.3.2）
 - 开发反哺：本插件实战补出的 6 条 dsh-plugin-dev 技能原没有的模式（应用池并发/异步激活/role 宽限帧/多账号指纹隔离等）见 [docs/SKILL-LESSONS.md](docs/SKILL-LESSONS.md)，已合入技能 `battle-tested.md` N 章。
 - 前置条件：Node ≥ 20；同一账号在 VibeX 网页登录过一次最方便
 
@@ -19,7 +19,7 @@
 
 网页令牌为什么不能聊天：VibeX 网页令牌（JWT，`Rh-Accesstoken`）只被站点接口 `/vc/api` 接受；拿它调 LLM 网关实测返回 `APIKEY_USER_NOT_FOUND`（见 docs/KNOWN_ISSUES.md ①⑩）。插件会明确报错并保留登录态（HTTP 401 + `vibex_web_token_is_not_api_key`）。**1.1.0 起登录后自动 `createConsumer` 获取个人对话 API Key（非破坏），此 401 已根除**；也可用 `api_key` 工具手动 create/status/reset。
 
-令牌自动刷新（1.3.0 起 / 1.3.1 加固）：网页令牌按 epoch 轮换，浏览器刷新会话后旧令牌一律 412 `TOKEN_INVALID`（实测 14:25 可用 → 14:38 全 412）。主路径完全服务端化：`POST https://www.runninghub.cn/uc/token/refresh`（只认 `Authorization: Bearer <seed>`；实测 body / `grant_type` / `rh-client-type` / GET-vs-POST 都不参与鉴权）直接换新 access（+24h）与新 refresh_token（+48h），写回插件自有分会话缓存 `vibex-session-<fp>.json`。触发点：① **登录/导入成功即铸一枚 refresh_token**（48h 窗口从第一天起，不必等首次续期）；② 每次请求前 access 剩 <30min 顺手续；③ 按账号目录分装的保活定时器每 30min 巡检、剩 <12h 就续（空闲也维持）；④ 遇 412 时服务端续期优先，失败才回落「本机浏览器 Local Storage 取令牌」。三处并发续期共用一个单飞表（键含目录+账号指纹+完整 seed）与令牌收养闸（必须有 `sub`、归属一致、`exp` 不得变小），杜绝串号与令牌降级。**access 真过期且 48h refresh 窗口也错过，或同一账号在别处（浏览器/另一台机）先刷新过导致 epoch 前进，本地副本才会被判无效——此时 412 自愈回落到浏览器取令牌，仍失败才需手动重登一次。** 全程不写 magpie 的 `plugin-auth.json`（refresh_token 也只落插件自有缓存）。
+令牌自动刷新（1.3.0 起 / 1.3.1 加固）：网页令牌按 epoch 轮换，浏览器刷新会话后旧令牌一律 412 `TOKEN_INVALID`（实测 14:25 可用 → 14:38 全 412）。主路径完全服务端化：`POST https://www.runninghub.cn/uc/token/refresh`（只认 `Authorization: Bearer <seed>`；实测 body / `grant_type` / `rh-client-type` / GET-vs-POST 都不参与鉴权）直接换新 access（+24h）与新 refresh_token（+48h），写回插件自有分会话缓存 `vibex-session-<fp>.json`。触发点：① **登录/导入成功即铸一枚 refresh_token**（48h 窗口从第一天起，不必等首次续期）；② 每次请求前 access 剩 <30min 顺手续；③ 按账号目录分装的保活定时器每 30min 巡检、剩 <12h 就续（空闲也维持）；④ 遇 412 时服务端续期优先，失败才回落「本机浏览器 Local Storage 取令牌」。三处并发续期共用一个单飞表（键含目录+账号指纹+完整 seed）与令牌收养闸（必须有 `sub`、归属一致、`exp` 不得变小），杜绝串号与令牌降级。**access 真过期且 48h refresh 窗口也错过，或同一账号在别处（浏览器/另一台机）先刷新过导致 epoch 前进，本地副本才会被判无效——此时 412 自愈回落到浏览器取令牌，仍失败才需手动重登一次。** 全程不写 magpie 的 `plugin-auth.json`（refresh_token 也只落插件自有缓存）。<br>**1.3.2 起与宿主续期调度对齐**：登录/导入结果带 `refresh` + 毫秒 `expires`，宿主才会把账号落成 `type:"oauth"` 并纳入自己的续期排程与 `keepSignedIn`（此前只落 `type:"api"`，宿主那条链路对 vibex 从未生效）；静态 API Key 账号刻意不带这两个字段（无续期端点）。`auth.refresh` 按宿主 `renewLocked` 的实调形状接收**账号记录对象**，成功补 `expires`、失败返回 `undefined` 走指数退避。
 
 ### provider 对话模型（35 个 = 30 网关 + 5 免费编码，OpenAI 兼容）
 

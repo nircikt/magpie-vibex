@@ -100,7 +100,7 @@ test("capabilities set：PUT /apps/{id}/capabilities + {enabled, expected_config
   }
 })
 
-test("comments post：POST /gallery/{id}/comments + {content}；缺 content 拒绝；list 默认仍可读", async () => {
+test("comments post：POST /gallery/{id}/comments + {content}；缺 content/缺 confirm 拒绝；list 默认仍可读", async () => {
   const dir = webStore()
   const rec = recorder({ id: "c-1" })
   try {
@@ -108,8 +108,16 @@ test("comments post：POST /gallery/{id}/comments + {content}；缺 content 拒�
     const missing = await tools.comments.execute({ appId: "app-1", action: "post" })
     assert.equal(missing.ok, false)
     assert.match(missing.error, /content/u)
+    // 1.3.2：公开评论不可撤回 → 必须显式 confirm:true（与 app_action delete 同级门槛）
+    const noConfirm = await tools.comments.execute({ appId: "app-1", action: "post", content: "做得真棒" })
+    assert.equal(noConfirm.ok, false)
+    assert.match(noConfirm.error, /confirm/u)
+    // 非字符串 content 不能被 str() 兜底成 "[object Object]" 发出去
+    const badType = await tools.comments.execute({ appId: "app-1", action: "post", content: { text: "hi" }, confirm: true })
+    assert.equal(badType.ok, false)
+    assert.match(badType.error, /字符串/u)
     assert.equal(rec.seen.length, 0)
-    const out = await tools.comments.execute({ appId: "app-1", action: "post", content: "做得真棒" })
+    const out = await tools.comments.execute({ appId: "app-1", action: "post", content: "做得真棒", confirm: true })
     assert.equal(out.ok, true)
     assert.equal(rec.seen[0].method, "POST")
     assert.match(rec.seen[0].url, /\/vc\/api\/gallery\/app-1\/comments$/u)

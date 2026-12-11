@@ -35,13 +35,16 @@ export function freeCodingStaticTable() {
 }
 
 /** 免费编码模型的目录条目（provider.models 用）：free=true 表示只消耗每日免费额度 */
-export function freeCodingEntries() {
+// 1.3.2：region 必须透传。原来这里是 `LLM_REGIONS[DEFAULT_REGION]`，options.region="hk" 时
+// 五个 free-* 模型仍打 cn 域名 —— HK 用户每次请求都跨域名，超时/错误各一半。
+export function freeCodingEntries(region = DEFAULT_REGION) {
   const entries = {}
+  const base = LLM_REGIONS[region] ?? regionBase(region)
   for (const model of FREE_CODING_MODELS) {
     entries[model.id] = {
       id: model.id,
       name: model.name,
-      api: { id: model.id, url: LLM_REGIONS[DEFAULT_REGION], npm: PROVIDER_SDK },
+      api: { id: model.id, url: base, npm: PROVIDER_SDK },
       status: "active",
       free: true,
       capabilities: {
@@ -105,13 +108,22 @@ export function configureProvider(providerConfig, { models, region = DEFAULT_REG
     ? providerConfig.provider.vibex
     : {}
   const table = { ...staticTable(models ?? []), ...freeCodingStaticTable() }
+  // 1.3.2：`existing.api ||` 会让 region 选项对**已存在**的 provider 段永久失效——用户把 region 从
+  // cn 改 hk 后 api 仍指 CN 网关（逐模型 api.url 能救，但 provider 级默认探测走的是这里）。
+  // 只在「existing.api 是另一个已知区域的网关」时覆盖；自定义地址（自建反代）照旧尊重。
+  const wantedApi = regionBase(region)
+  const knownApis = Object.values(LLM_REGIONS)
+  const api =
+    typeof existing.api === "string" && existing.api && existing.api !== wantedApi && knownApis.includes(existing.api)
+      ? wantedApi
+      : existing.api || wantedApi
   providerConfig.provider.vibex = {
     ...existing,
     name: existing.name || name,
     website: existing.website || website,
     icon: existing.icon || icon,
     npm: existing.npm || PROVIDER_SDK,
-    api: existing.api || regionBase(region),
+    api,
     models: { ...table, ...(existing.models ?? {}) }
   }
 }

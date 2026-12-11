@@ -32,11 +32,17 @@ function timeoutSignal(ms, outer) {
   const timer = setTimeout(() => controller.abort(), ms)
   if (timer.unref) timer.unref()
   let onOuterAbort = null
-  if (outer) {
-    if (outer.aborted) controller.abort()
-    else {
-      onOuterAbort = () => controller.abort()
-      outer.addEventListener("abort", onOuterAbort, { once: true })
+  // 1.3.2：outer 不一定是真 AbortSignal（测试桩/普通对象）——原来 addEventListener 在 try 之外，
+  // 抛 TypeError 会直接 reject 出去，破掉 request()「永不抛」的承诺，调用方的 catch 全部落空。
+  if (outer && typeof outer.addEventListener === "function") {
+    try {
+      if (outer.aborted) controller.abort()
+      else {
+        onOuterAbort = () => controller.abort()
+        outer.addEventListener("abort", onOuterAbort, { once: true })
+      }
+    } catch {
+      onOuterAbort = null
     }
   }
   return {
@@ -45,7 +51,11 @@ function timeoutSignal(ms, outer) {
       clearTimeout(timer)
       // 成功路径也要摘掉 outer 监听器，否则长命 signal 上每请求泄漏一个（P3）。
       if (outer && onOuterAbort && typeof outer.removeEventListener === "function") {
-        outer.removeEventListener("abort", onOuterAbort)
+        try {
+          outer.removeEventListener("abort", onOuterAbort)
+        } catch {
+          // 摘不掉不影响本次请求
+        }
       }
     }
   }
@@ -97,7 +107,9 @@ export async function request(options) {
     const canceled = outer?.aborted === true
     return {
       ok: false,
-      status: response.status,
+      // 1.3.2：fetchImpl 返回非 Response（null/桩对象）时这里原来会再抛一次 TypeError，
+      // 把「永不抛」的承诺破在 catch 里。
+      status: num(response?.status, 0),
       reason: canceled ? "aborted" : aborted ? "timeout" : "network",
       error: `${canceled ? "已取消" : aborted ? "响应体读取超时" : "响应体读取失败"}：${str(error?.message, String(error))}`
     }

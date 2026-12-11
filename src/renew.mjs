@@ -2,7 +2,7 @@ import { decodeJwt, jwtExpiry } from "./auth.mjs"
 import { UC, WEB_ORIGIN } from "./context.mjs"
 import { request, str } from "./http.mjs"
 import { writeSession } from "./session.mjs"
-import { accountSession, currentCredential } from "./store.mjs"
+import { accountKeys, accountSession, currentCredential, readStore } from "./store.mjs"
 
 // 自动续期（1.3.0/1.3.1）：RH 的 /uc/token/refresh 只认一个鉴权通道 —— Authorization: Bearer <seed>。
 // 实测（无凭据/伪凭据探针，2026-12-11）：不带 Authorization → 200 {"code":403,"msg":"TOKEN_MISSION"}；
@@ -242,22 +242,33 @@ export function startKeepalive({
 
   const tick = async () => {
     try {
-      const stored = currentCredential(directory)
-      const webToken = str(stored?.webToken).trim()
-      if (!webToken) return
-      const { fingerprint, session } = accountSession(directory, {
-        webToken,
-        apiKey: str(stored?.apiKey),
-        userId: str(stored?.userId)
-      })
-      await ensureFreshWeb(directory, {
-        webToken: str(session.webToken).trim() || webToken,
-        refreshToken: str(session.refreshToken),
-        fp: fingerprint,
-        userId: str(stored?.userId),
-        fetchImpl,
-        aheadMs
-      })
+      // 1.3.2：遍历**全部** vibex 账号，不再只看 keys[0]。CHANGELOG 1.3.0 说「修了保活绑死第一个账号」，
+      // 实际只改成按 directory 分装定时器，tick 仍只续首个账号——多账号时第 2 个起空闲就会真掉线。
+      const store = readStore(directory)
+      const keys = accountKeys(store)
+      const targets = keys.length > 0 ? keys : [""]
+      for (const accountKey of targets) {
+        try {
+          const stored = currentCredential(directory, accountKey || undefined)
+          const webToken = str(stored?.webToken).trim()
+          if (!webToken) continue
+          const { fingerprint, session } = accountSession(directory, {
+            webToken,
+            apiKey: str(stored?.apiKey),
+            userId: str(stored?.userId)
+          })
+          await ensureFreshWeb(directory, {
+            webToken: str(session.webToken).trim() || webToken,
+            refreshToken: str(session.refreshToken),
+            fp: fingerprint,
+            userId: str(stored?.userId),
+            fetchImpl,
+            aheadMs
+          })
+        } catch {
+          // 单个账号失败不影响其他账号
+        }
+      }
     } catch {
       // 保活失败静默：下次巡检或请求路径再续
     }

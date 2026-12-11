@@ -10,6 +10,21 @@ const CACHE_TTL = 60_000
 const cache = (globalThis.__magpieVibexUsage ??= new Map())
 const inflight = (globalThis.__magpieVibexUsageInflight ??= new Map())
 
+// 1.3.2：上游 reset_at 可能是 epoch 秒/毫秒数字，也可能是 ISO 串。宿主 when() 只对 number 做
+// 秒→毫秒换算，字符串数字会 Invalid Date。这里统一成「数字毫秒」或原样 ISO 串。
+function toWhen(value) {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value < 1e11 ? value * 1000 : value
+  }
+  const text = str(value).trim()
+  if (!text) return undefined
+  if (/^\d{9,13}$/u.test(text)) {
+    const epoch = Number(text)
+    return epoch < 1e11 ? epoch * 1000 : epoch
+  }
+  return text
+}
+
 function windowOf({ id, name, label, used, limit, unit, display, aside, resetAt, resetsAt }) {
   // 契约权威字段是 name/resetsAt（resetAt 宿主不认）；used 与 limit 解耦：
   // 厂商报了 used 就原样给，limit 缺失用 display/aside 兜，绝不因 limit 缺失丢 used。
@@ -78,7 +93,9 @@ function buildWindows({ lite, points }) {
           ? `${(used / 10_000).toFixed(1)} 万${hasLimit ? ` / ${(limit / 10_000).toFixed(0)} 万` : ""} tokens`
           : undefined,
         aside: liteData.cost_yuan ? `≈¥${num(liteData.cost_yuan).toFixed(2)}` : undefined,
-        resetAt: str(liteData.reset_at) || undefined
+        // 1.3.2：别用 str() 把 epoch 数字变成字符串——宿主 when() 只对 number 做「秒→毫秒」换算，
+        // 字符串 "1765900000" 会走 Date 构造 → Invalid Date → 整条重置时间被丢掉。
+        resetsAt: toWhen(liteData.reset_at)
       })
     )
   }
