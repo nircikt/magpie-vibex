@@ -1,5 +1,43 @@
 # CHANGELOG
 
+## 1.3.19 — 2026-12-12
+
+**upload 动作加两道闸；工厂不再丢宿主 input.directory。**
+
+### 缺陷 1（P1）：`generate action=upload` 能把任意本机文件传到第三方 CDN
+
+1.3.10 的实现在 `src/tools.mjs` 里只按扩展名猜 `fileType`，认不出就当
+`image`，然后 `readFile` + `form.append("file", …)` 上传。于是
+`filePath: ~/.config/magpie/plugin-auth.json` 会被当成图片发到 RunningHub
+的 CDN —— 一次模型误调用即把账号凭据交给第三方；`.env`、`id_rsa`、浏览器
+cookie 同理。
+
+修复：新增 `src/upload-guard.mjs`，两道闸——
+① 媒体扩展名白名单（image 8 种 / audio 6 种 / video 5 种 / zip），表外直接拒绝，
+不再有「猜成 image」兜底；
+② 凭据区黑名单（`MAGPIE_CONFIG_DIR`、`~/.config/magpie`、`~/.ssh`、`~/.aws`、
+`~/.gnupg`、`~/.kube`、`%APPDATA%\magpie`、`%LOCALAPPDATA%\magpie`、Chrome/
+Firefox 用户数据目录，以及 `plugin-auth.json`/`providers.json`/`id_*`/`.env`/
+`.npmrc` 等文件名，任意层级 `.git`），黑名单优先于扩展名，`avatar.png`
+藏在密钥目录里同样拒绝。
+
+### 缺陷 2（P3）：`fileType` 可与扩展名不一致
+
+声明 `fileType: "image"` 传 `.mp3` 会被上游按图片落库。现在要求声明值与
+扩展名推断值一致，否则拒绝并提示省略该参数。
+
+### 缺陷 3（P2）：`VibexPlugin(input)` 丢掉 `input.directory`
+
+`index.mjs` 只转发 `options`，宿主放在 `input.directory` 的工作目录被丢，
+工具侧相对 `filePath` 全部落到 `process.cwd()`（插件目录），上传/读文件
+都找错地方。现在 `directory: options?.directory ?? input?.directory`。
+
+### 测试
+
+`tests/round21-upload-1319.test.mjs`（6 例）：凭据目录拦截、非媒体扩展名拦截、
+`fileType` 不一致拦截、凭据文件零网络、合法图片可上传、相对路径按
+`input.directory` 解析。变异验证：把 `index.mjs` 的目录转发改回旧写法，
+R21-3 立刻红；恢复后全库 503/503 绿。
 ## 1.3.18 — 2026-12-12
 
 **第十八轮全面自检版**：三路并行审计（免费通道/流式/WS、凭据/续期/装配/跨文件接缝、工具/模型目录）+ lead 集成复核，修掉 10 处真实缺陷（P2×7、P3×3），另加固 2 处测试（cost-shape 旧断言把编造 0 锁成预期；renew-131 秒界 flake）。497/497 单测绿（新增 round20-{models,free,cred,lead}-1318 共 48 条回归）×2 遍稳定 + check.mjs 离线通过（35/17/4）+ 全库零 FFFD。三路均以 HEAD `bc36b5a` 快照跑同一夹具红绿对照（models 13 红→30 绿；free 4 红→9 绿；cred 8 红→19 绿；lead 1 红→1 绿）。

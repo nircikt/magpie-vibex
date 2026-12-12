@@ -1,6 +1,7 @@
 import { API_KEY_PAGE, BALANCE_HINT, DEFAULT_REGION, LLM_REGIONS, OPENAPI, VIBEX_HOME } from "./context.mjs"
 import { newerWebToken, verifyWebToken } from "./auth.mjs"
 import { request, str, num, numMs } from "./http.mjs"
+import { checkUploadSource } from "./upload-guard.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { fetchCatalog } from "./llm.mjs"
 import { readFile } from "node:fs/promises"
@@ -1417,6 +1418,20 @@ async function toolGenerate(ctx, args = {}) {
     const rawPath = str(args.filePath || args.file).trim()
     if (!rawPath) return { ok: false, error: "upload 需要 filePath（本机文件路径；相对路径按工作目录解析）" }
     const abs = isAbsolute(rawPath) ? rawPath : resolvePath(str(ctx?.directory) || process.cwd(), rawPath)
+    // 1.3.19：这个动作会把本机字节发到 RunningHub 的 CDN。原先只按扩展名猜
+    // fileType（认不出就当 image），于是 `filePath: ~/.config/magpie/plugin-auth.json`
+    // 这种调用会被当作「图片」原样上传，等于把账号凭据交给第三方。
+    // 两道闸：① 媒体扩展名白名单；② 凭据目录/文件名黑名单（黑名单优先）。
+    const source = checkUploadSource(abs)
+    if (!source.ok) {
+      return {
+        ok: false,
+        error: source.error,
+        ...(source.supported ? { supported: source.supported } : {}),
+        hint: "把要上传的图片/音频/视频先复制到工作目录再传。"
+      }
+    }
+    const mediaType = source.type
     let bytes
     try {
       bytes = await readFile(abs)
@@ -1432,10 +1447,17 @@ async function toolGenerate(ctx, args = {}) {
     const AUDIO_EXT = new Set([".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"])
     const VIDEO_EXT = new Set([".mp4", ".mov", ".webm", ".mkv", ".avi"])
     const ZIP_EXT = new Set([".zip"])
-    const fileType = str(args.fileType || args.file_type).trim().toLowerCase() ||
-      (AUDIO_EXT.has(ext) ? "audio" : VIDEO_EXT.has(ext) ? "video" : ZIP_EXT.has(ext) ? "zip" : "image")
+    const fileType = str(args.fileType || args.file_type).trim().toLowerCase() || mediaType
     if (!["image", "audio", "video", "zip"].includes(fileType)) {
       return { ok: false, error: `fileType 只能是 image | audio | video | zip（收到 ${fileType}）` }
+    }
+    // 声明类型必须和扩展名一致：否则可以把 .mp3 声明成 image 让上游按错误类型落库。
+    if (fileType !== mediaType) {
+      return {
+        ok: false,
+        error: `fileType=${fileType} 与扩展名 ${ext} 推断出的 ${mediaType} 不一致`,
+        hint: "省略 fileType，让它按扩展名自动判定。"
+      }
     }
     const form = new FormData()
     const name = basename(abs) || `upload${ext || ""}`
