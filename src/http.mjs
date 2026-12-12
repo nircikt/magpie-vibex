@@ -73,9 +73,15 @@ export async function request(options) {
     headers = {},
     body,
     timeoutMs = 30_000,
+    // 1.3.20：响应体字节护栏。所有 request() 路径（登录验真、目录、站点工具）共用，
+    // 上游/中间代理回 200 后狂灌 chunk 时，旧的 `text += decode(...)` 没有上限：
+    // 实测 15MB 在 1000ms timeout 内仍返回 ok，1MB/1ms 直接 Invalid string length。
+    // 超限按「上游响应不合规」收口（413），并 cancel 底层 reader，别继续吃流量。
+    maxBytes = 2 * 1024 * 1024,
     fetchImpl,
     signal: outer
   } = options
+  const byteLimit = num(maxBytes, 2 * 1024 * 1024) > 0 ? num(maxBytes, 2 * 1024 * 1024) : 2 * 1024 * 1024
   const doFetch = pickFetch(fetchImpl)
   // body 读取也在同一超时护栏内：headers 秒回但 body 涓流挂死时同样到点收口（P1）。
   const guard = timeoutSignal(numMs(timeoutMs, 30_000), outer)
@@ -154,20 +160,36 @@ export async function request(options) {
 
   let text = ""
   let reader = null
+  let oversized = false
   try {
     if (typeof response?.body?.getReader === "function") {
       reader = response.body.getReader()
       const decoder = new TextDecoder()
+      let received = 0
       for (;;) {
         const part = await Promise.race([reader.read(), stopped])
         if (part.done) break
+        received += part.value?.byteLength ?? 0
+        if (received > byteLimit) {
+          oversized = true
+          break
+        }
         text += decoder.decode(part.value, { stream: true })
       }
-      text += decoder.decode()
-      reader.releaseLock()
+      if (oversized) {
+        try { await reader.cancel() } catch {}
+      } else {
+        text += decoder.decode()
+      }
+      try { reader.releaseLock() } catch {}
       reader = null
     } else {
-      text = await Promise.race([response.text(), stopped])
+      const raw = await Promise.race([response.text(), stopped])
+      if (typeof raw === "string" && Buffer.byteLength(raw, "utf8") > byteLimit) {
+        oversized = true
+      } else {
+        text = raw
+      }
     }
   } catch (error) {
     clean()
@@ -186,6 +208,23 @@ export async function request(options) {
     }
   }
   clean()
+  if (oversized) {
+    // 明确告诉调用方「上游回了不合规的大响应」，而不是把半截 JSON 当 ok 解析。
+    try {
+      if (reader) reader.cancel().catch(() => {})
+      else response.body?.cancel?.()?.catch?.(() => {})
+    } catch {}
+    return {
+      ok: false,
+      status: 413,
+      reason: "http",
+      headers: response.headers,
+      error: `响应体超过 ${byteLimit} 字节上限，已中止读取`,
+      oversized: true,
+      text: "",
+      json: null
+    }
+  }
   let json = null
   if (text) {
     try {

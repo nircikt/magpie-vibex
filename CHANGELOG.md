@@ -1,5 +1,37 @@
 # CHANGELOG
 
+## 1.3.20 — 2026-12-12
+
+**通用 HTTP 出口补响应体字节护栏（P2）。**
+
+### 缺陷：`request()` 读响应体没有上限，200 + 狂灌 chunk 就能吃爆内存
+
+`src/http.mjs` 的 reader 循环只有 `text += decoder.decode(part.value, { stream: true })`，
+除超时/取消外没有任何累计字节闸；`response.text()` 分支同样无上限。这是登录验真、模型目录、
+站点工具共用的出口，覆盖面比只给网关用的 `readCappedText` 大得多。
+
+实测（Node v24.21.0，注入 fetchImpl）：
+
+| 场景 | 旧版结果 |
+|---|---|
+| 1MB chunk / 1ms，`timeoutMs=1000` | `reason:"network"`，`Invalid string length`（超时前就被字符串上限打爆） |
+| 256KB×40 = 10MB，`timeoutMs=2000` | `reason:"ok"`，`textLength: 10485760` |
+| 256KB×60 = 15MB，`timeoutMs=1000` | `reason:"ok"`，`textLength: 15728640`（超时完全挡不住） |
+
+### 修复
+
+- `request()` 新增 `maxBytes`（默认 2 MiB；`0`/负数/非数一律回落 2 MiB，不允许变成「不限」）。
+- 流式分支按 `part.value.byteLength` 累计，超限即 `reader.cancel()` 并中止；非流式分支按
+  `Buffer.byteLength(raw, "utf8")` 判定。
+- 超限返回 `{ ok:false, status:413, reason:"http", oversized:true, text:"", json:null, error }`，
+  不再把半截响应交给 `JSON.parse`，也不会被当成 `ok`。
+
+### 回归
+
+新增 `tests/audit-round11-body-cap.test.mjs`（5 条）：流式超限收口 + cancel、未超限行为不变、
+非流式分支受保护、默认值与 0/负数回落、源码静态锁。旧源跑该文件 4/5 红，新源 5/5 绿；
+全量 `node --test` **503 → 508** 全绿。
+
 ## 1.3.19 — 2026-12-12
 
 **upload 动作加两道闸；工厂不再丢宿主 input.directory。**
