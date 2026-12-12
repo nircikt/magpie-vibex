@@ -89,6 +89,56 @@ export function invalidateAppsCache(token) {
   metaCache.delete(key)
 }
 
+// 1.3.21：平台会把空闲容器停机（status_cached 翻 not_created，但 app 条目仍在、created_at 是旧的）。
+// 旧版把「全 not_created」一律当新建冷启动的瞬时态只等不唤醒——停机旧容器永远没人 /start，
+// 免费通道卡死 503「都在部署中」（实测 2026-12-12：8 个 app 全 not_created、created_at 12-10/12-11）。
+// 这里对「创建已久却 not_created」的停机容器主动 POST /start（createDefaultApp 同款端点）：
+// fire-and-forget + 按账号单飞 + 冷却，绝不阻塞探测请求；409 APP_LIFECYCLE_BUSY / 客户端超时都视为
+// 已触发（服务端会继续部署，实测），只有真鉴权拒绝才如实上报 reason:auth 接上现成自愈。
+const APP_WAKE_SLOT = "magpie.vibex.appWake"
+const appWakeInflight = globalThis[APP_WAKE_SLOT] instanceof Map ? globalThis[APP_WAKE_SLOT] : (globalThis[APP_WAKE_SLOT] = new Map())
+const APP_WAKE_AT_SLOT = "magpie.vibex.appWakeAt"
+const appWakeAt = globalThis[APP_WAKE_AT_SLOT] instanceof Map ? globalThis[APP_WAKE_AT_SLOT] : (globalThis[APP_WAKE_AT_SLOT] = new Map())
+const WAKE_COOLDOWN_MS = 90_000
+// created_at 早于该窗口仍 not_created = 被停机的旧容器（新建冷启动一般 2-10 分钟内就绪）。
+const STALE_APP_MS = 10 * 60_000
+const WAKE_START_BUDGET_MS = 12_000
+
+// 测试 beforeEach 复位（globalThis 缓存与配套记录同寿命，V6）。
+export function resetAppWake() {
+  appWakeInflight.clear()
+  appWakeAt.clear()
+}
+
+export async function wakeStoppedApps({ token, fetchImpl, appIds } = {}) {
+  const key = accountKeyOf(token)
+  const ids = [...new Set((Array.isArray(appIds) ? appIds : []).map((id) => str(id)).filter(Boolean))].slice(0, MAX_PARALLEL_APPS)
+  if (!ids.length) return { ok: false, reason: "input" }
+  if (Date.now() - (appWakeAt.get(key) ?? 0) < WAKE_COOLDOWN_MS) return { ok: false, reason: "cooldown" }
+  let task = appWakeInflight.get(key)
+  if (task) return task
+  appWakeAt.set(key, Date.now())
+  task = (async () => {
+    let triggered = 0
+    for (const id of ids) {
+      const res = await request({
+        url: `${API}/apps/${encodeURIComponent(id)}/start`,
+        method: "POST",
+        headers: vibexHeaders(token, { "content-type": "application/json" }),
+        body: {},
+        fetchImpl,
+        timeoutMs: WAKE_START_BUDGET_MS
+      })
+      if (isVibexAuthFailure(res.json)) return { ok: false, reason: "auth", triggered }
+      // 409（已有 start 在跑）/ 超时 / 网络断：服务端仍会部署，视为已触发。
+      triggered += 1
+    }
+    return { ok: true, triggered }
+  })().finally(() => appWakeInflight.delete(key))
+  appWakeInflight.set(key, task)
+  return task
+}
+
 // 1.3.12：共享单飞任务不继承任何调用方的 signal/预算（fetchCatalog 1.3.5 / createAppOnce 同款铁律）——
 // 旧版首个调用方的 signal/timeoutMs 原样进共享任务：A 取消 → 未取消的 B 也拿 aborted；
 // A 只剩 30ms → 5s 预算的 B 同样 30ms 超时。现在共享任务固定宽超时、无 signal，
@@ -176,7 +226,21 @@ async function fetchAppMetasUncached({ token, fetchImpl, signal, timeoutMs } = {
     (entry) => entry && typeof entry === "object" && !/delet|not_created/iu.test(str(entry.status_cached || entry.status))
   )
   if (apps.length > 0 && usable.length === 0) {
-    // 1.3.3：这是**瞬时**状态（新建项目后几分钟内必然全部 not_created/deleting），
+    // 1.3.21：区分「新建冷启动」与「旧容器被平台停机」。后者只等不唤醒会永久卡死 503，
+    // 对创建已久的停机容器主动 /start（fire-and-forget，单飞+冷却），再如实报瞬时 busy。
+    const now = Date.now()
+    const staleIds = apps
+      .filter((a) => {
+        const t = Date.parse(str(a?.created_at))
+        return Number.isFinite(t) && now - t > STALE_APP_MS
+      })
+      .map((a) => str(a.app_id))
+      .filter(Boolean)
+    if (staleIds.length) {
+      wakeStoppedApps({ token, fetchImpl, appIds: staleIds }).catch(() => {})
+      return { ok: false, error: "VibeX 项目容器已停机（not_created），已自动触发启动，冷启动约 2-10 分钟，稍后重试", reason: "busy" }
+    }
+    // 1.3.3：新建项目后几分钟内必然全部 not_created/deleting，是瞬时态（createDefaultApp 已顺手 /start）。
     // 必须带瞬时的 reason 语义。旧写法不带 reason → codingChat 回落 "meta" → llm 侧没有 meta 分支
     // → 落到 502「该模型坏了」，宿主计入失败率并把它搁置，用户看到红 ✗ 且短时间内不再尝试。
     return { ok: false, error: "VibeX 项目容器都在部署中（not_created），稍后重试", reason: "busy" }

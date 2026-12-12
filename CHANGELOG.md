@@ -1,5 +1,34 @@
 # CHANGELOG
 
+## 1.3.21 — 2026-12-12
+
+**停机旧容器自愈（P1）：平台回收空闲容器后免费通道不再永久卡死 503。**
+
+### 缺陷：「全 not_created」被一律当新建冷启动，只等不唤醒
+
+`fetchAppMetasUncached` 把「账号下全部 app 都 not_created」当成新建项目后几分钟内的瞬时态，
+回 503+kept「容器都在部署中」并刻意不再建 app（1.3.3 防越建越多）。但平台还会把**跑过的空闲容器停机**
+（`status_cached` 翻 not_created，app 条目仍在、`created_at` 是旧的）——这是第三种上游状态，旧分支没覆盖：
+没有任何路径对停机旧容器调 `POST /apps/<id>/start`（该端点只在 `createDefaultApp` 建新 app 时顺手调），
+于是容器永远没人启动，每次探测都 503「都在部署中」。
+
+实测（2026-12-12）：账号 8 个 app 全 not_created、created_at 12-10/12-11；手动 `/start` 后 2-3 分钟逐个翻 running，
+`magpie provider test vibex` 恢复 ✓ chat 4.3s。`/start` 是慢同步调用，重复调用回 409 `APP_LIFECYCLE_BUSY`（幂等）。
+
+### 修复
+
+- `ws-bridge.mjs` 新增 `wakeStoppedApps()`：对「created_at 早于 10 分钟仍 not_created」的停机容器主动 `/start`，
+  fire-and-forget + 按账号单飞 + 90s 冷却 + 封顶 `MAX_PARALLEL_APPS`(5)，绝不阻塞探测请求；
+  409/客户端超时视为已触发（服务端继续部署），真 412 信封回 `reason:auth` 接现成自愈。
+- 全 not_created 分支区分新旧：旧容器 → 触发唤醒 + 文案「已停机，已自动触发启动，冷启动约 2-10 分钟」；
+  新建冷启动 → 保持原「都在部署中」文案（createDefaultApp 已启动，不重复 /start）。
+- 新增 `resetAppWake()` 供测试复位 globalThis 单飞/冷却记录。
+
+### 验证
+
+`tests/round21-wake-stopped-1321.test.mjs` 9 条（停机触发/冷却/新建不触发/409 幂等/412 auth/单飞/封顶 5/running 正常/空入参）；
+全量 517/517 绿，`scripts/check.mjs` PASS（离线、35 模型、17 工具、4 登录）。
+
 ## 1.3.20 — 2026-12-12
 
 **通用 HTTP 出口补响应体字节护栏（P2）。**
