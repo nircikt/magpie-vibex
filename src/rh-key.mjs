@@ -6,11 +6,8 @@ import { isVibexAuthFailure, request, str } from "./http.mjs"
 //   POST /uc/apiKey/get        {type:"SHARED"|"EXCLUSIVE"} → 掩码 key（xxxx****xxxx），只能看不能用
 //   POST /uc/apiKey/createConsumer {}                      → 首次创建个人 key，data 就是完整 32 位 key
 //                                                            已存在时返回 code 301 PARAMS_INVALID（不会重复创建）
-//   GET  /uc/openapi/reset                                 → 重置个人 key 并返回完整新 key（旧 key 立即失效）
 // 注意：这些接口只认 **www.runninghub.cn 域** 的 Rh-Accesstoken；
 // 同一账号的 vibex 域令牌在 UC 上返回 412 TOKEN_INVALID，但 www 令牌在 /vc/api 上完全可用（实测）。
-
-export const KEY_HINT = `模型对话需要 RunningHub API Key。插件可自动创建（vibex_api_key action=create），或到 ${API_KEY_PAGE} 手动复制。`
 
 function ucHeaders(token) {
   const value = str(token)
@@ -116,31 +113,12 @@ export async function createConsumerKey(token, { fetchImpl, signal, timeoutMs = 
   // data 可能是字符串（完整 key）或对象（{apiKey}）：str(对象) 得 "[object Object]" 会压掉对象兜底。
   const key = typeof json.data === "string" ? json.data.trim() : str(json.data?.apiKey)
   if (bizCodeOf(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "create" }
-  if (bizCodeOf(json.code) === 301) return { ok: false, exists: true, error: "个人 API Key 已存在（接口只返回掩码）；要拿完整 key 需重置（action=reset，旧 key 会失效）" }
+  if (bizCodeOf(json.code) === 301) return { ok: false, exists: true, error: "个人 API Key 已存在（接口只返回掩码）；要拿完整 key 需到 https://www.runninghub.cn/user-center/api-key 重置（旧 key 会失效）" }
   return authTagged(result, json, str(json.msg) || "创建 API Key 失败")
 }
 
-/** 破坏性：重置个人 API Key，旧 key 立即失效。必须由用户显式确认。 */
-export async function resetOpenapiKey(token, { fetchImpl, signal, timeoutMs = 20_000 } = {}) {
-  if (!token) return { ok: false, error: "未登录" }
-  const result = await request({
-    url: `${UC}/openapi/reset`,
-    headers: ucHeaders(token),
-    timeoutMs,
-    fetchImpl,
-    signal
-  })
-  const json = result.json ?? {}
-  const key = typeof json.data === "string" ? json.data.trim() : str(json.data?.apiKey)
-  if (bizCodeOf(json.code) === 0 && isFullKey(key)) return { ok: true, key, source: "reset" }
-  // 重置是破坏性写操作：这里只标 reason:"auth"（让上层提示重新登录），**不**标 authRejected ——
-  // 自动重跑会在用户拿到 key 之后再轮换一次，把刚给出的 key 当场作废。
-  const tagged = authTagged(result, json, str(json.msg) || "重置 API Key 失败")
-  return { ...tagged, authRejected: undefined }
-}
-
 /**
- * 登录/工具里用的自动解析：只做非破坏的 create。
+ * 登录里用的自动解析：只做非破坏的 create。
  * 已有 key 但插件没存过完整值时，返回 needsReset，让用户决定要不要重置。
  */
 export async function resolveChatKey(token, { fetchImpl, signal, timeoutMs } = {}) {

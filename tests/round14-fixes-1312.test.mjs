@@ -7,7 +7,6 @@ import { join } from "node:path"
 
 import { createLoader, toModelEntry, clearCatalogCache } from "../src/llm.mjs"
 import { modelEntries, configureProvider } from "../src/models.mjs"
-import { buildTools } from "../src/tools.mjs"
 import { fetchAppMetas, invalidateAppsCache, flattenMessagesWithMeta, poolInternals } from "../src/ws-bridge.mjs"
 import { scanLocalTokens, fileScanInternals } from "../src/local-import.mjs"
 import { seedRefreshToken } from "../src/renew.mjs"
@@ -67,34 +66,6 @@ test("并发 401 重建守卫：晚到的 401 不得抹掉别人刚重建的新 
     assert.equal(c.status, 200, "后续请求必须仍拿新 key（修前被抹回死 key 永久 401）")
     assert.ok(creates <= 2, `create 至多 2 次（修前 3 次且全 301 卡死），实际 ${creates}`)
   } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("app_action delete / app_create 成功后作废免费通道 apps memo + 池缓存（修前池 TTL 60s 内仍选已删 app）", async () => {
-  const dir = tempDir()
-  try {
-    writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ vibex: { key: WEB, metadata: { vibexToken: WEB, userId: "1234567" } } }))
-    const key = poolInternals.accountKeyOf(WEB)
-    const seed = () => {
-      poolInternals.appsMemo.set(key, { value: { ok: true, metas: [{ app_id: "app-x", host_ip: "10.1.2.3" }] }, at: Date.now() })
-      poolInternals.appPoolCache.set(key, { metas: [{ app_id: "app-x", host_ip: "10.1.2.3" }], at: Date.now() })
-    }
-    const okFetch = async () => jr({ code: 0, data: { app: { app_id: "app-new", name: "n" } } })
-    const tools = buildTools({ directory: dir, fetchImpl: okFetch })
-    seed()
-    const del = await tools.app_action.execute({ action: "delete", appId: "app-x", confirm: true })
-    assert.equal(del.ok, true, JSON.stringify(del))
-    assert.equal(poolInternals.appsMemo.has(key), false, "delete 后 memo 必须作废")
-    assert.equal(poolInternals.appPoolCache.has(key), false, "delete 后池缓存必须作废")
-    seed()
-    const cre = await tools.app_create.execute({ name: "n" })
-    assert.equal(cre.ok, true, JSON.stringify(cre))
-    assert.equal(poolInternals.appsMemo.has(key), false, "create 后 memo 必须作废")
-    assert.equal(poolInternals.appPoolCache.has(key), false, "create 后池缓存必须作废")
-  } finally {
-    poolInternals.appsMemo.clear()
-    poolInternals.appPoolCache.clear()
     rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -180,60 +151,6 @@ test("权威 input_modalities 含 file：document 标志/provider.models/静态�
   assert.equal(stat.attachment, true)
 })
 
-// ---------------------------------------------------------------- price-preview 形状守卫
-
-function keyStore() {
-  const dir = tempDir()
-  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ vibex: { key: API_KEY, metadata: {} } }))
-  return dir
-}
-
-test("price-preview：200 缺价如实 ok:false；业务错带 note/action/endpoint；未报字段不编造", async () => {
-  const dir = keyStore()
-  try {
-    const empty = buildTools({ directory: dir, fetchImpl: async () => jr({ code: 0, data: {} }) })
-    const out = await empty.generate.execute({ action: "price-preview", endpoint: "rhart-image-n-pro/text-to-image", input: { prompt: "cat" } })
-    assert.equal(out.ok, false, "缺任何价格信息必须如实失败")
-    assert.match(String(out.note), /不影响 submit/u)
-    const biz = buildTools({ directory: dir, fetchImpl: async () => jr({ code: 1007, errorMessage: "params invalid" }) })
-    const bz = await biz.generate.execute({ action: "price-preview", endpoint: "rhart-image-n-pro/text-to-image", input: {} })
-    assert.equal(bz.ok, false)
-    assert.match(String(bz.note), /不影响 submit/u)
-    assert.equal(bz.action, "price-preview")
-    assert.equal(bz.endpoint, "rhart-image-n-pro/text-to-image")
-    const partial = buildTools({ directory: dir, fetchImpl: async () => jr({ code: 0, data: { priceText: "0.12 元" } }) })
-    const pt = await partial.generate.execute({ action: "price-preview", endpoint: "rhart-image-n-pro/text-to-image", input: {} })
-    assert.equal(pt.ok, true)
-    assert.equal(pt.priceText, "0.12 元")
-    assert.equal(pt.currency, void 0, "未报 currency 不得写死 CNY")
-    assert.equal(pt.freeLimit, void 0, "未报 freeLimit 不得写死 false")
-    assert.equal(pt.estimatedPrice, undefined)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("generate query 超时：timed_out:true + 再查一次指引（任务可能仍在跑）", async () => {
-  const dir = keyStore()
-  try {
-    const hangFetch = (_url, init) =>
-      new Promise((_resolve, reject) => {
-        const sig = init?.signal
-        const fire = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }))
-        if (sig?.aborted) return fire()
-        sig?.addEventListener("abort", fire, { once: true })
-      })
-    const hang = buildTools({ directory: dir, fetchImpl: hangFetch })
-    const out = await hang.generate.execute({ action: "query", taskId: "123456" }, { budgetMs: 5_000 })
-    assert.equal(out.ok, false)
-    assert.equal(out.reason, "timeout")
-    assert.equal(out.timed_out, true)
-    assert.match(String(out.hint), /再 query/u)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
 // ---------------------------------------------------------------- 纯 key 账号 401 kept
 
 test("纯 API Key 账号网关 401：必须带 X-Magpie-Sign-In: kept（修前裸 401 标死账号）", async () => {
@@ -245,22 +162,6 @@ test("纯 API Key 账号网关 401：必须带 X-Magpie-Sign-In: kept（修前�
     const res = await auth.fetch(URL_CHAT, { method: "POST", body: JSON.stringify({ model: "glm-5.2", messages: [] }) })
     assert.equal(res.status, 401)
     assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-// ---------------------------------------------------------------- degraded 空集标注
-
-test("models 工具 degraded：warning 必须说明新能力位未知、空集不代表真实无支持", async () => {
-  const dir = keyStore()
-  try {
-    const tools = buildTools({ directory: dir, fetchImpl: async () => { throw new Error("network down") } })
-    const out = await tools.models.execute({ webSearch: true })
-    assert.equal(out.degraded, true)
-    assert.equal(out.matched, 0)
-    assert.match(String(out.warning), /未知/u)
-    assert.match(String(out.warning), /空集不代表真实无支持/u)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

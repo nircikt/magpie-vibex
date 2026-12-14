@@ -1,8 +1,10 @@
-# VibeX 功能与活动速览（插件用户视角）
+# VibeX 功能与活动速览（站点调研存档）
 
-> 本文档是 `vibex-re/ACTIVITIES.md` 的蒸馏版（2026-12-10 调研）。**完整逆向证据见仓库 vibex-re 会话产物**（CONTRACT.md、ACTIVITIES.md 与 `vibex-re/data/gallery.json`）。
+> 本文档是 `vibex-re/ACTIVITIES.md` 的蒸馏版（2026-12-10 调研存档。**完整逆向证据见仓库 vibex-re 会话产物**（CONTRACT.md、ACTIVITIES.md 与 `vibex-re/data/gallery.json`）。
+>
+> **1.4.0 起插件已精简为纯 provider（对话模型 + 登录 + 额度卡片），站点管理工具面整体移除。** 下文「插件覆盖」列提到的工具均为 1.3.x 历史形态，现请在 VibeX / RunningHub 网页操作对应功能；站点枚举与活动数据仍作参考存档。
 
-## 功能面 → 插件工具对照
+## 功能面 → 插件覆盖（1.3.x 历史对照）
 
 | 站点功能 | 插件覆盖 | 说明 |
 |---|---|---|

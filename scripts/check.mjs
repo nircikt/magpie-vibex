@@ -109,17 +109,9 @@ try {
   check(typeof plugin.auth?.usage === "function", "缺少 auth.usage")
   check(plugin.provider?.id === "vibex", "provider.id 必须是 vibex")
   check(typeof plugin.provider?.models === "function", "缺少 provider.models")
-  const toolNames = Object.keys(plugin.tool ?? {})
-  check(toolNames.length === 17, `工具数必须精确 17（当前 ${toolNames.length}）`)
-  check(!toolNames.some((name) => name.startsWith("vibex_")), "工具名不许自带 vibex_ 前缀（宿主会再加 magpie-vibex_，双前缀反模式）")
-
-  for (const [name, tool] of Object.entries(plugin.tool ?? {})) {
-    check(/^[a-z][a-z0-9_]{0,47}$/u.test(name), `工具名不合法：${name}`)
-    check(typeof tool.description === "string" && tool.description.length > 10, `${name} 描述太短`)
-    check(tool.args?.type === "object", `${name} 的 args 必须是 JSON Schema object`)
-    check("required" in (tool.args ?? {}) ? Array.isArray(tool.args.required) : true, `${name} required 必须是数组`)
-    check(typeof tool.execute === "function", `${name} 缺少 execute`)
-  }
+  // 1.4.0 精简：站点工具面（宿主经 /mcp/magpie/tools 暴露的 tool 钩子）已整体移除，
+  // 插件只保留 provider/auth/usage。回归闸：tool 钩子不得复活。
+  check(plugin.tool === undefined, "精简版不得再导出 tool 钩子（MCP 工具面已移除）")
 
   // 登录项契约：api 型 authorize 必须快（不允许长网络等待）
   const methods = plugin.auth.methods
@@ -160,47 +152,6 @@ try {
   const apiKeyLoader = await plugin.auth.loader(async () => ({ key: FAKE_API_KEY }))
   check(apiKeyLoader.baseURL === "https://llm.runninghub.cn/v1", "CN 网关地址不对")
   check(apiKeyLoader.apiKey === FAKE_API_KEY, "API Key 没透传")
-
-  // 工具 execute 必须接收宿主 ctx（abort 透传）
-  let sawSignal = false
-  {
-    const { TOOL_DEFINITIONS, buildTools } = await import(url4(join(ROOT, "src/tools.mjs")))
-    const original = TOOL_DEFINITIONS.account.execute
-    TOOL_DEFINITIONS.account.execute = async (ctx) => {
-      sawSignal = "abort" in (ctx ?? {}) || "directory" in (ctx ?? {})
-      return { ok: true }
-    }
-    const tools = buildTools()
-    await tools.account.execute({}, { abort: new AbortController().signal, directory: "X" })
-    TOOL_DEFINITIONS.account.execute = original
-    check(sawSignal, "buildTools 的 execute 包装必须把宿主 ctx（abort/directory）传进去")
-  }
-
-  // 1.3.12：工具 schema 静态闸——顶层 args 必须 additionalProperties:false（宿主按声明裁剪入参，
-  // 漏声明的字段会被静默丢掉）；嵌套对象 schema 必须显式声明 additionalProperties（布尔）；
-  // enum 必须是非空字符串数组。防「schema 与 execute 漂移」类缺陷（1.3.5 limit/offset 同款）复发。
-  {
-    const { TOOL_DEFINITIONS } = await import(url4(join(ROOT, "src/tools.mjs")))
-    const problems = []
-    const walkSchema = (node, path) => {
-      if (!node || typeof node !== "object") return
-      if (node.type === "object" || node.properties) {
-        if (typeof node.additionalProperties !== "boolean") problems.push(`${path} 缺显式 additionalProperties`)
-        for (const [key, sub] of Object.entries(node.properties ?? {})) walkSchema(sub, `${path}.${key}`)
-      }
-      if (node.enum !== undefined) {
-        if (!Array.isArray(node.enum) || node.enum.length === 0 || node.enum.some((x) => typeof x !== "string")) {
-          problems.push(`${path}.enum 必须是非空字符串数组`)
-        }
-      }
-      if (node.items) walkSchema(node.items, `${path}[]`)
-    }
-    for (const [name, def] of Object.entries(TOOL_DEFINITIONS)) {
-      if (def.args?.additionalProperties !== false) problems.push(`${name}.args 必须 additionalProperties:false`)
-      walkSchema(def.args, name)
-    }
-    check(problems.length === 0, `工具 schema 闸：${problems.slice(0, 6).join("；")}`)
-  }
 
   // 零真实网络断言：整个自检期间 globalThis.fetch 已被 stub 替换，
   // 所有网络意图都只进 networkLog；这里如实列出供人工复核。
@@ -248,7 +199,6 @@ try {
   }
 
   notes.push(`模型静态表：${Object.keys(table).length} 个`)
-  notes.push(`工具：${toolNames.length} 个`)
   notes.push(`登录方式：${methods.length} 条`)
 } finally {
   globalThis.fetch = realFetch

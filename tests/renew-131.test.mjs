@@ -14,7 +14,6 @@ import {
 } from "../src/renew.mjs"
 import { readSession, sessionPath, writeSession } from "../src/session.mjs"
 import { methodsHook } from "../src/methods.mjs"
-import { refreshWebToken } from "../src/tools.mjs"
 
 // 1.3.1 回归：审计发现的 HIGH/MEDIUM 项。全合成令牌，零真实网络。
 delete process.env.VIBEX_AUTH_STORE
@@ -226,31 +225,6 @@ test("1.3.1 保活：按 directory 各装一份（同目录幂等），stopKeepa
     stopKeepalive()
   }
 })
-
-// ---------------------------------------------------------------- 工具层服务端优先
-
-test("1.3.1 tools.refreshWebToken：有 refresh_token 时走服务端续期，不需要浏览器", async () => {
-  const dir = tempDir()
-  try {
-    const browser = mkToken("2130886569337647105", 600, "browser")
-    const refresh = mkToken("2130886569337647105", 172800, "refresh")
-    const minted = mkToken("2130886569337647105", 86400, "minted")
-    writeSession(dir, { webToken: browser, refreshToken: refresh, userId: "2130886569337647105" })
-    const fetchImpl = async (url) => {
-      assert.match(String(url), /\/uc\/token\/refresh$/u)
-      return new Response(envelope(minted, mkToken("2130886569337647105", 172800, "r2")), { status: 200 })
-    }
-    const result = await refreshWebToken({ directory: dir, fetchImpl })
-    assert.equal(result.ok, true, JSON.stringify(result).slice(0, 200))
-    assert.equal(result.source, "server-refresh")
-    assert.equal(result.token, minted)
-    assert.equal(readSession(dir).webToken, minted)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-// ---------------------------------------------------------------- 常量
 
 test("1.3.1 常量：续期提前量窄于令牌寿命，保活提前量覆盖整夜空闲", () => {
   assert.ok(RENEW_AHEAD_MS > 0 && RENEW_AHEAD_MS < 24 * 3600 * 1000)

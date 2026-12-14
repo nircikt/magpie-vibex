@@ -310,7 +310,7 @@ test("fetchAppMeta：取第一个 app 组装 meta；空 apps 给建站指引", a
   poolInternals.appsMemo.clear()
   const empty = await fetchAppMeta({ token: TOKEN, fetchImpl: async () => new Response(JSON.stringify({ apps: [] }), { status: 200 }) })
   assert.equal(empty.ok, false)
-  assert.match(empty.error, /vibex_app_create/u)
+  assert.match(empty.error, /vibex\.runninghub\.cn/u)
 })
 
 test("switchCodingModel：PATCH llm-provider，body 带 llm_test:false；200 信封业务码归一", async () => {

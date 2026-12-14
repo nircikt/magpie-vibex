@@ -10,13 +10,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { verifyWebToken } from "../src/auth.mjs"
-import { createVibexClient } from "../src/vibex.mjs"
 import { apiKeyStatus, createConsumerKey } from "../src/rh-key.mjs"
 import { serverRefresh, ensureFreshWeb } from "../src/renew.mjs"
 import { accountSession } from "../src/store.mjs"
 import { writeSession, readSession, listSessionFingerprints } from "../src/session.mjs"
 import { usageHook } from "../src/usage.mjs"
-import { buildTools } from "../src/tools.mjs"
 import { codingChat } from "../src/ws-bridge.mjs"
 
 const b64url = (obj) => Buffer.from(JSON.stringify(obj), "utf8").toString("base64url")
@@ -36,50 +34,6 @@ test("verifyWebToken：200+412 TOKEN_INVALID 信封判 auth（P1）", async () =
   })
   assert.equal(result.ok, false)
   assert.equal(result.reason, "auth")
-})
-
-// ---- vibex 客户端：裸 403（WAF/限流，HTML）不是鉴权拒绝 ----
-test("vibex.call：裸 403 HTML 不判 auth、不带 authRejected", async () => {
-  const client = createVibexClient({
-    token: "fake-token",
-    fetchImpl: async () => new Response("<html>blocked</html>", { status: 403, headers: { "content-type": "text/html" } })
-  })
-  const result = await client.call("/me/wallet-balance")
-  assert.equal(result.ok, false)
-  assert.notEqual(result.reason, "auth")
-  assert.notEqual(result.authRejected, true)
-})
-
-test("vibex.call：JSON 形 WAF 403（无鉴权信封）不判 auth", async () => {
-  const client = createVibexClient({
-    token: "fake-token",
-    fetchImpl: async () => jsonRes({ error: "throttled" }, 403)
-  })
-  const result = await client.call("/me/wallet-balance")
-  assert.equal(result.ok, false)
-  assert.notEqual(result.reason, "auth")
-  assert.notEqual(result.authRejected, true)
-})
-
-test("vibex.call：带鉴权信封的 403 仍判 auth + authRejected", async () => {
-  const client = createVibexClient({
-    token: "fake-token",
-    fetchImpl: async () => jsonRes({ code: 403, msg: "TOKEN_MISSION" }, 403)
-  })
-  const result = await client.call("/me/wallet-balance")
-  assert.equal(result.ok, false)
-  assert.equal(result.reason, "auth")
-  assert.equal(result.authRejected, true)
-})
-
-test("vibex.call：429 透传 Retry-After", async () => {
-  const client = createVibexClient({
-    token: "fake-token",
-    fetchImpl: async () => jsonRes({ code: 429, msg: "rate limited" }, 429, { "retry-after": "30" })
-  })
-  const result = await client.call("/me/wallet-balance")
-  assert.equal(result.ok, false)
-  assert.equal(result.retryAfter, "30")
 })
 
 // ---- rh-key：裸 403 不判 auth；200 业务失败 reason 不再是矛盾的 "ok" ----
@@ -198,73 +152,6 @@ test("usageHook：积分源失败、Lite 正常 → 明示积分没取到（不�
     const value = await hook(async () => ({ metadata: { vibexToken: token, userId: "u-partial" } }))
     assert.ok(Array.isArray(value.windows) && value.windows.length >= 1)
     assert.match(value.error, /积分本次没取到/u)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-// ---- tools：apps offset/matched；app_detail checkpointTotal；generate 502 ambiguous ----
-function webStore(sub, key) {
-  const dir = tempDir("vibex-r9-tools-")
-  const token = key || fakeJwt({ sub, exp: FUTURE })
-  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ vibex: { key: token, metadata: { vibexToken: token, userId: sub } } }))
-  return dir
-}
-
-test("apps：带 query 回 matched，offset 翻页 + hasMore", async () => {
-  const dir = webStore("7")
-  try {
-    const tools = buildTools({
-      directory: dir,
-      fetchImpl: async () => jsonRes({ apps: [
-        { app_id: "app-1", name: "alpha", status_cached: "running" },
-        { app_id: "app-2", name: "beta" }
-      ] })
-    })
-    const filtered = await tools.apps.execute({ query: "alpha", limit: 1 })
-    assert.equal(filtered.total, 2)
-    assert.equal(filtered.matched, 1)
-    assert.equal(filtered.apps.length, 1)
-    const page2 = await tools.apps.execute({ limit: 1, offset: 1 })
-    assert.equal(page2.apps[0].id, "app-2")
-    assert.equal(page2.hasMore, false)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("app_detail：检查点只回前 20 条但带 checkpointTotal 总数", async () => {
-  const dir = webStore("7")
-  try {
-    const checkpoints = Array.from({ length: 25 }, (_, i) => ({ commit: `c${i}`, turn: i, subject: `s${i}` }))
-    const tools = buildTools({
-      directory: dir,
-      fetchImpl: async (url) => {
-        const u = String(url)
-        if (u.includes("/checkpoints")) return jsonRes({ checkpoints })
-        if (u.includes("/capabilities")) return jsonRes({ required: [], optional: [] })
-        return jsonRes({ app_id: "app-1", name: "demo" })
-      }
-    })
-    const out = await tools.app_detail.execute({ appId: "app-1" })
-    assert.equal(out.ok, true)
-    assert.equal(out.checkpoints.length, 20)
-    assert.equal(out.checkpointTotal, 25)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("generate submit：502 经代理 → ambiguous（上游可能已建任务扣费）", async () => {
-  const dir = webStore("7", "rh-synthetic-key")
-  try {
-    const tools = buildTools({
-      directory: dir,
-      fetchImpl: async () => jsonRes({ code: 502, msg: "bad gateway" }, 502)
-    })
-    const out = await tools.generate.execute({ action: "submit", endpoint: "rhart-image-n-pro/text-to-image", input: { prompt: "cat" } })
-    assert.equal(out.ok, false)
-    assert.equal(out.ambiguous, true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

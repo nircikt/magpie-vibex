@@ -16,8 +16,6 @@ import { currentCredential } from "../src/store.mjs"
 import { writeSession, readSession } from "../src/session.mjs"
 import { toModelEntry } from "../src/llm.mjs"
 import { loadModels } from "../src/models.mjs"
-import { createVibexClient } from "../src/vibex.mjs"
-import { buildTools } from "../src/tools.mjs"
 import { createVibexPlugin } from "../src/plugin.mjs"
 
 const b64url = (obj) => Buffer.from(JSON.stringify(obj), "utf8").toString("base64url")
@@ -213,63 +211,6 @@ test("codingChat：busyWaitMs:0 → SOURCE_TURN_RUNNING 立即 busy", async () =
   assert.ok(Date.now() - started < 2500, "busyWaitMs:0 应立即 busy，不等待")
 })
 
-// ---- tools：api_key create 结果未知标 ambiguous ----
-function webStore(sub, key) {
-  const dir = tempDir("vibex-r10-tools-")
-  const token = key || fakeJwt({ sub, exp: FUTURE })
-  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ vibex: { key: token, metadata: { vibexToken: token, userId: sub } } }))
-  return dir
-}
-
-test("api_key create：502 经代理 → ambiguous（key 可能已建）", async () => {
-  const dir = webStore("7")
-  try {
-    const tools = buildTools({ directory: dir, fetchImpl: async () => jsonRes({ code: 502, msg: "bad gateway" }, 502) })
-    const out = await tools.api_key.execute({ action: "create" })
-    assert.equal(out.ok, false)
-    assert.equal(out.ambiguous, true)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("apps：429 → fail() 透传 retryAfter", async () => {
-  const dir = webStore("7")
-  try {
-    const tools = buildTools({ directory: dir, fetchImpl: async () => jsonRes({ code: 429, msg: "rate" }, 429, { "retry-after": "30" }) })
-    const out = await tools.apps.execute({})
-    assert.equal(out.ok, false)
-    assert.equal(out.retryAfter, "30")
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("app_action delete：APP_DELETE_RESULT_UNKNOWN → ambiguous", async () => {
-  const dir = webStore("7")
-  try {
-    const tools = buildTools({ directory: dir, fetchImpl: async () => jsonRes({ code: "APP_DELETE_RESULT_UNKNOWN", msg: "deletion job state unknown" }, 200) })
-    const out = await tools.app_action.execute({ action: "delete", appId: "app-1", confirm: true })
-    assert.equal(out.ok, false)
-    assert.equal(out.ambiguous, true)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("favorites list：条目带 appId 别名（trimmed）", async () => {
-  const dir = webStore("7")
-  try {
-    const tools = buildTools({ directory: dir, fetchImpl: async () => jsonRes({ items: [{ app_id: "app-9", title: "t" }] }) })
-    const out = await tools.favorites.execute({ action: "list" })
-    assert.equal(out.ok, true)
-    assert.equal(out.items[0].appId, "app-9")
-    assert.equal(out.items[0].id, "app-9")
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
 // ---- loadModels：区域分键，HK 预算超时不回 CN 目录 ----
 test("loadModels：先 CN 成功，再 HK 预算超时 → 不回 CN 目录", async () => {
   const cnFetch = async () => jsonRes({ data: [{ id: "cn/model-a", context_length: 1000 }] })
@@ -277,19 +218,6 @@ test("loadModels：先 CN 成功，再 HK 预算超时 → 不回 CN 目录", as
   const hkHang = () => new Promise(() => {}) // 永不 settle
   const hk = await loadModels({ region: "hk", fetchImpl: hkHang, budgetMs: 50, timeoutMs: 5000 })
   assert.ok(!hk.some((m) => String(m.id).startsWith("cn/")), "HK 不得回 CN 缓存")
-})
-
-// ---- vibex：setAppLlmProvider body 含 llm_test（1.3.9 改 true 激活代理路由） ----
-test("vibex.setAppLlmProvider：body 含 provider_id + llm_test:true", async () => {
-  let body = null
-  const client = createVibexClient({
-    token: "fake-token",
-    fetchImpl: async (url, opts) => { body = opts?.body; return jsonRes({ code: 0 }) }
-  })
-  await client.setAppLlmProvider("app-1", "free-x")
-  const parsed = typeof body === "string" ? JSON.parse(body) : body
-  assert.equal(parsed.provider_id, "free-x")
-  assert.equal(parsed.llm_test, true)
 })
 
 // ---- plugin.refresh：{key:"", access:<JWT>} 老记录不再静默空转 ----

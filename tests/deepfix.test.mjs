@@ -8,7 +8,6 @@ import { currentCredential, readStore } from "../src/store.mjs"
 import { readSession, sessionPath, writeSession } from "../src/session.mjs"
 import { createLoader } from "../src/llm.mjs"
 import { codingChat, flattenMessages, poolInternals, runCodingPrompt } from "../src/ws-bridge.mjs"
-import { TOOL_DEFINITIONS, buildTools } from "../src/tools.mjs"
 
 // 本文件不碰真实凭据：所有 store/session 都在临时目录或 env 覆盖里。
 delete process.env.VIBEX_AUTH_STORE
@@ -327,72 +326,6 @@ test("store 读取缓存：未命中不缓存空、写入后 mtime/size 变化�
     assert.equal(readSession(dir).webToken, "wt-cache", "writeSession 必须立刻失效读缓存")
   } finally {
     rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-// ---------------------------------------------------------------- M7：写工具重试守卫
-
-test("buildTools：写工具只有 authRejected（可证明未执行）才刷新重跑；读工具照旧", async () => {
-  const original = TOOL_DEFINITIONS.app_action.execute
-  let calls = 0
-  let refreshCalls = 0
-  const counter = () => {
-    calls += 1
-    return calls
-  }
-  try {
-    // 1) 无 authRejected 的 auth 失败：写工具不重跑（可能已执行）
-    TOOL_DEFINITIONS.app_action.execute = async () => {
-      counter()
-      return { ok: false, reason: "auth", error: "412 TOKEN_INVALID" }
-    }
-    let tools = buildTools({ refreshWebToken: async () => { refreshCalls += 1; return { ok: true, token: "fresh" } } })
-    const first = await tools.app_action.execute({ appId: "app-1", action: "delete", confirm: true }, {})
-    assert.equal(first.ok, false)
-    assert.equal(calls, 1, "写工具无 authRejected 时不能重跑")
-    assert.equal(refreshCalls, 0)
-
-    // 2) authRejected=true：鉴权层拒绝、未执行 → 允许一次刷新重跑
-    calls = 0
-    TOOL_DEFINITIONS.app_action.execute = async () => {
-      const round = counter()
-      return round === 1 ? { ok: false, reason: "auth", authRejected: true, error: "412 TOKEN_INVALID" } : { ok: true, retried: true }
-    }
-    tools = buildTools({ refreshWebToken: async () => { refreshCalls += 1; return { ok: true, token: "fresh" } } })
-    const second = await tools.app_action.execute({ appId: "app-1", action: "start" }, {})
-    assert.equal(second.ok, true)
-    assert.equal(second.retried, true)
-    assert.equal(calls, 2)
-    assert.equal(refreshCalls, 1)
-
-    // 3) 读工具：auth 失败照旧刷新重跑；但「已过期」这类泛化文案不再触发（正则收窄）
-    const accountOriginal = TOOL_DEFINITIONS.account.execute
-    calls = 0
-    try {
-      TOOL_DEFINITIONS.account.execute = async () => {
-        const round = counter()
-        return round === 1 ? { ok: false, reason: "auth", error: "TOKEN_MISSION" } : { ok: true }
-      }
-      tools = buildTools({ refreshWebToken: async () => { refreshCalls += 1; return { ok: true, token: "fresh" } } })
-      const read = await tools.account.execute({}, {})
-      assert.equal(read.ok, true)
-      assert.equal(calls, 2, "读工具 auth 失败仍可刷新重跑")
-
-      calls = 0
-      refreshCalls = 0
-      TOOL_DEFINITIONS.account.execute = async () => {
-        counter()
-        return { ok: false, error: "model requires premium token expired" }
-      }
-      tools = buildTools({ refreshWebToken: async () => { refreshCalls += 1; return { ok: true } } })
-      await tools.account.execute({}, {})
-      assert.equal(calls, 1, "泛化「expired」文案不再当鉴权失败")
-      assert.equal(refreshCalls, 0)
-    } finally {
-      TOOL_DEFINITIONS.account.execute = accountOriginal
-    }
-  } finally {
-    TOOL_DEFINITIONS.app_action.execute = original
   }
 })
 

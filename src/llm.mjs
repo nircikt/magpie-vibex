@@ -340,7 +340,7 @@ async function mapGatewayError(response, idleTimeoutMs, signal) {
   const haystack = `${err?.code ?? payload?.code ?? ""} ${err?.message ?? payload?.message ?? ""} ${text}`.toLowerCase()
   let hint = null
   if (response.status === 401) {
-    hint = "API Key 无效：先跑 vibex_api_key action=create 自动创建个人 key；已存在则 action=reset + confirm:true 重置（旧 key 立即失效）。"
+    hint = "API Key 无效：到 https://www.runninghub.cn/user-center/api-key 重置个人 key（旧 key 立即失效），再用新 key 重新登录。"
   } else if (/insufficient|quota|余额/u.test(haystack)) {
     hint = BALANCE_HINT
   }
@@ -798,7 +798,7 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
           // 1.3.7：完整 key 上游只回一次——写盘失败后 key 仅存内存，重启即丢、下次 create 命中 301
           // 只能破坏性 reset。至少留一条告警让用户当场知道去备份（对齐 autoChatKey 的 needsReset 语义）。
           if (!saved?.ok && !process.env.NODE_TEST_CONTEXT) {
-            process.emitWarning?.("VibeX API Key 已创建但写盘失败：仅存于本进程内存，重启后需 api_key reset 重建；请检查磁盘/权限。", { code: "VIBEX_KEY_UNSAVED" })
+            process.emitWarning?.("VibeX API Key 已创建但写盘失败：仅存于本进程内存，重启后需到 RunningHub 用户中心重置重建；请检查磁盘/权限。", { code: "VIBEX_KEY_UNSAVED" })
           }
           return resolved.key
         }
@@ -857,7 +857,7 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
             {
               error: {
                 message:
-                  "网关对话需要 RunningHub API Key：跑 vibex_api_key action=create 自动创建（已存在则 action=reset + confirm:true，旧 key 立即失效）；或改用免费编码模型 free-deepseek-v4.1-flash 等（吃每日免费额度）。",
+                  "网关对话需要 RunningHub API Key：登录后插件会自动创建个人 key；也可到 https://www.runninghub.cn/user-center/api-key 手动复制后粘贴登录；或改用免费编码模型 free-deepseek-v4.1-flash 等（吃每日免费额度）。",
                 type: "invalid_request_error",
                 code: "vibex_web_token_is_not_api_key"
               }
@@ -912,7 +912,7 @@ export function createLoader({ region = DEFAULT_REGION, fetchImpl, directory, br
                   {
                     error: {
                       message:
-                        "API Key 已被上游吊销且无法自动重建（上游只回掩码）：跑 vibex_api_key action=reset confirm:true 重置（旧 key 立即失效），或改用免费编码模型 free-*。",
+                        "API Key 已被上游吊销且无法自动重建（上游只回掩码）：到 https://www.runninghub.cn/user-center/api-key 重置（旧 key 立即失效）后重新登录，或改用免费编码模型 free-*。",
                       type: "invalid_request_error",
                       code: "vibex_api_key_revoked"
                     }

@@ -1,7 +1,7 @@
 {
   "name": "magpie-vibex",
-  "version": "1.3.21",
-  "description": "VibeX (RunningHub) for magpie: RunningHub LLM models, one-click site login, and every VibeX site function as tools",
+  "version": "1.4.0",
+  "description": "VibeX (RunningHub) for magpie: RunningHub LLM gateway models + free coding chat models, one-click site login and quota card (provider-only; site tool surface removed in 1.4.0)",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -20,8 +20,7 @@
     "magpie-plugin",
     "vibex",
     "runninghub",
-    "llm",
-    "ai-app-builder"
+    "llm"
   ],
   "license": "MIT",
   "author": "nircikt",

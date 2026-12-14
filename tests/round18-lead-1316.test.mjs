@@ -4,7 +4,7 @@
 // methods/plugin/llm, and llm gateway envelope bizCode coercion.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { apiKeyStatus, createConsumerKey, resetOpenapiKey, resolveChatKey } from '../src/rh-key.mjs'
+import { apiKeyStatus, createConsumerKey, resolveChatKey } from '../src/rh-key.mjs'
 import { jwtSubject, subjectOf, bizCodeOf } from '../src/auth.mjs'
 
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url')
@@ -73,14 +73,6 @@ test('R16-L8 createConsumerKey: code=[301] must NOT report exists', async () => 
   const r = await createConsumerKey('tok', { fetchImpl })
   assert.equal(r.ok, false)
   assert.notEqual(r.exists, true)
-})
-
-test('R16-L9 resetOpenapiKey: code=false with full key must NOT succeed', async () => {
-  const fetchImpl = async () => res({ code: false, data: FULLKEY })
-  const r = await resetOpenapiKey('tok', { fetchImpl })
-  assert.equal(r.ok, false)
-  // destructive reset must never auto-retry even on real auth failure
-  assert.equal(r.authRejected, undefined)
 })
 
 test('R16-L10 resolveChatKey: propagates fail-closed on malformed code', async () => {

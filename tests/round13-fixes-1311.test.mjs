@@ -13,7 +13,6 @@ import { join } from "node:path"
 import { toModelEntry, fetchCatalog, clearCatalogCache, createLoader } from "../src/llm.mjs"
 import { modelEntries, freeCodingEntries } from "../src/models.mjs"
 import { codingChat, fetchAppMetas, flattenMessages, flattenMessagesWithMeta, poolInternals } from "../src/ws-bridge.mjs"
-import { buildTools, TOOL_DEFINITIONS } from "../src/tools.mjs"
 import { createVibexPlugin } from "../src/plugin.mjs"
 import { scanLocalTokens, fileScanInternals } from "../src/local-import.mjs"
 
@@ -310,76 +309,6 @@ test("codingChat 冷路径无 app：POST 回完整 meta 直接用，GET 只打 2
   assert.ok(MiniWS.instances[0].url.includes("app-fake-1"), "必须用 POST 回的 meta 直连（app-ws/<app_id>）")
 })
 
-// ---------------------------------------------------------------- models 工具新过滤位
-
-test("models 工具：schema 声明五个新过滤位且 execute 真过滤", async () => {
-  const props = TOOL_DEFINITIONS.models.args.properties
-  for (const name of ["video", "document", "webSearch", "structuredOutputs", "contextCache"]) {
-    assert.equal(props[name]?.type, "boolean", `schema 缺 ${name}`)
-  }
-  const catalog = {
-    data: [
-      { id: "fakevendor/vid", capabilities: { video: true, tools: true } },
-      { id: "fakevendor/doc", capabilities: { document: true } },
-      { id: "fakevendor/plain", capabilities: {} }
-    ]
-  }
-  const dir = tempDir("vibex-r13-models-")
-  try {
-    const tools = buildTools({ directory: dir, fetchImpl: async () => jsonRes(catalog) })
-    const out = await tools.models.execute({ video: true })
-    assert.equal(out.ok, true)
-    assert.deepEqual(out.models.map((m) => m.id), ["fakevendor/vid"])
-    const doc = await tools.models.execute({ document: true })
-    assert.deepEqual(doc.models.map((m) => m.id), ["fakevendor/doc"])
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-// ---------------------------------------------------------------- generate price-preview
-
-function keyStore() {
-  const dir = tempDir("vibex-r13-key-")
-  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ vibex: { key: API_KEY, metadata: {} } }))
-  return dir
-}
-
-test("generate price-preview：打 /price-preview/<endpoint>，只读报价不建任务；失败不阻塞且带 note", async () => {
-  const dir = keyStore()
-  try {
-    const seen = []
-    const fetchImpl = async (input, init = {}) => {
-      const url = String(input?.url ?? input)
-      seen.push(`${init.method || "GET"} ${url}`)
-      if (url.includes("/price-preview/")) {
-        return jsonRes({ code: 0, data: { estimatedPrice: 0.12, estimatedPoint: 12, currency: "CNY", priceText: "0.12 元", freeLimit: false, isFreeThisCall: false } })
-      }
-      return jsonRes({ code: 0, data: {} })
-    }
-    const tools = buildTools({ directory: dir, fetchImpl })
-    const out = await tools.generate.execute({ action: "price-preview", endpoint: "rhart-image-n-pro/text-to-image", input: { prompt: "cat" } })
-    assert.equal(out.ok, true, JSON.stringify(out))
-    assert.equal(out.estimatedPrice, 0.12)
-    assert.equal(out.estimatedPoint, 12)
-    assert.equal(out.currency, "CNY")
-    assert.ok(seen.every((line) => line.includes("/price-preview/")), "预览绝不能打到 submit endpoint")
-    assert.ok(seen.every((line) => line.startsWith("POST")))
-    // 失败路径：502 → ok:false + note，不抛不重试
-    const bad = buildTools({ directory: dir, fetchImpl: async () => jsonRes({ code: 502, msg: "bad gateway" }, 502) })
-    const fail = await bad.generate.execute({ action: "price-preview", endpoint: "rhart-image-n-pro/text-to-image", input: { prompt: "cat" } })
-    assert.equal(fail.ok, false)
-    assert.match(String(fail.note), /不影响 submit/u)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("generate schema：action 枚举含 price-preview", () => {
-  const enumValues = TOOL_DEFINITIONS.generate.args.properties.action.enum
-  assert.ok(enumValues.includes("price-preview"))
-})
-
 // ---------------------------------------------------------------- 纯 API Key 账号不列 free-*
 
 test("provider.models：纯 API Key 账号不展开 free-*；有网页令牌/无账号时保留", async () => {
@@ -483,7 +412,7 @@ test("网关 401 APIKEY_USER_NOT_FOUND：有网页令牌时清缓存重建 key �
   }
 })
 
-test("网关 401 吊销且上游 key 仍在（301 只回掩码）：401 + kept + reset 指引，不标账号死", async () => {
+test("网关 401 吊销且上游 key 仍在（301 只回掩码）：401 + kept + 重置指引，不标账号死", async () => {
   const dir = tempDir("vibex-r13-rebuild301-")
   try {
     const fetchImpl = async (input) => {
@@ -499,7 +428,7 @@ test("网关 401 吊销且上游 key 仍在（301 只回掩码）：401 + kept +
     assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
     const body = await res.json()
     assert.equal(body.error.code, "vibex_api_key_revoked")
-    assert.match(body.error.message, /reset/u)
+    assert.match(body.error.message, /重置/u)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

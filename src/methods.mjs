@@ -60,8 +60,8 @@ async function autoChatKey(webToken, { fetchImpl, signal, timeoutMs, directory, 
     if (resolved.ok) {
       const saved = writeSession(directory, { apiKey: resolved.key, chatKeySource: resolved.source }, fp || undefined)
       // 1.3.6：完整 key 上游只回一次，写盘失败绝不能静默丢（下次 create 命中 301，只能破坏性 reset）。
-      // 标 needsReset 让 successOf 的 extra.apiKeyNeedsReset  surfaced，提示用户去 api_key 工具重置。
-      if (!saved.ok) return { chat: null, needsReset: true, warning: `API Key 已创建但写盘失败：${saved?.error ?? "未知错误"}；请用 vibex_api_key action=reset + confirm:true 重新生成。` }
+      // 标 needsReset 让 successOf 的 extra.apiKeyNeedsReset surfaced，提示用户去 RunningHub 用户中心重置。
+      if (!saved.ok) return { chat: null, needsReset: true, warning: `API Key 已创建但写盘失败：${saved?.error ?? "未知错误"}；请到 https://www.runninghub.cn/user-center/api-key 重置后重新登录。` }
       return { chat: { key: resolved.key, source: resolved.source }, needsReset: false }
     }
     return { chat: null, needsReset: resolved.needsReset === true, resolved }
@@ -437,12 +437,12 @@ export function methodsHook({ options = {}, fetchImpl } = {}) {
             const seeding = seedingTasks.get(fp || "")
             if (seeding) await seeding.catch(() => {})
             const up = await upgradeChat(withLocal, raw, { fetchImpl: doFetch, timeoutMs: 8_000, directory, fp })
-            // 1.3.7：写盘失败/needsReset 不再静默丢——写会话标记 + 限流告警，account 工具据此提示重置。
+            // 1.3.7：写盘失败/needsReset 不再静默丢——写会话标记 + 限流告警，提示用户去用户中心重置。
             if (up?.needsReset || up?.warning) {
               writeSession(directory, { apiKeyNeedsReset: true }, fp)
               if (!process.env.NODE_TEST_CONTEXT) {
                 process.emitWarning?.(
-                  up.warning || "VibeX API Key 已存在但插件没存过完整值：用 vibex_api_key action=reset + confirm:true 重新生成。",
+                  up.warning || "VibeX API Key 已存在但插件没存过完整值：到 https://www.runninghub.cn/user-center/api-key 重置后重新登录。",
                   { code: "VIBEX_KEY_NEEDS_RESET" }
                 )
               }

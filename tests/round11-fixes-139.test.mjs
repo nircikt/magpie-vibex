@@ -2,10 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import os from "node:os"
 import { mkdtemp, readFile } from "node:fs/promises"
-import { createVibexClient } from "../src/vibex.mjs"
 import { ensureFreshWeb } from "../src/renew.mjs"
-import { refreshWebToken } from "../src/tools.mjs"
-import { apiKeyStatus } from "../src/rh-key.mjs"
 
 const FUTURE = Math.floor(Date.now() / 1000) + 86_400
 function fakeJwt(sub, exp = FUTURE) {
@@ -34,33 +31,6 @@ test("renew 单飞加入方：创建方终局 auth 失败时不收养其旧令�
   assert.equal(failInfo.reason, "auth", "真因回填给加入方")
 })
 
-test("refreshWebToken 多腿吃总预算：1500ms 预算不再跑满 3003ms", async () => {
-  const dir = await mkdtemp(os.tmpdir() + "/vibex-r11-")
-  const delays = []
-  const fetchImpl = async () => {
-    const t = Date.now()
-    await new Promise((r) => setTimeout(r, 520))
-    delays.push(Date.now() - t)
-    return { ok: false, status: 503, json: () => ({}), text: async () => "upstream down", headers: new Headers() }
-  }
-  const token = fakeJwt("u2")
-  const started = Date.now()
-  await refreshWebToken({ directory: dir, accountKey: "u2", fetchImpl, timeoutMs: 1500 })
-  const elapsed = Date.now() - started
-  assert.ok(delays.length <= 3, `最多 3 腿，实跑 ${delays.length}`)
-  assert.ok(elapsed < 2_300, `总耗时 ${elapsed}ms 应收敛到预算量级`)
-})
-
-test("gallery 429 透传 retryAfter", async () => {
-  const client = createVibexClient({
-    token: "fake-token",
-    fetchImpl: async () => ({ ok: false, status: 429, json: () => ({}), text: async () => "throttled", headers: new Headers({ "retry-after": "7" }) })
-  })
-  const result = await client.gallery({ timeout: 1000 })
-  assert.equal(result.status, 429)
-  assert.equal(result.retryAfter, "7")
-})
-
 test("rh-key 429 透传 retryAfter", async () => {
   const { apiKeyStatus } = await import("../src/rh-key.mjs")
   const result = await apiKeyStatus("fake-token", {
@@ -68,13 +38,3 @@ test("rh-key 429 透传 retryAfter", async () => {
   })
   assert.equal(result.retryAfter, "9")
 })
-
-test("vibex.call 业务 429 透传 retryAfter（HTTP 429+业务码 429 信封）", async () => {
-  const client = createVibexClient({
-    token: "fake-token",
-    fetchImpl: async () => ({ ok: false, status: 429, json: () => ({ code: 429, msg: "slow down" }), text: async () => "", headers: new Headers({ "retry-after": "5" }) })
-  })
-  const result = await client.gallery({ timeout: 1000 })
-  assert.equal(result.retryAfter, "5")
-})
-

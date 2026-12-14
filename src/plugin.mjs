@@ -7,7 +7,6 @@ import { methodsHook, optionApiKey } from "./methods.mjs"
 import { configureProvider, freeCodingEntries, loadModels, modelEntries } from "./models.mjs"
 import { ensureFreshWeb, startKeepalive } from "./renew.mjs"
 import { accountSession, accountKeys, readCredential, readStore } from "./store.mjs"
-import { buildTools } from "./tools.mjs"
 import { usageHook } from "./usage.mjs"
 
 const FELL_BACK = Symbol.for("magpie.fellBack")
@@ -26,7 +25,6 @@ function withExpires(fields, token, hint) {
  *   provider —— RunningHub LLM 网关（OpenAI 兼容）的对话模型
  *   auth     —— 四条快速登录路径（本机导入 / SSO / 网页令牌 / API Key）+ refresh（网页令牌轮换自愈）
  *   usage    —— 每日 Lite 额度 + RunningHub 积分
- *   tool     —— 站点全部功能：项目、源码、发布、广场、活动、收藏、评论、数据、OpenImage/Video
  *
  * options（plugins.json 里这条的 options）：
  *   region         cn | hk                  LLM 网关区域，默认 cn
@@ -218,10 +216,6 @@ export function createVibexPlugin(options = {}, fetchImpl) {
         if (catalog?.[FELL_BACK]) entries[FELL_BACK] = true
         return entries
       }
-    },
-
-    // 1.3.2：必须把宿主给的插件目录透传下去，否则工具/usage 读写的会话缓存与 auth 钩子
-    // （options.directory）不是同一个目录 —— 工具那条路径永远读不到登录时写的 refresh_token。
-    tool: buildTools({ fetchImpl: doFetch, directory: options.directory })
+    }
   }
 }

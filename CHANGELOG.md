@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## 1.4.0 — 2026-12-14
+
+**精简：移除 MCP 工具面（宿主 `/mcp/magpie/tools` 暴露的 `tool` 钩子），插件收敛为纯 provider。**
+
+### 移除
+
+- `tool` 钩子与全部 17 个站点工具：account / models / code_models / capabilities / apps / app_create / app_action / app_detail / app_source / publish / gallery / activities / favorites / comments / stats / generate / api_key。
+- 工具专属模块：`src/tools.mjs`（2021 行）、`src/vibex.mjs`（站点写客户端）、`src/upload-guard.mjs`（上传守卫）。
+- `rh-key.mjs` 的破坏性 `resetOpenapiKey` 与未再使用的 `KEY_HINT`（重置 key 请到 RunningHub 用户中心网页操作）。
+- 工具专属测试 8 个文件整体删除；15 个混合回归文件修剪掉工具用例，保留凭据/流式/续期/目录/免费通道核心回归。
+
+### 保留
+
+- provider 对话模型（30 网关 + 5 免费编码 free-*）、四条登录路径、令牌自动续期（服务端 refresh + 保活 + 412 自愈）、额度卡片 usage。
+- 免费通道的自动建默认项目能力（`ws-bridge.createDefaultApp`）不受影响——没有项目的账号仍可直接用 free-* 模型。
+
+### 文案对齐
+
+- 保留模块里指向已删工具的报错指引（`vibex_api_key action=create/reset`、`vibex_app_create`）一律改为 RunningHub 用户中心 / VibeX 网页入口。
+- `scripts/check.mjs` 工具断言改为回归闸：`plugin.tool === undefined`（工具面不得复活）。
+- README / registry-entry / docs 同步精简口径；KNOWN_ISSUES / ACTIVITIES 顶部加历史说明。
+
+### 验证
+
+全量 393/393 绿（原 517，减去 124 条工具用例），`scripts/check.mjs` PASS（离线、35 模型、4 登录、无 tool 钩子）。
+
 ## 1.3.21 — 2026-12-12
 
 **停机旧容器自愈（P1）：平台回收空闲容器后免费通道不再永久卡死 503。**

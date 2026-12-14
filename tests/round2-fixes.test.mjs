@@ -1,13 +1,12 @@
 import { strict as assert } from "node:assert"
 import test from "node:test"
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { createLoader } from "../src/llm.mjs"
 import { createVibexPlugin } from "../src/plugin.mjs"
 import { invalidateJsonCache } from "../src/json-cache.mjs"
-import { refreshWebToken } from "../src/tools.mjs"
 
 // 第二轮审计回归R1–R5）：合成令牌/假 key，绝不真实凭据、零真实上游。
 const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
@@ -156,51 +155,3 @@ test("R2：refresh 混合账号（顶层真 API Key）只续 metadata.vibexToken
   } finally { env.restore() }
 })
 
-// RH 网页令牌特征：sub 纯数字 ≥6 位 + username/userRegion/epoch（local-import.isRunningHubToken）
-const rhJwt = (sub, exp = Math.floor(Date.now() / 1000) + 3600) =>
-  `${b64u({ alg: "HS256", typ: "JWT" })}.${b64u({ sub, username: "u", userRegion: "zh_CN", epoch: 1, exp })}.c2lnbmF0dXJl`
-
-function fakeBrowserRoot(dir, token) {
-  const leveldb = join(dir, "Default", "Local Storage", "leveldb")
-  mkdirSync(leveldb, { recursive: true })
-  writeFileSync(join(leveldb, "000001.log"), `https://www.runninghub.cn Rh-Accesstoken=${token}`, "latin1")
-  return [["FakeBrowser", dir]]
-}
-
-test("R6：tools refreshWebToken 验归属——浏览器是 B 的令牌时拒绝写进 A 的分会话（不串号烧额度）", async () => {
-  const env = tempEnv()
-  const browserDir = mkdtempSync(join(tmpdir(), "vibex-browser-"))
-  try {
-    const UID_A = "1111111111111111111"
-    const UID_B = "2222222222222222222"
-    const TOKEN_A_RH = rhJwt(UID_A)
-    const TOKEN_B_RH = rhJwt(UID_B)
-    // 账号库里有 A（数字 userId）
-    writeFileSync(env.store, JSON.stringify({ "vibex#accA": { key: TOKEN_A_RH, metadata: { vibexToken: TOKEN_A_RH, userId: UID_A } } }))
-    invalidateJsonCache(env.store)
-    const verifyFetch = async (url) => {
-      const u = String(url)
-      if (u.includes("/capabilities")) return new Response("{}", { status: 200 })
-      if (u.includes("wallet-balance")) return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
-      if (u.includes("getUserInfo")) return new Response(JSON.stringify({ code: 0, data: { nickName: "x" } }), { status: 200 })
-      return new Response("{}", { status: 200 })
-    }
-    // 浏览器里登录的是 B → 必须拒绝
-    const rootsB = fakeBrowserRoot(browserDir, TOKEN_B_RH)
-    const rejected = await refreshWebToken({ directory: env.dir, accountKey: "vibex#accA", roots: rootsB, fetchImpl: verifyFetch })
-    assert.equal(rejected.ok, false, "B 的令牌绝不能写进 A 的分会话")
-    assert.match(String(rejected.error), /不一致|串号/u)
-    const scopedPath = `${env.session.replace(/\.json$/u, "")}-${UID_A}.json`
-    assert.equal(existsSync(scopedPath), false, "拒绝时不得落盘 B 的令牌")
-
-    // 浏览器里是 A 自己的新令牌 → 放行
-    const TOKEN_A2_RH = rhJwt(UID_A, Math.floor(Date.now() / 1000) + 7200)
-    const rootsA = fakeBrowserRoot(browserDir, TOKEN_A2_RH)
-    const accepted = await refreshWebToken({ directory: env.dir, accountKey: "vibex#accA", roots: rootsA, fetchImpl: verifyFetch })
-    assert.equal(accepted.ok, true, "同账号新令牌应放行")
-    assert.equal(accepted.token, TOKEN_A2_RH)
-  } finally {
-    env.restore()
-    rmSync(browserDir, { recursive: true, force: true })
-  }
-})

@@ -1,12 +1,14 @@
-# KNOWN_ISSUES — magpie-vibex 已知限制（1.3.12）
+# KNOWN_ISSUES — magpie-vibex 已知限制（1.3.12 起存档）
 
 如实记录，按影响排序。每条注明验证方式与绕行办法。历史条目保留原文，已解决的在条目内标注。
+
+> **1.4.0 起插件已精简为纯 provider，站点工具面（generate/gallery/api_key/app_* 等 17 个工具）整体移除。** 下文涉及这些工具的条目为历史存档：对应功能请在 VibeX / RunningHub 网页操作；对话通道（网关模型、free-* 免费模型）、登录续期与额度卡片相关条目仍然有效。
 
 ## ① 网页令牌不能调 LLM 网关
 
 - **现象**：用 VibeX 网页令牌（Rh-Accesstoken，JWT）请求 `llm.runninghub.cn/v1/chat/completions` 返回 `APIKEY_USER_NOT_FOUND`；站点接口 `/vc/api` 同一令牌 200。
 - **实测**：2026-12-10 登录态实测；插件在 loader 里对 JWT 形状凭据直接返回 401 + `vibex_web_token_is_not_api_key`，并保留登录态（`X-Magpie-Sign-In: kept`），不把账号打死。
-- **已解决（1.1.0 起）**：登录后自动 `createConsumer` 获取**个人** API Key（非破坏），无需企业级-共享 key；也可用 `api_key` 工具手动 create/status/reset。1.3.11 起 key 被上游吊销（APIKEY_USER_NOT_FOUND）时自动清缓存重建一次并重发。
+- **已解决（1.1.0 起）**：登录后自动 `createConsumer` 获取**个人** API Key（非破坏），无需企业级-共享 key；手动 create/status/reset 在 1.3.x 曾由 `api_key` 工具提供（1.4.0 已移除，重置请到 https://www.runninghub.cn/user-center/api-key）。1.3.11 起 key 被上游吊销（APIKEY_USER_NOT_FOUND）时自动清缓存重建一次并重发。
 
 ## ② chat completions 未用真实 RH API Key 验证过
 
@@ -15,8 +17,8 @@
 ## ③ 应用沙箱域名对未发布应用 404；AIGC 走 OpenAPI v2
 
 - **现象**：应用内沙箱中转（`POST /vc/api/sandbox-token/exchange` 换 sandbox token、`/api/aigc` 系列调用）只对运行中的发布应用有效；对未发布/未运行应用沙箱域名 404。
-- **插件取舍**：`generate` 不走应用内 AIGC 通道，直接走 RunningHub OpenAPI v2（`https://www.runninghub.cn/openapi/v2`，submit→query），稳定且不依赖项目状态。sandbox-token/exchange 仅封装在客户端（`vibex.mjs`），未暴露为工具。
-- **绕行**：生图生视频一律用 `generate`；应用内模型调用请在 VibeX 网页或已发布应用里做。
+- **插件取舍（1.3.x 历史）**：`generate` 工具不走应用内 AIGC 通道，直接走 RunningHub OpenAPI v2（`https://www.runninghub.cn/openapi/v2`，submit→query），稳定且不依赖项目状态。1.4.0 起该工具已移除，生图生视频请在 RunningHub 网页或自行调用 OpenAPI。
+- **绕行**：应用内模型调用请在 VibeX 网页或已发布应用里做。
 
 ## ④ gallery 服务端忽略过滤参数
 

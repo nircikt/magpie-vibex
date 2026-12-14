@@ -41,7 +41,7 @@ export async function fetchAppMeta({ token, fetchImpl, signal, timeoutMs } = {})
   const all = await fetchAppMetas({ token, fetchImpl, signal, timeoutMs })
   if (!all.ok) return all
   const meta = all.metas[0]
-  if (!meta) return { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个", reason: "no_apps" }
+  if (!meta) return { ok: false, error: "账号下没有 VibeX 项目，请到 https://vibex.runninghub.cn 新建一个", reason: "no_apps" }
   return { ok: true, meta }
 }
 
@@ -1409,7 +1409,7 @@ async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs, deadlineAt 
   let fetched = all.ok
     ? all.metas[0]
       ? { ok: true, meta: all.metas[0], metas: all.metas }
-      : { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个", reason: "no_apps" }
+      : { ok: false, error: "账号下没有 VibeX 项目，请到 https://vibex.runninghub.cn 新建一个", reason: "no_apps" }
     : all
   // 1.3.18：旧快照标记随结果透传，codingChat 据此跳过 metaCache 回写。
   if (fetched.ok && all[STALE_APPS]) fetched[STALE_APPS] = true
@@ -1432,7 +1432,7 @@ async function resolveAppMeta({ token, fetchImpl, signal, timeoutMs, deadlineAt 
       fetched = all.ok
         ? all.metas[0]
           ? { ok: true, meta: all.metas[0], metas: all.metas }
-          : { ok: false, error: "账号下没有 VibeX 项目，请先用 vibex_app_create 建一个", reason: "no_apps" }
+          : { ok: false, error: "账号下没有 VibeX 项目，请到 https://vibex.runninghub.cn 新建一个", reason: "no_apps" }
         : all
       if (fetched.ok && all[STALE_APPS]) fetched[STALE_APPS] = true
     }

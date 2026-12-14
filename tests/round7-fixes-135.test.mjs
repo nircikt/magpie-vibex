@@ -9,7 +9,6 @@ import { methodsHook } from "../src/methods.mjs"
 import { clearCatalogCache, createLoader, fetchCatalog } from "../src/llm.mjs"
 import { readSession } from "../src/session.mjs"
 import { credentialFingerprint } from "../src/store.mjs"
-import { buildTools } from "../src/tools.mjs"
 import { usageHook } from "../src/usage.mjs"
 
 const FELL_BACK = Symbol.for("magpie.fellBack")
@@ -226,38 +225,6 @@ test("免费通道：reason=server 的非常规错误 → 503+kept", async () =>
   })
   assert.equal(res.status, 503)
   assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
-})
-
-// ---- 1.3.5：api_key create 鉴权失败必须保留 reason/authRejected（令牌轮换后可自愈） ----
-test("api_key create：412 轮换保留 reason:auth + authRejected，不再剥标记", async () => {
-  const dir = tempDir()
-  try {
-    const token = fakeJwt({ sub: "4444444444", username: "rot", exp: FAR_FUTURE })
-    writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ vibex: { key: token, metadata: { vibexToken: token, userId: "4444444444" } } }))
-    const tools = buildTools({
-      directory: dir,
-      fetchImpl: async (url) => {
-        if (String(url).includes("/apiKey/createConsumer")) return new Response(JSON.stringify({ code: 412, msg: "TOKEN_INVALID" }), { status: 200, headers: { "content-type": "application/json" } })
-        return new Response("{}", { status: 200 })
-      }
-    })
-    const out = await tools.api_key.execute({ action: "create" })
-    assert.equal(out.ok, false)
-    assert.equal(out.reason, "auth", "必须保留 reason:auth")
-    assert.equal(out.authRejected, true, "create 幂等，鉴权拒绝可安全重跑")
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-// ---- 1.3.5：favorites schema 必须声明 limit/offset，翻页才在生产可达 ----
-test("favorites：schema 声明 limit/offset（additionalProperties:false 下可传入）", () => {
-  const tools = buildTools({ directory: tempDir(), fetchImpl: async () => new Response("{}", { status: 200 }) })
-  const props = tools.favorites.args.properties
-  assert.ok(props.limit, "schema 必须有 limit")
-  assert.ok(props.offset, "schema 必须有 offset")
-  assert.equal(props.limit.type, "integer")
-  assert.equal(props.offset.type, "integer")
 })
 
 // ---- 1.3.5：超额用量 used 钳到 100，不再整个丢掉进度指示 ----

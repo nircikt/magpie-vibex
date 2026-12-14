@@ -7,13 +7,11 @@ import { join } from "node:path"
 
 import { modelEntries, configureProvider } from "../src/models.mjs"
 import { createLoader, toModelEntry } from "../src/llm.mjs"
-import { buildTools, clearGalleryCache } from "../src/tools.mjs"
 import { usageHook } from "../src/usage.mjs"
 import { runCodingPrompt } from "../src/ws-bridge.mjs"
 
 const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
 const fakeJwt = (payload) => `${b64u({ alg: "HS256" })}.${b64u(payload)}.synthetic-signature`
-const WEB = fakeJwt({ sub: "1234567", exp: Math.floor(Date.now() / 1000) + 86400 })
 const jr = (p, s = 200) => new Response(JSON.stringify(p), { status: s, headers: { "content-type": "application/json" } })
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -111,23 +109,6 @@ test("SSE 跨块半行 DONE 由 tail 缓冲拼回识别", async () => {
     const text = await streamText(loader)
     assert.ok(!text.includes("vibex_gateway_truncated"))
   } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-// lead 自审发现：raceSignal 的 removeEventListener 非可选调用——鸭子 signal（只有
-// addEventListener）在 promise resolve 清理时抛 TypeError → 永不 settle（同 ws-bridge 1.3.13 挂死类）。
-test("raceSignal 鸭子 signal（缺 removeEventListener）不得挂死工具调用", async () => {
-  const dir = tempDir()
-  try {
-    writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ vibex: { key: WEB, metadata: { vibexToken: WEB, userId: "1234567" } } }))
-    clearGalleryCache()
-    const tools = buildTools({ directory: dir, fetchImpl: async () => { await sleep(20); return jr({ items: [{ id: "g1", title: "t" }] }) } })
-    const duck = { aborted: false, addEventListener() {} } // 无 removeEventListener
-    const r = await tools.gallery.execute({}, { signal: duck })
-    assert.equal(r.ok, true, `鸭子 signal 不得挂死：${JSON.stringify(r).slice(0, 200)}`)
-  } finally {
-    clearGalleryCache()
     rmSync(dir, { recursive: true, force: true })
   }
 })
