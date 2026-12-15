@@ -1,6 +1,6 @@
 # magpie-vibex
 
-VibeX（RunningHub）provider 插件：30 个 LLM 网关模型、5 个免费编码模型、浏览器登录与额度卡片。1.4.0 起仅保留 provider/auth/usage；项目、源码、发布、生图生视频等站点功能请在 VibeX 网页操作。
+VibeX（RunningHub）provider 插件：LLM 网关模型、免费编码模型、本机工具桥、浏览器登录与额度卡片。1.4.1 修复免费通道上下文与工具桥；项目、源码、发布、生图生视频等站点功能请在 VibeX 网页操作。
 
 安装：
 
@@ -19,7 +19,7 @@ magpie provider on vibex
 模型：
 
 - `https://llm.runninghub.cn/v1` 提供 30 个 OpenAI 兼容网关模型
-- `free-*` 提供 5 个免费编码模型，使用 VibeX 每日免费额度，不需要 API Key
+- `free-*` 提供 5 个免费编码模型，使用 VibeX 每日免费额度，不需要 API Key；保留多轮上下文、工具结果和宿主本机工具调用
 - `region: "hk"` 可切换到香港网关
 
 插件会展示 VibeX 每日 Lite 额度与 RunningHub 积分余额。网页令牌和自动续期状态由插件与 Magpie 管理，API Key 只用于网关请求。

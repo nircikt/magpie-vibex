@@ -111,7 +111,7 @@ try {
   check(typeof plugin.provider?.models === "function", "缺少 provider.models")
   // 1.4.0 精简：站点工具面（宿主经 /mcp/magpie/tools 暴露的 tool 钩子）已整体移除，
   // 插件只保留 provider/auth/usage。回归闸：tool 钩子不得复活。
-  check(plugin.tool === undefined, "精简版不得再导出 tool 钩子（MCP 工具面已移除）")
+  check(plugin.tool === undefined, "精简版不得再导出 tool 钩子（MCP 工具面已移除；本机工具由宿主工具桥执行）")
 
   // 登录项契约：api 型 authorize 必须快（不允许长网络等待）
   const methods = plugin.auth.methods

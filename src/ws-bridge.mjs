@@ -464,7 +464,10 @@ export function flattenMessagesWithMeta(messages) {
       // 只有原始最后一条 user 真的进来了，才算「本轮问题」；否则宁可不猜。
       if (index === lastUserRaw) lastUser = turns.length - 1
     }
-    // tool / function 等角色没有可拍平的文本语义，跳过。
+    else if (role === "tool" || role === "function") {
+      const label = str(message?.name) || str(message?.tool_call_id) || "工具"
+      turns.push({ role: "assistant", text: `[${label} 工具结果]\n${text}` })
+    }
   }
   if (systems.length === 0 && turns.length === 0) return { prompt: "", truncatedChars: 0 }
   const systemPart = systems.length > 0 ? `系统要求：\n${systems.join("\n")}` : ""

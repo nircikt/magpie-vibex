@@ -8,6 +8,7 @@ import { resolveChatKey } from "./rh-key.mjs"
 import { ensureFreshWeb } from "./renew.mjs"
 import { readSession, writeSession } from "./session.mjs"
 import { accountSession, currentCredential } from "./store.mjs"
+import { bridgeMessages, parseToolAction, toolCallJsonResponse, toolCallSseResponse } from "./tool-bridge.mjs"
 import { codingChat } from "./ws-bridge.mjs"
 
 // 目录缓存的三种状态（照生产插件惯例）：成功 10 分钟、失败 30 秒、同区域并发去重。
@@ -1002,12 +1003,14 @@ function freeChatResponse({ model, body, init, webToken, userId, fetchImpl, fres
     return jsonResponse(404, { error: { message: "此免费模型需 VibeX 网页登录态：请一键导入本机登录态，或改用网关模型。", code: "vibex_not_logged_in" } }, { "X-Magpie-Sign-In": "kept" })
   }
   const messages = Array.isArray(body.messages) ? body.messages : []
+  const actions = Array.isArray(body.tools) && body.tools.length > 0 ? body.tools : []
+  const bridgedMessages = bridgeMessages(messages, actions)
   debugLog("freeChatRequest", { model, stream: body.stream === true, messages })
   const startedAt = Date.now()
   // H4：宿主 options.timeoutMs 经 numMs() 读入（0/空串回落默认）；180s 只是缺省硬总上限（桥内另有首字节/空闲看门狗）
   const totalTimeoutMs = numMs(timeoutMs, 180_000)
   const runOnce = (tok, onDelta, onPromptSent, signal, onUpstreamError, budgetMs = totalTimeoutMs) =>
-    bridge({ token: tok, messages, providerId, signal: signal ?? init.signal, fetchImpl, timeoutMs: Math.max(1_000, budgetMs), idleTimeoutMs, firstByteMs, onDelta, onPromptSent, onUpstreamError })
+    bridge({ token: tok, messages: bridgedMessages, providerId, signal: signal ?? init.signal, fetchImpl, timeoutMs: Math.max(1_000, budgetMs), idleTimeoutMs, firstByteMs, onDelta, onPromptSent, onUpstreamError })
 
 function debugLog(kind, payload) {
   // VIBEX_DEBUG=1 时把免费通道请求写到 VIBEX_DEBUG_FILE（默认 magpie 配置目录 vibex-debug.log），排查用
@@ -1094,8 +1097,14 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
       const result = await runWithRefresh(null, null)
       debugLog("freeChatResult", { ok: result.ok, ms: Date.now() - startedAt, textLen: str(result.text).length, error: result.ok ? undefined : str(result.error) })
       if (!result.ok) return freeErrorResult(result)
-      if (str(result.text) === "") return freeErrorResult(EMPTY_RESULT)
-      return jsonResponse(200, completionPayload({ id, model, text: str(result.text), usage: result.usage, truncated: result.truncated, truncatedChars: result.truncatedChars, chargedPoints: result.chargedPoints, billingStatus: result.billingStatus }))
+      const text = str(result.text)
+      if (!text && !(Array.isArray(actions) && actions.length > 0)) return freeErrorResult(EMPTY_RESULT)
+      const parsedActions = Array.isArray(actions) && actions.length > 0
+        ? [parseToolAction(text, actions)].filter(Boolean)
+        : []
+      if (parsedActions.length > 0) return toolCallJsonResponse({ model, actions: parsedActions, usage: openAiUsage(result.usage), id })
+      if (!text) return freeErrorResult(EMPTY_RESULT)
+      return jsonResponse(200, completionPayload({ id, model, text, usage: result.usage, truncated: result.truncated, truncatedChars: result.truncatedChars, chargedPoints: result.chargedPoints, billingStatus: result.billingStatus }))
     })()
   }
 
@@ -1248,7 +1257,10 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
           push(encoder.encode(`data: ${JSON.stringify({ error: { message: str(result.error) || "VibeX 免费通道调用失败", type: "vibex_free_channel_error", code: result.code ?? null } })}\n\n`))
         } else {
           const finalText = str(result.text)
-          if (!finalText && !pushedBuffer) {
+          const parsedActions = Array.isArray(actions) && actions.length > 0 ? [parseToolAction(finalText || pushedBuffer, actions)].filter(Boolean) : []
+          if (parsedActions.length > 0) {
+            for (const data of toolCallSseResponse({ model, actions: parsedActions, usage: openAiUsage(result.usage), id }).body) push(data)
+          } else if (!finalText && !pushedBuffer) {
             // 空内容：未提交 → 502 empty_content；已提交 → SSE error 帧
             errored = true
             if (!committed) {
