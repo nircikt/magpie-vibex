@@ -204,7 +204,9 @@ export function createVibexPlugin(options = {}, fetchImpl) {
         try {
           const store = readStore(options.directory)
           const keys = accountKeys(store)
-          if (keys.length > 0) includeFree = keys.some((key) => Boolean(readCredential(store[key]).webToken))
+          // 1.5.0：provider.models 是全局目录，不按账号过滤。只能用 every：
+          // 只要有一个纯 API Key 账号，全局展开 free-* 就会让那个账号选中后必 404。
+          if (keys.length > 0) includeFree = keys.every((key) => Boolean(readCredential(store[key]).webToken))
         } catch {
           // 账号库读不到（权限/形状异常）按首装处理，宁可多列也不让卡片空掉。
         }

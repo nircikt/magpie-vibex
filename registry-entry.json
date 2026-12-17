@@ -1,12 +1,12 @@
 {
   "name": "VibeX",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "registryName": "VibeX（RunningHub）",
-  "oneLiner": "VibeX（RunningHub）对话 provider：网关模型、免费编码模型、本机工具桥、浏览器登录与额度卡片",
+  "oneLiner": "VibeX（RunningHub）对话 provider：网关模型、免费编码模型、浏览器登录与额度卡片",
   "provider": "vibex",
   "repo": "nircikt/magpie-vibex",
   "install": "magpie plugin add github:nircikt/magpie-vibex",
   "categories": ["llm"],
   "auth": ["一键导入本机登录态", "RunningHub SSO 自动完成", "粘贴 Rh-Accesstoken", "粘贴 RunningHub API Key"],
-  "notes": "1.4.1 修复 free-* 免费通道读不懂上下文和无法使用宿主本机工具的问题：免费通道保留多轮上下文与工具结果，并把模型意图转换为标准 tool_calls，由 Magpie 执行本机操作。项目、源码、发布、生图生视频等功能请在 VibeX / RunningHub 网页操作。"
+  "notes": "1.5.0 删除免费通道文本工具桥：free-* 明确不支持 tools/response_format，携带时返回 400；上下文按 60k 字符预算反推为 30k token；修复工具回灌、残缺 tool_calls 与 SSE 空正文/长行边界。项目、源码、发布、生图生视频等功能请在 VibeX / RunningHub 网页操作。"
 }

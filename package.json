@@ -1,7 +1,7 @@
 {
   "name": "magpie-vibex",
-  "version": "1.4.1",
-    "description": "VibeX (RunningHub) for magpie: RunningHub LLM gateway models + free coding chat models, one-click site login, quota card, and host tool bridge for local file/command tools",
+  "version": "1.5.0",
+  "description": "VibeX (RunningHub) for magpie: RunningHub LLM gateway models + free coding chat models, one-click site login and quota card",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

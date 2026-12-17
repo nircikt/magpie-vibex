@@ -4,7 +4,7 @@
 //   输出 claude_event(stream_event/content_block_delta/text_delta)，结束认 result（done 不是结束）。
 // 铁律：token 绝不进日志/返回值；WebSocketImpl 可注入供测试。
 
-import { API, FREE_QUOTA_HINT, WEB_ORIGIN } from "./context.mjs"
+import { API, FREE_PROMPT_CHAR_BUDGET, FREE_QUOTA_HINT, WEB_ORIGIN } from "./context.mjs"
 import { decodeJwt, vibexHeaders } from "./auth.mjs"
 import { describeError, isVibexAuthFailure, num, numMs, request, str } from "./http.mjs"
 
@@ -420,7 +420,7 @@ function stripHarnessInjection(text) {
 }
 
 // 上游编码智能体对 prompt 总长有硬限（超长直接断连/报错），拍平时留出截断预算。
-const MAX_PROMPT_CHARS = 60_000
+const MAX_PROMPT_CHARS = FREE_PROMPT_CHAR_BUDGET
 const PROMPT_STYLE =
   "回答风格：直接、简洁地回答用户的问题（能用一句话就不写两句）；与编程无关的问题也照常回答，不要推销建站、不要反问。"
 
@@ -452,10 +452,22 @@ export function flattenMessagesWithMeta(messages) {
   for (let index = 0; index < list.length; index += 1) {
     const message = list[index]
     const role = str(message?.role)
-    const text = contentText(message?.content).trim()
+    let text = contentText(message?.content).trim()
+    const calls = role === "assistant" && Array.isArray(message?.tool_calls)
+      ? message.tool_calls.filter((call) => call && typeof call === "object" && (str(call.id) || str(call.function?.name)))
+      : []
+    // 1.5.0：assistant 的 tool_calls 消息通常 content:null，旧版直接 continue，
+    // 工具调用名/参数/调用 id 全部丢失，回灌后模型不知道哪条结果对应哪次调用。
+    if (!text && calls.length > 0) {
+      text = calls.map((call) => {
+        const name = str(call.function?.name) || "工具"
+        const args = str(call.function?.arguments)
+        return `[调用 ${name} id=${str(call.id) || "?"} 参数=${args || "{}"}]`
+      }).join("\n")
+    }
     if (!text) continue
     if (role === "system" || role === "developer") systems.push(text)
-    else if (role === "assistant") turns.push({ role: "assistant", text })
+    else if (role === "assistant") turns.push({ role: "assistant", text, isCall: calls.length > 0 })
     else if (role === "user") {
       // 1.3.8：剥离注入内容后保留真问题（旧版整条丢弃会吞掉「真问题 + 追加 reminder」）。
       const cleaned = stripHarnessInjection(text)
@@ -466,19 +478,26 @@ export function flattenMessagesWithMeta(messages) {
     }
     else if (role === "tool" || role === "function") {
       const label = str(message?.name) || str(message?.tool_call_id) || "工具"
-      turns.push({ role: "assistant", text: `[${label} 工具结果]\n${text}` })
+      turns.push({ role: "tool", text: `[${label} 工具结果 id=${str(message?.tool_call_id) || "?"}]\n${text}` })
     }
   }
   if (systems.length === 0 && turns.length === 0) return { prompt: "", truncatedChars: 0 }
   const systemPart = systems.length > 0 ? `系统要求：\n${systems.join("\n")}` : ""
-  const history = lastUser >= 0 ? turns.slice(0, lastUser) : turns
-  const lastPart = lastUser >= 0 ? `用户：${turns[lastUser].text}` : ""
+  // 1.5.0：标准工具回灌轮是 [user, assistant(tool_calls), tool, tool]，末尾不是 user。
+  // 旧版只把 lastUser 当本轮问题，slice(0,lastUser) 把其后的工具调用/结果整段丢掉，
+  // 模型收到的还是原问题，于是反复调同一个工具。末尾有工具轮时保留全部 turns。
+  const tailTurns = lastUser >= 0 ? turns.slice(lastUser + 1) : []
+  const continuation = tailTurns.some((turn) => turn.role === "tool" || turn.isCall)
+  const history = continuation ? turns : lastUser >= 0 ? turns.slice(0, lastUser) : turns
+  const lastPart = continuation ? "" : lastUser >= 0 ? `用户：${turns[lastUser].text}` : ""
+  const followUp = continuation ? "请基于以上工具结果继续回答，直接给出最终答复。" : ""
+  const roleName = (role) => (role === "user" ? "用户" : role === "tool" ? "工具" : "助手")
   let historyPart =
     history.length > 0
-      ? `对话历史：\n${history.map((turn) => `${turn.role === "user" ? "用户" : "助手"}：${turn.text}`).join("\n")}`
+      ? `对话历史：\n${history.map((turn) => `${roleName(turn.role)}：${turn.text}`).join("\n")}`
       : ""
   let truncatedChars = 0
-  const baseBudget = MAX_PROMPT_CHARS - PROMPT_STYLE.length - systemPart.length - lastPart.length - 8
+  const baseBudget = MAX_PROMPT_CHARS - PROMPT_STYLE.length - systemPart.length - lastPart.length - followUp.length - 8
   // 截断提示本身要占位：不预留的话，拼上提示后总长又超限，下面兜底截断会把提示头切掉（实测）。
   const MARKER_RESERVE = 64
   if (historyPart && baseBudget <= 0) { truncatedChars = historyPart.length; historyPart = "" }
@@ -495,11 +514,11 @@ export function flattenMessagesWithMeta(messages) {
   const truncMarker = (n) => `[提示：对话历史超出本通道上限，已丢弃最早的 ${n} 字符]\n`
   if (truncatedChars > 0) historyPart = truncMarker(truncatedChars) + historyPart
   // 上游是「AI 写代码」智能体：不加指令会对寒暄类问题生成超长回答/拒绝回答（实测 "hi" 142 秒）
-  let out = [PROMPT_STYLE, systemPart, historyPart, lastPart].filter(Boolean).join("\n\n")
+  let out = [PROMPT_STYLE, systemPart, historyPart, lastPart, followUp].filter(Boolean).join("\n\n")
   if (out.length > MAX_PROMPT_CHARS) {
     // 1.3.2（P1）：原来从**头部**切 out.slice(0, MAX) —— 被切掉的正是末尾的「用户：<本轮问题>」，
     // 模型于是答的是上一轮（system 很大时必现）。正确优先级：先丢历史，再压 system，本轮问题永远留。
-    const tail = [systemPart, lastPart].filter(Boolean).join("\n\n")
+    const tail = [systemPart, lastPart, followUp].filter(Boolean).join("\n\n")
     const room = MAX_PROMPT_CHARS - PROMPT_STYLE.length - tail.length - 4
     let keepHistory = ""
     if (room > 0 && historyPart) {
@@ -781,6 +800,15 @@ async function runOnce({
     let lastErrorMessage = ""
     // 1.3.4：解析不了的帧计数（二进制/非 JSON）。静默丢弃会让「上游改协议」表现为一直无输出。
     let unparsedFrames = 0
+    // 1.5.0：协议漂移诊断——坏帧/未知 type 不再完全静默，保留最近原始帧供调试。
+    const unknownTypes = new Set()
+    const rawFrameRing = []
+    const noteRawFrame = (raw) => {
+      const text = typeof raw === "string" ? raw : str(raw)
+      if (!text) return
+      rawFrameRing.push(text.slice(0, 500))
+      if (rawFrameRing.length > 8) rawFrameRing.shift()
+    }
 
     const onAbort = () => cancelOut("已取消", "aborted")
 
@@ -844,6 +872,8 @@ async function runOnce({
         if (value.promptSent === undefined) value.promptSent = promptSent
         // 1.3.4：坏帧计数随失败结果交给上层（诊断用；成功回合不带无关字段）
         if (unparsedFrames > 0 && value.unparsedFrames === undefined) value.unparsedFrames = unparsedFrames
+        if (unknownTypes.size > 0 && value.unknownTypes === undefined) value.unknownTypes = [...unknownTypes].slice(0, 20)
+        if (rawFrameRing.length > 0 && value.rawFrames === undefined) value.rawFrames = rawFrameRing.slice()
         // 1.3.7：prompt 已发出后的任何失败（含 onclose/超时，不只 error 帧）都通知上层取消 role 宽限——
         // 否则容器部署中 WS 以 1002 关闭（无 error 帧）时宽限 3s 到点提交 200，桥内退避重连最终失败
         // 只能走 SSE error 帧，真实 503 被吞、网关无法 failover、探测假 ✓。
@@ -1206,6 +1236,10 @@ async function runOnce({
         return
       }
       // pong / history_start / history_user / history_end / done：忽略。done 不是本轮结束标志。
+      if (type && !["ping", "pong", "history_start", "history_user", "history_end", "done"].includes(type)) {
+        unknownTypes.add(type)
+        noteRawFrame(JSON.stringify(frame))
+      }
     }
 
     function parseFrame(raw) {
@@ -1214,6 +1248,7 @@ async function runOnce({
         frame = JSON.parse(raw)
       } catch {
         unparsedFrames += 1
+        noteRawFrame(raw)
         return
       }
       handleFrame(frame)

@@ -8,7 +8,6 @@ import { resolveChatKey } from "./rh-key.mjs"
 import { ensureFreshWeb } from "./renew.mjs"
 import { readSession, writeSession } from "./session.mjs"
 import { accountSession, currentCredential } from "./store.mjs"
-import { bridgeMessages, parseToolAction, toolCallJsonResponse, toolCallSseResponse } from "./tool-bridge.mjs"
 import { codingChat } from "./ws-bridge.mjs"
 
 // 目录缓存的三种状态（照生产插件惯例）：成功 10 分钟、失败 30 秒、同区域并发去重。
@@ -226,7 +225,7 @@ function jsonResponse(status, payload, extraHeaders = {}) {
 // 上游回个永不结束的 body 就能把整次请求挂死。到点取消底层 body，避免连接/计费继续跑。
 // 返回 null = 超时/读取出错/被取消（调用方据此回 504/502，绝不把中途断流伪装成 200 空成功）；
 // 返回字符串 = 正常读完（含合法空体 ""）。
-async function readCappedText(response, ms, signal) {
+async function readCappedText(response, ms, signal, maxBytes = 8 * 1024 * 1024) {
   const body = response.body
   // 用 reader 而不是 response.text()：text() 会锁住流，超时后再 body.cancel() 会因「已锁定」抛错，
   // 底层流根本取消不掉（连接/计费继续跑）。reader.cancel() 才能真正关掉上游。
@@ -258,6 +257,7 @@ async function readCappedText(response, ms, signal) {
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let out = ""
+  let bytes = 0
   let timer = null
   let timedOut = false
   const guard = new Promise((resolve) => {
@@ -289,6 +289,16 @@ async function readCappedText(response, ms, signal) {
         return null
       }
       if (chunk.done) break
+      bytes += Number(chunk.value?.byteLength ?? chunk.value?.length ?? 0)
+      if (bytes > maxBytes) {
+        // 1.5.0：旧版只有时间上限，快速无限流会把整段 body 累进内存。
+        try {
+          await reader.cancel()
+        } catch {
+          // 已关流
+        }
+        return null
+      }
       out += decoder.decode(chunk.value, { stream: true })
     }
     out += decoder.decode()
@@ -464,8 +474,8 @@ async function normalizeGatewayResponse(response, wantsStream, idleTimeoutMs, si
     // 对齐 mCloud BUG #231 同款）——有 reasoning 就不算空正文，否则思考模型被误判 502 并被宿主 failover。
     if (Array.isArray(json.choices)) {
       const m = json.choices[0]?.message ?? {}
-      const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
-      if (!str(m.content) && !hasTools && !reasoningTextOf(m)) {
+      const hasTools = usableToolCalls(m).length > 0
+      if (!str(m.content) && !hasTools && !hasReasoning(m)) {
         return jsonResponse(502, { error: { message: "VibeX 网关返回空正文（empty_content）", type: "vibex_gateway_empty" } }, { "X-Magpie-Sign-In": "kept" })
       }
     }
@@ -477,14 +487,28 @@ function reasoningTextOf(message) {
   return str(message?.reasoning_content) || str(message?.reasoning) || str(message?.reasoning_text)
 }
 
+// AG8：reasoning_details 是数组，空正文判据不能只认 reasoning_content 字符串。
+function hasReasoning(message) {
+  if (reasoningTextOf(message)) return true
+  return Array.isArray(message?.reasoning_details) && message.reasoning_details.length > 0
+}
+
+// AG1：残缺槽位 [null] / [{}] / [{function:5}] 不算工具调用；三路径共用同一判据。
+function usableToolCalls(message) {
+  const calls = message?.tool_calls
+  if (!Array.isArray(calls)) return []
+  return calls.filter((call) => Boolean(call && typeof call === "object" && (str(call.id) || str(call.function?.name))))
+}
+
 // 合法 JSON 完成体 → SSE chunk 序列（保留 tool_calls/usage，空正文不造假成功）。
 function sseFromGatewayCompletion(json) {
   const encoder = new TextEncoder()
   const choice = json.choices?.[0] ?? {}
   const message = choice.message ?? {}
   // R5/N6：空正文（无 content 且无 tool_calls）不折成 role+stop 空 SSE 假成功 → 502 empty_content。
-  const hasTools = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
-  if (!str(message.content) && !hasTools && !reasoningTextOf(message)) {
+  const calls = usableToolCalls(message)
+  const hasTools = calls.length > 0
+  if (!str(message.content) && !hasTools && !hasReasoning(message)) {
     return jsonResponse(502, { error: { message: "VibeX 网关返回空正文（empty_content）", type: "vibex_gateway_empty" } }, { "X-Magpie-Sign-In": "kept" })
   }
   const id = str(json.id) || `chatcmpl-vibex-${Date.now().toString(36)}`
@@ -497,12 +521,14 @@ function sseFromGatewayCompletion(json) {
     )
   frames.push(chunk({ role: "assistant", content: "" }))
   const reasoning = reasoningTextOf(message)
-  if (reasoning) frames.push(chunk({ reasoning_content: reasoning }))
+  const details = Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0 ? message.reasoning_details : null
+  if (reasoning || details) frames.push(chunk({ ...(reasoning ? { reasoning_content: reasoning } : {}), ...(details ? { reasoning_details: details } : {}) }))
   if (str(message.content)) frames.push(chunk({ content: str(message.content) }))
-  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-    frames.push(chunk({ tool_calls: message.tool_calls.map((call, index) => ({ index, ...call })) }))
+  if (hasTools) {
+    frames.push(chunk({ tool_calls: calls.map((call, index) => ({ index, ...call })) }))
   }
-  const finish = str(choice.finish_reason) || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0 ? "tool_calls" : "stop")
+  // AG2：有可用工具调用时 finish_reason 必须是 tool_calls，空串也不能原样输出。
+  const finish = hasTools ? "tool_calls" : str(choice.finish_reason) || "stop"
   frames.push(chunk({}, finish, json.usage ? { usage: json.usage } : {}))
   frames.push(encoder.encode("data: [DONE]\n\n"))
   const stream = new ReadableStream({
@@ -578,10 +604,66 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
       ;(async () => {
         let tail = ""
         let sawDone = false
+        let sawPayload = false
+        let sawError = false
+        let dataLineOpen = false
+        let linePrefix = ""
+        let payloadCarry = ""
+        // BA7/空正文同口径：SSE 200 只有 role/stop/[DONE] 时不能记成功。
+        const PAYLOAD_RE = /"(?:content|reasoning_content)"\s*:\s*"(?:\\.|[^"\\])+"|"tool_calls"\s*:\s*\[\s*\{/u
+        const ERROR_RE = /"(?:error|type)"\s*:\s*"(?:[^"]*error[^"]*|vibex_[^"]*)"|event:\s*error/u
+        const trackDataLine = (decoded) => {
+          let renew = false
+          for (const char of decoded) {
+            if (char === "\n" || char === "\r") {
+              linePrefix = ""
+              dataLineOpen = false
+              continue
+            }
+            if (linePrefix.length < 5) {
+              linePrefix += char
+              if (linePrefix === "data:") {
+                dataLineOpen = true
+                renew = true
+              }
+            } else if (dataLineOpen) {
+              renew = true
+            }
+          }
+          if (renew) arm()
+        }
+        const noteLine = (line) => {
+          const match = /^data:[ \t]*(.*)$/u.exec(line)
+          if (!match) return
+          const payload = match[1].trim()
+          if (!payload || payload === "[DONE]") return
+          try {
+            const frame = JSON.parse(payload)
+            const choice = frame?.choices?.[0]
+            const delta = choice?.delta ?? choice?.message ?? {}
+            if (str(delta.content) || str(delta.reasoning_content) || usableToolCalls(delta).length > 0) sawPayload = true
+            if (frame?.error || frame?.type === "error") sawError = true
+          } catch {
+            // 上游偶发坏帧：用正则兜底，避免把已到达的正文误判成空。
+            if (PAYLOAD_RE.test(payload)) sawPayload = true
+            if (ERROR_RE.test(payload)) sawError = true
+          }
+        }
+        const notePayload = (decoded) => {
+          payloadCarry += decoded
+          const lines = payloadCarry.split(/\r\n|\r|\n/u)
+          payloadCarry = lines.pop() ?? ""
+          for (const line of lines) noteLine(line)
+          if (payloadCarry.length > 1024 * 1024) payloadCarry = payloadCarry.slice(-8192)
+          if (!sawPayload && PAYLOAD_RE.test(payloadCarry)) sawPayload = true
+          if (!sawError && ERROR_RE.test(payloadCarry)) sawError = true
+        }
         try {
           while (!closed) {
             const { done, value } = await reader.read()
             if (done) {
+              // 处理没有以换行结束的最后一行（如折叠 SSE/EOF）。
+              notePayload("\n")
               // R19：块尾不是行尾；只在真正 EOF 才承认无换行的完整 DONE 行。
               if (!sawDone) sawDone = /^data:[ \t]*\[DONE\][ \t]*$/u.test(tail)
               break
@@ -590,9 +672,11 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
             const decoded = decoder.decode(value, { stream: true })
             const prefixChars = tail.length
             const text = tail + decoded
-            // 1.3.18：SSE 规范允许 CR-only 行尾——旧版只认 \n，\r 分隔的 data: 行不续期，
-            // 健康流被空闲看门狗误杀。行首锚定扩到 \r（与 DONE 识别的 [\r\n] 同口径）。
-            if (/(?:^|[\r\n])data:/u.test(text)) arm()
+            // 1.3.18：SSE 规范允许 CR-only 行尾。1.5.0：用跨 chunk 的 data 行状态续期——
+            // 旧版只看封顶 64 字符的 tail，单条 data 行超过 64 字符后行首不在 tail 里，
+            // 后续 chunk 不再 arm，健康慢流会被空闲看门狗误杀。
+            trackDataLine(decoded)
+            notePayload(decoded)
             // 1.2.1：保留最后一条不完整行（封顶 64 字符）——旧版只留 6 字符，
             // "data: [DONE]"（12 字符）跨块被截断就认不出，正常完成被误报 truncated。
             // 1.3.18：tail 边界同样认 \r——CR-only 流里旧版 tail 含前面整段 CR 行，
@@ -611,6 +695,9 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
               if (keepChars >= decoded.length) controller.enqueue(value)
               else if (keepChars > 0) controller.enqueue(encoder.encode(decoded.slice(0, keepChars)))
               sawDone = true
+              if (!sawPayload && !sawError) {
+                injectError({ error: { message: "VibeX 网关返回空正文（empty_content）", type: "vibex_gateway_empty" } })
+              }
               reader.cancel().catch(() => {})
               break
             }
@@ -626,6 +713,8 @@ function wrapGatewaySseIdle(response, idleMs, signal) {
             // 不让半截正文静默记 200（duckai BUG #165 同款截断假成功）。
             if (!sawDone) {
               injectError({ error: { message: "VibeX 网关流提前结束（未收到 [DONE]，正文可能不完整）", type: "vibex_gateway_truncated" } })
+            } else if (!sawPayload && !sawError) {
+              injectError({ error: { message: "VibeX 网关返回空正文（empty_content）", type: "vibex_gateway_empty" } })
             }
             try {
               controller.close()
@@ -1002,15 +1091,40 @@ function freeChatResponse({ model, body, init, webToken, userId, fetchImpl, fres
   if (!token) {
     return jsonResponse(404, { error: { message: "此免费模型需 VibeX 网页登录态：请一键导入本机登录态，或改用网关模型。", code: "vibex_not_logged_in" } }, { "X-Magpie-Sign-In": "kept" })
   }
+  // 1.5.0：工具桥已删除。宿主某些适配器会在能力位 false 时仍透传 tools（K18），
+  // 这里必须明确拒绝，不能静默忽略后让客户端等一个永远不会来的 tool_calls。
+  if ((Array.isArray(body.tools) && body.tools.length > 0) || (Array.isArray(body.functions) && body.functions.length > 0)) {
+    return jsonResponse(400, {
+      error: {
+        message: "free-* 免费编码模型不支持工具调用；请改用 VibeX 网关模型，或关闭本轮工具后重试。",
+        type: "invalid_request_error",
+        code: "vibex_free_tools_unsupported"
+      }
+    })
+  }
+  // free 通道只消费 messages/stream；response_format 等字段没有上游等价物，假装成功会误导客户端。
+  if (body.response_format !== undefined && body.response_format !== null) {
+    return jsonResponse(400, {
+      error: {
+        message: "free-* 免费编码模型不支持 response_format；请改用 VibeX 网关模型。",
+        type: "invalid_request_error",
+        code: "vibex_free_response_format_unsupported"
+      }
+    })
+  }
   const messages = Array.isArray(body.messages) ? body.messages : []
-  const actions = Array.isArray(body.tools) && body.tools.length > 0 ? body.tools : []
-  const bridgedMessages = bridgeMessages(messages, actions)
-  debugLog("freeChatRequest", { model, stream: body.stream === true, messages })
+  debugLog("freeChatRequest", {
+    model,
+    stream: body.stream === true,
+    messageCount: messages.length,
+    roles: messages.slice(-8).map((message) => str(message?.role)),
+    chars: messages.reduce((sum, message) => sum + contentTextLength(message?.content), 0)
+  })
   const startedAt = Date.now()
   // H4：宿主 options.timeoutMs 经 numMs() 读入（0/空串回落默认）；180s 只是缺省硬总上限（桥内另有首字节/空闲看门狗）
   const totalTimeoutMs = numMs(timeoutMs, 180_000)
   const runOnce = (tok, onDelta, onPromptSent, signal, onUpstreamError, budgetMs = totalTimeoutMs) =>
-    bridge({ token: tok, messages: bridgedMessages, providerId, signal: signal ?? init.signal, fetchImpl, timeoutMs: Math.max(1_000, budgetMs), idleTimeoutMs, firstByteMs, onDelta, onPromptSent, onUpstreamError })
+    bridge({ token: tok, messages, providerId, signal: signal ?? init.signal, fetchImpl, timeoutMs: Math.max(1_000, budgetMs), idleTimeoutMs, firstByteMs, onDelta, onPromptSent, onUpstreamError })
 
 function debugLog(kind, payload) {
   // VIBEX_DEBUG=1 时把免费通道请求写到 VIBEX_DEBUG_FILE（默认 magpie 配置目录 vibex-debug.log），排查用
@@ -1022,6 +1136,12 @@ function debugLog(kind, payload) {
   } catch {
     // 调试日志失败不影响主流程
   }
+}
+
+function contentTextLength(content) {
+  if (typeof content === "string") return content.length
+  if (!Array.isArray(content)) return 0
+  return content.reduce((sum, part) => sum + (typeof part === "string" ? part.length : str(part?.text).length), 0)
 }
 
 // 错误码分层（skill §1 铁律 7）：模型级错误用 403/404 只搁置该模型；
@@ -1098,11 +1218,6 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
       debugLog("freeChatResult", { ok: result.ok, ms: Date.now() - startedAt, textLen: str(result.text).length, error: result.ok ? undefined : str(result.error) })
       if (!result.ok) return freeErrorResult(result)
       const text = str(result.text)
-      if (!text && !(Array.isArray(actions) && actions.length > 0)) return freeErrorResult(EMPTY_RESULT)
-      const parsedActions = Array.isArray(actions) && actions.length > 0
-        ? [parseToolAction(text, actions)].filter(Boolean)
-        : []
-      if (parsedActions.length > 0) return toolCallJsonResponse({ model, actions: parsedActions, usage: openAiUsage(result.usage), id })
       if (!text) return freeErrorResult(EMPTY_RESULT)
       return jsonResponse(200, completionPayload({ id, model, text, usage: result.usage, truncated: result.truncated, truncatedChars: result.truncatedChars, chargedPoints: result.chargedPoints, billingStatus: result.billingStatus }))
     })()
@@ -1257,10 +1372,7 @@ const EMPTY_RESULT = { ok: false, error: "VibeX 免费通道返回空内容（em
           push(encoder.encode(`data: ${JSON.stringify({ error: { message: str(result.error) || "VibeX 免费通道调用失败", type: "vibex_free_channel_error", code: result.code ?? null } })}\n\n`))
         } else {
           const finalText = str(result.text)
-          const parsedActions = Array.isArray(actions) && actions.length > 0 ? [parseToolAction(finalText || pushedBuffer, actions)].filter(Boolean) : []
-          if (parsedActions.length > 0) {
-            for (const data of toolCallSseResponse({ model, actions: parsedActions, usage: openAiUsage(result.usage), id }).body) push(data)
-          } else if (!finalText && !pushedBuffer) {
+          if (!finalText && !pushedBuffer) {
             // 空内容：未提交 → 502 empty_content；已提交 → SSE error 帧
             errored = true
             if (!committed) {

@@ -77,3 +77,11 @@ export const BALANCE_HINT =
 // 免费额度耗尽的统一文案（N5/A3）：必须同时命中网关 creditWords（余额/充值）与 brokeWords（余额不足），
 // 否则 429 会被网关按 failRate 指数重试放大。「额度」「重置」都不在网关词表里，别只写它们。
 export const FREE_QUOTA_HINT = "今日免费额度已用完（账户余额不足），明天 0 点重置，或切 pro 档充值继续使用"
+
+// 免费 app-ws 通道的 prompt 硬上限（ws-bridge 实测超长会断连/报错）。
+// 对外 limit.context 必须由这个字符预算反推，不能直接照抄上游网关的 1M token 目录值：
+// 宿主按 limit.context 决定何时压缩，声明 1M 会让 agent 永不压缩，实际 60k 字符就撞墙。
+export const FREE_PROMPT_CHAR_BUDGET = 60_000
+// 保守系数：中文约 1.5 字符/token，英文约 4；取 2 保证声明值不会被实际 token 数反超。
+export const FREE_CONTEXT_CHARS_PER_TOKEN = 2
+export const FREE_CONTEXT_TOKENS = Math.floor(FREE_PROMPT_CHAR_BUDGET / FREE_CONTEXT_CHARS_PER_TOKEN)

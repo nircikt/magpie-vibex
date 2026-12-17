@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## 1.5.0 — 2026-12-18
+
+**删除免费通道文本工具桥，修协议解析、上下文声明与流式收口。**
+
+### 移除
+
+- 删除 `src/tool-bridge.mjs`：不再把宿主 `tools` 注入系统提示，也不再把模型输出的文本 JSON 伪装成客户端 `tool_calls`。
+- 删除工具桥测试 `tests/tool-bridge.test.mjs`。
+- `free-*` 现在对 `tools`/`functions` 和 `response_format` 明确返回 400，不再静默忽略或假装成功。
+
+### 修复
+
+- `flattenMessagesWithMeta` 保留工具回灌轮：`[user, assistant(tool_calls), tool, tool]` 不再丢掉 assistant 调用与全部工具结果；序列化调用 id、工具名、参数与结果对应关系。
+- 免费模型 `limit.context` 由 60,000 字符 prompt 预算 ÷ 保守系数反推为 30,000，避免宿主按 1M 永不压缩后静默截断。
+- AG1/AG8：残缺 `tool_calls`（`[null]`/`[{}]`/`[{function:5}]`）不再算“有回答”；`reasoning_details` 数组计入真实产出。
+- AG2：存在可用工具调用时 `finish_reason` 统一为 `tool_calls`，空串不再原样透传。
+- SSE 空闲看门狗用跨 chunk 的 data 行状态续期，超长单行不再被 64 字符 tail 误杀。
+- SSE 200 只有 role/stop/`[DONE]` 时注入 `vibex_gateway_empty` 错误帧，与 JSON 空正文 502 同口径。
+- `readCappedText` 增加 8 MiB 字节上限，防止快速无限流把 body 全量累进内存。
+- WS 坏帧/未知 type 保留最近原始帧与类型集合，成功/失败结果都可诊断协议漂移。
+- `VIBEX_DEBUG=1` 不再把完整对话写盘，只记录角色、消息数与字符数。
+- `provider.models` 的 `free-*` 可见性由 `some` 改为 `every`，避免混合账号选中后必 404。
+
+### 验证
+
+全量回归见 `node --test "tests/*.test.mjs"`；`node scripts/check.mjs` 必须离线 PASS。
+
 ## 1.4.1 — 2026-12-16
 
 ### 修复
