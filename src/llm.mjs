@@ -1,9 +1,10 @@
 import { appendFileSync } from "node:fs"
-import { BALANCE_HINT, DEFAULT_REGION, FALLBACK_MODELS, FREE_QUOTA_HINT, LLM_REGIONS, TEXT_ONLY } from "./context.mjs"
+import { BALANCE_HINT, DEFAULT_REGION, FALLBACK_MODELS, LLM_REGIONS, TEXT_ONLY } from "./context.mjs"
 import { bizCodeOf, credentialKind, jwtSubject, newerWebToken, verifyWebToken } from "./auth.mjs"
+import { freeFailurePlan } from "./errors.mjs"
 import { num, numMs, pickFetch, request, str } from "./http.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
-import { FREE_CODING_MODELS, isFreeCodingModel } from "./models.mjs"
+import { freeModelEntry, isFreeCodingModel } from "./models.mjs"
 import { resolveChatKey } from "./rh-key.mjs"
 import { ensureFreshWeb } from "./renew.mjs"
 import { readSession, writeSession } from "./session.mjs"
@@ -1083,7 +1084,7 @@ function sseResponse(chunks) {
 
 /** 免费编码通道：app-ws → OpenAI 响应（流式/非流式都支持） */
 function freeChatResponse({ model, body, init, webToken, userId, fetchImpl, freshWebToken, bridge = codingChat, timeoutMs, idleTimeoutMs, firstByteMs }) {
-  const entry = FREE_CODING_MODELS.find((item) => item.id === model)
+  const entry = freeModelEntry(model)
   const providerId = entry?.upstreamProviderId ?? model
   const id = `chatcmpl-vibex-${Date.now().toString(36)}`
   const token = webToken
@@ -1109,6 +1110,15 @@ function freeChatResponse({ model, body, init, webToken, userId, fetchImpl, fres
         message: "free-* 免费编码模型不支持 response_format；请改用 VibeX 网关模型。",
         type: "invalid_request_error",
         code: "vibex_free_response_format_unsupported"
+      }
+    })
+  }
+  if (Number(body.n) > 1) {
+    return jsonResponse(400, {
+      error: {
+        message: "free-* 免费编码模型一次只支持 n=1；请改用 VibeX 网关模型。",
+        type: "invalid_request_error",
+        code: "vibex_free_n_unsupported"
       }
     })
   }
@@ -1147,43 +1157,12 @@ function contentTextLength(content) {
 // 错误码分层（skill §1 铁律 7）：模型级错误用 403/404 只搁置该模型；
 // 网络/容器/超时/回合锁用 503 + kept 不标账号坏；真鉴权失败才 401；额度 429。
 function freeErrorResult(result) {
-  const msg = str(result.error) || "VibeX 免费通道调用失败"
-  const code = result.code ?? null
-  const body = { error: { message: str(result.hint) ? `${msg} · ${result.hint}` : msg, type: "vibex_free_channel_error", code } }
-  // 1.3.2：原来是大写敏感，上游若回小写 quota_exceeded / token_limit 就会掉到 502（触发 failover+重试）。
-  if (result.reason === "quota" || /quota|token_limit|budget|余额|额度/iu.test(msg)) {
-    // N5/A3：文案必须同时命中网关 creditWords+brokeWords（余额不足/充值），否则 429 被按 failRate 指数重试。
-    if (!/余额不足/u.test(msg)) body.error.message = `${msg} · ${FREE_QUOTA_HINT}`
-    return jsonResponse(429, body, { "Retry-After": "60" })
-  }
-  if (result.reason === "busy") {
-    // N1：app 回合锁等待超上限 / 免费通道串行排队超时 → 503+kept（瞬时，不标账号坏，也不误判额度/配额）。
-    return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" })
-  }
-  if (/MODEL_UNSUPPORTED|LLM_PROVIDER_INVALID|MODEL_NOT|FREE_PROJECT_LIMIT_REACHED/u.test(msg)) {
-    return jsonResponse(404, body, str(result.hint) ? { "X-Magpie-Sign-In": "kept" } : undefined) // 模型级/项目数上限：只搁置该模型，不当瞬时 503 退避
-  }
-  if (/CONTENT_POLICY|SECRET_.*BLOCKED|POLICY_BLOCKED/u.test(msg)) {
-    return jsonResponse(403, body) // 模型级内容拦截
-  }
-  // 1.3.7：401 用词边界——裸子串会把「code 1401 / 4010 / id 含 401」的瞬时断连误判成鉴权失败，
-  // 宿主据此标记整个账号 sign-in expired 并 failover（应 503+kept）。
-  if (result.reason === "auth" || /\b401\b|TOKEN_INVALID|令牌无效|未登录/u.test(msg)) {
-    return jsonResponse(401, body)
-  }
-  if (result.reason === "aborted") {
-    // 用户取消是 499，不是失败（契约 §4：别当 502/503 触发 failover）。
-    return jsonResponse(499, body, { "X-Magpie-Sign-In": "kept" })
-  }
-  if (result.reason === "closed" || result.reason === "network" || result.reason === "timeout" || /DEPLOY_ERROR|code 1002|SOURCE_TURN_RUNNING|SOURCE_SESSION_ACTIVE|超时|连接已关闭/u.test(msg)) {
-    return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" }) // 瞬时：不标账号坏
-  }
-  // 1.3.5：上游 error 帧 / result.is_error 常带非常规 code（如「服务端错误 (WHATEVER)」），
-  // 旧版掉到 502 → 宿主把模型判坏并指数重试，与「容器/服务端瞬时故障用 503+kept」的约定相悖。
-  if (["server", "result", "meta", "switch", "no_apps"].includes(str(result.reason))) {
-    return jsonResponse(503, body, { "X-Magpie-Sign-In": "kept" })
-  }
-  return jsonResponse(502, body)
+  const plan = freeFailurePlan(result)
+  return jsonResponse(
+    plan.status,
+    { error: { message: plan.message, type: "vibex_free_channel_error", code: plan.code ?? null } },
+    plan.headers
+  )
 }
 
 

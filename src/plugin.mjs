@@ -4,9 +4,9 @@ import { str } from "./http.mjs"
 import { createLoader, fetchCatalog } from "./llm.mjs"
 import { pickBrowserToken } from "./local-import.mjs"
 import { methodsHook, optionApiKey } from "./methods.mjs"
-import { configureProvider, freeCodingEntries, loadModels, modelEntries } from "./models.mjs"
+import { configureProvider, discoverFreeModels, freeCodingEntries, loadModels, modelEntries } from "./models.mjs"
 import { ensureFreshWeb, startKeepalive } from "./renew.mjs"
-import { accountSession, accountKeys, readCredential, readStore } from "./store.mjs"
+import { accountSession, accountKeys, currentCredential, readCredential, readStore } from "./store.mjs"
 import { usageHook } from "./usage.mjs"
 
 const FELL_BACK = Symbol.for("magpie.fellBack")
@@ -210,8 +210,17 @@ export function createVibexPlugin(options = {}, fetchImpl) {
         } catch {
           // 账号库读不到（权限/形状异常）按首装处理，宁可多列也不让卡片空掉。
         }
+        let freeModels
+        try {
+          const credential = currentCredential(options.directory)
+          if (includeFree && credential?.webToken) {
+            freeModels = await discoverFreeModels({ token: credential.webToken, fetchImpl: doFetch, timeoutMs: 2_500 })
+          }
+        } catch {
+          // 目录发现失败回退静态表，不阻断模型列表
+        }
         const entries = {
-          ...(includeFree ? freeCodingEntries(region) : {}),
+          ...(includeFree ? freeCodingEntries(region, freeModels?.length ? freeModels : undefined) : {}),
           ...modelEntries({ models: catalog, region })
         }
         // 目录失败回退时打标：宿主不把兜底当权威目录（契约 §P4.1）。

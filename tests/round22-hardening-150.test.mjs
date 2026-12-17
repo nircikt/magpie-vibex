@@ -94,6 +94,17 @@ test("免费通道 response_format 明确 400，不假装成功", async () => {
   assert.equal((await response.json()).error.code, "vibex_free_response_format_unsupported")
 })
 
+test("免费通道 n>1 明确 400", async () => {
+  const loader = createLoader({ directory: scratch, bridge: async () => ({ ok: true, text: "ok" }) })
+  const auth = await loader()
+  const response = await auth.fetch("https://llm.runninghub.cn/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "free-deepseek-v4.1-flash", n: 2, messages: [{ role: "user", content: "hi" }] })
+  })
+  assert.equal(response.status, 400)
+  assert.equal((await response.json()).error.code, "vibex_free_n_unsupported")
+})
+
 test("工具回灌轮保留 assistant tool_calls 与全部 tool 结果，不再只发原问题", () => {
   const prompt = flattenMessages([
     { role: "user", content: "read A and B" },

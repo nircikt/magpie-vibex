@@ -1,5 +1,6 @@
-import { DEFAULT_REGION, FREE_CONTEXT_TOKENS, PROVIDER_SDK, TEXT_ONLY, LLM_REGIONS } from "./context.mjs"
-import { bizCodeOf } from "./auth.mjs"
+import { API, DEFAULT_REGION, FREE_CONTEXT_TOKENS, PROVIDER_SDK, TEXT_ONLY, LLM_REGIONS } from "./context.mjs"
+import { bizCodeOf, vibexHeaders } from "./auth.mjs"
+import { num, request, str } from "./http.mjs"
 import { fetchCatalog, regionBase } from "./llm.mjs"
 
 // 站内编码模型（lite 档）：走 VibeX 的 app-ws 通道，吃每日免费加权额度，不扣钱。
@@ -16,8 +17,93 @@ export const FREE_CODING_MODELS = [
   { id: "free-doubao-2.1-pro", name: "Free·Doubao 2.1 Pro（1×）", context: FREE_CONTEXT_TOKENS, multiplier: 1, upstreamProviderId: "0" }
 ]
 
+const FREE_REGISTRY = (globalThis.__magpieVibexFreeModels ??= new Map())
+const FREE_DISCOVERY_SLOT = "magpie.vibex.freeDiscovery"
+const freeDiscovery = globalThis[FREE_DISCOVERY_SLOT] instanceof Map ? globalThis[FREE_DISCOVERY_SLOT] : (globalThis[FREE_DISCOVERY_SLOT] = new Map())
+const FREE_DISCOVERY_TTL = 10 * 60_000
+const FREE_DISCOVERY_FAIL_TTL = 30_000
+
+export function registerFreeModels(models) {
+  for (const model of Array.isArray(models) ? models : []) {
+    if (model?.id) FREE_REGISTRY.set(str(model.id), model)
+  }
+  return [...FREE_REGISTRY.values()]
+}
+
+export function freeModelEntry(id) {
+  const key = str(id)
+  return FREE_REGISTRY.get(key) ?? FREE_CODING_MODELS.find((model) => model.id === key) ?? null
+}
+
+export function clearFreeRegistry() {
+  FREE_REGISTRY.clear()
+  freeDiscovery.clear()
+}
+
+function freeModelsFrom(json) {
+  const candidates = [json, json?.items, json?.providers, json?.data, json?.data?.items, json?.data?.providers, json?.data?.list]
+  const list = candidates.find((value) => Array.isArray(value)) ?? []
+  return list
+    .filter((item) => item && typeof item === "object")
+    .filter((item) => {
+      const tier = str(item.billing_tier ?? item.billingTier ?? item.tier).toLowerCase()
+      const id = str(item.id ?? item.provider_id ?? item.llm_provider_id ?? item.providerId)
+      return tier === "lite" || id.startsWith("free-")
+    })
+    .map((item) => {
+      const id = str(item.id ?? item.provider_id ?? item.llm_provider_id ?? item.providerId)
+      if (!id) return null
+      const multiplier = num(item.quota_token_multiplier ?? item.multiplier ?? item.rate, 1)
+      return {
+        id,
+        name: str(item.name ?? item.display_name ?? item.displayName) || id,
+        context: FREE_CONTEXT_TOKENS,
+        multiplier: multiplier > 0 ? multiplier : 1,
+        upstreamProviderId: str(item.upstream_provider_id ?? item.provider_id ?? item.llm_provider_id) || id
+      }
+    })
+    .filter(Boolean)
+}
+
+/**
+ * 从 VibeX 站内目录发现 lite 档模型；失败/空目录回退静态表。
+ * 调用方必须传网页令牌（API Key 账号没有站点目录权限）。
+ */
+export async function discoverFreeModels({ token, fetchImpl, timeoutMs = 4_000, force = false } = {}) {
+  const key = str(token).slice(-24) || "anonymous"
+  const hit = freeDiscovery.get(key)
+  if (!force && hit && Date.now() - hit.at < (hit.ok ? FREE_DISCOVERY_TTL : FREE_DISCOVERY_FAIL_TTL)) {
+    return hit.models
+  }
+  if (hit?.inflight) return hit.inflight
+  const task = (async () => {
+    const result = await request({
+      url: `${API}/llm-providers`,
+      headers: vibexHeaders(token),
+      fetchImpl,
+      timeoutMs
+    })
+    if (!result.ok) return []
+    const models = freeModelsFrom(result.json)
+    if (models.length) registerFreeModels(models)
+    return models
+  })()
+    .catch(() => [])
+    .then((models) => {
+      freeDiscovery.set(key, { at: Date.now(), ok: models.length > 0, models })
+      return models
+    })
+    .finally(() => {
+      const current = freeDiscovery.get(key)
+      if (current) delete current.inflight
+    })
+  freeDiscovery.set(key, { at: hit?.at ?? 0, ok: false, models: [], inflight: task })
+  return task
+}
+
 export function isFreeCodingModel(id) {
-  return FREE_CODING_MODELS.some((model) => model.id === String(id ?? ""))
+  const key = str(id)
+  return Boolean(freeModelEntry(key)) || key.startsWith("free-")
 }
 
 /** config() 静态表里的免费编码模型：目录拉不到时卡片里也能选到它们 */
@@ -40,10 +126,15 @@ export function freeCodingStaticTable() {
 /** 免费编码模型的目录条目（provider.models 用）：free=true 表示只消耗每日免费额度 */
 // 1.3.2：region 必须透传。原来这里是 `LLM_REGIONS[DEFAULT_REGION]`，options.region="hk" 时
 // 五个 free-* 模型仍打 cn 域名 —— HK 用户每次请求都跨域名，超时/错误各一半。
-export function freeCodingEntries(region = DEFAULT_REGION) {
+export function freeCodingEntries(region = DEFAULT_REGION, models = FREE_CODING_MODELS) {
   const entries = {}
   const base = LLM_REGIONS[region] ?? regionBase(region)
-  for (const model of FREE_CODING_MODELS) {
+  // 动态目录可能只回部分 lite 模型；静态表是兜底集合，不能被一次不完整发现覆盖掉。
+  const merged = new Map(FREE_CODING_MODELS.map((model) => [model.id, model]))
+  for (const model of Array.isArray(models) ? models : []) {
+    if (model?.id) merged.set(model.id, model)
+  }
+  for (const model of merged.values()) {
     entries[model.id] = {
       id: model.id,
       name: model.name,

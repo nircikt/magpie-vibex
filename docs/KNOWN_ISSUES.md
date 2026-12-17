@@ -6,6 +6,8 @@
 
 > **1.5.0 起免费通道不再提供文本工具桥。** `free-*` 不支持 OpenAI 工具调用：携带 `tools`/`functions` 或 `response_format` 会返回 400；需要工具请改用网关模型。免费通道对外 `limit.context` 已按 60,000 字符 prompt 预算反推为 30,000 token。
 
+> **1.6.0 起容器停机可自愈。** 平台把旧容器置为 `not_created` 时先 `/start`；10 分钟仍未恢复会自动新建项目。免费模型目录改为动态发现，失败回退静态表。
+
 ## ① 网页令牌不能调 LLM 网关
 
 - **现象**：用 VibeX 网页令牌（Rh-Accesstoken，JWT）请求 `llm.runninghub.cn/v1/chat/completions` 返回 `APIKEY_USER_NOT_FOUND`；站点接口 `/vc/api` 同一令牌 200。

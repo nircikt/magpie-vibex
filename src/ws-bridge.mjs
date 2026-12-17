@@ -6,15 +6,18 @@
 
 import { API, FREE_PROMPT_CHAR_BUDGET, FREE_QUOTA_HINT, WEB_ORIGIN } from "./context.mjs"
 import { decodeJwt, vibexHeaders } from "./auth.mjs"
+import { isQuotaText } from "./errors.mjs"
 import { describeError, isVibexAuthFailure, num, numMs, request, str } from "./http.mjs"
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { CONFIG_HOME } from "./store.mjs"
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 // 1.3.3：额度耗尽的分类只写一份 —— 同一条件有两种帧形态（error 帧 / result.is_error 帧），
 // 分开判会让其中一条落到 502，宿主把它当「模型坏了」反复指数重试。
-const QUOTA_WORDS = /FREE_LLM|QUOTA|TOKEN_LIMIT|BUDGET|额度|余额|用量已达上限|配额/iu
 function quotaClassify(text, fallbackReason = "server") {
   const body = str(text)
-  if (!QUOTA_WORDS.test(body)) return { reason: fallbackReason }
+  if (!isQuotaText(body)) return { reason: fallbackReason }
   // 把额度文案拼进 error，让网关 429 体命中 creditWords+brokeWords（failCredit 立即透传，不指数重试）
   return { reason: "quota", hint: FREE_QUOTA_HINT, error: `${body} · ${FREE_QUOTA_HINT}` }
 }
@@ -49,7 +52,8 @@ export async function fetchAppMeta({ token, fetchImpl, signal, timeoutMs } = {})
 // 因此把账号下的所有 running app 作为并行池：每个并发请求占一个 app，池空才排队。
 const APP_POOL_TTL_MS = 60_000
 // 并行 app 上限：GUI 一次并发探测 5 个模型，每个并发请求占一个 app（回合锁 1 app = 1 轮）。
-const MAX_PARALLEL_APPS = 5
+// 免费通道按 app 池并发；默认 5 与 GUI 一次探测模型数对齐，可用环境变量微调（1–10）。
+const MAX_PARALLEL_APPS = Math.min(10, Math.max(1, num(process.env.MAGPIE_VIBEX_MAX_APPS, 5)))
 const appPoolCache = (globalThis.__magpieVibexAppPool ??= new Map())
 // 1.3.11（效率）：fetchAppMetas 本身过去无缓存无单飞——resolveAppMeta 与 codingChat
 // 冷路径背靠背打两遍 GET /apps；GUI 5 并发探测实测 11 次。加 2s memo + 按账号单飞，
@@ -103,11 +107,47 @@ const WAKE_COOLDOWN_MS = 90_000
 // created_at 早于该窗口仍 not_created = 被停机的旧容器（新建冷启动一般 2-10 分钟内就绪）。
 const STALE_APP_MS = 10 * 60_000
 const WAKE_START_BUDGET_MS = 12_000
+// 停机容器 /start 后超过该窗口仍 not_created：不再永久等，自动建一个新项目。
+const STALE_REPLACE_MS = 10 * 60_000
+const STALE_WAKE_SLOT = "magpie.vibex.staleWakeAt"
+const staleWakeAt = globalThis[STALE_WAKE_SLOT] instanceof Map ? globalThis[STALE_WAKE_SLOT] : (globalThis[STALE_WAKE_SLOT] = new Map())
+const WAKE_STATE_FILE = process.env.VIBEX_WAKE_STATE || join(CONFIG_HOME, "magpie", "vibex-app-wake.json")
+let wakeStateLoaded = false
+function loadWakeState() {
+  if (wakeStateLoaded) return
+  wakeStateLoaded = true
+  if (process.env.NODE_TEST_CONTEXT && !process.env.VIBEX_WAKE_STATE) return
+  try {
+    if (!existsSync(WAKE_STATE_FILE)) return
+    const parsed = JSON.parse(readFileSync(WAKE_STATE_FILE, "utf8"))
+    const cutoff = Date.now() - 7 * 24 * 3600_000
+    for (const [key, value] of Object.entries(parsed ?? {})) {
+      if (typeof value === "number" && Number.isFinite(value) && value >= cutoff && !staleWakeAt.has(key)) staleWakeAt.set(key, value)
+    }
+  } catch {
+    // 状态文件损坏不影响主流程
+  }
+}
+function saveWakeState() {
+  if (process.env.NODE_TEST_CONTEXT && !process.env.VIBEX_WAKE_STATE) return
+  try {
+    mkdirSync(dirname(WAKE_STATE_FILE), { recursive: true })
+    const tmp = `${WAKE_STATE_FILE}.${process.pid}.tmp`
+    const cutoff = Date.now() - 7 * 24 * 3600_000
+    const state = Object.fromEntries([...staleWakeAt].filter(([, at]) => Number.isFinite(at) && at >= cutoff))
+    writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 })
+    renameSync(tmp, WAKE_STATE_FILE)
+  } catch {
+    // 写盘失败只影响跨进程自愈，不影响本次请求
+  }
+}
 
 // 测试 beforeEach 复位（globalThis 缓存与配套记录同寿命，V6）。
 export function resetAppWake() {
   appWakeInflight.clear()
   appWakeAt.clear()
+  staleWakeAt.clear()
+  wakeStateLoaded = true
 }
 
 export async function wakeStoppedApps({ token, fetchImpl, appIds } = {}) {
@@ -237,8 +277,72 @@ async function fetchAppMetasUncached({ token, fetchImpl, signal, timeoutMs } = {
       .map((a) => str(a.app_id))
       .filter(Boolean)
     if (staleIds.length) {
-      wakeStoppedApps({ token, fetchImpl, appIds: staleIds }).catch(() => {})
-      return { ok: false, error: "VibeX 项目容器已停机（not_created），已自动触发启动，冷启动约 2-10 分钟，稍后重试", reason: "busy" }
+      loadWakeState()
+      const account = accountKeyOf(token)
+      const blockedUntil = staleWakeAt.get(`${account}:blocked`) ?? 0
+      if (blockedUntil > Date.now()) {
+        return {
+          ok: false,
+          reason: "blocked",
+          error: "VibeX 账号已被限制使用免费编码能力（USER_PERMISSION_BLOCKED）；请改用网关模型，或更换账号"
+        }
+      }
+      const slot = `${account}:${staleIds[0]}`
+      const firstSeen = staleWakeAt.get(slot) ?? 0
+      let createError = ""
+      // 第一次只记录并启动；超过 10 分钟仍 not_created 说明旧容器起不来，自动建新项目。
+      if (firstSeen && Date.now() - firstSeen >= STALE_REPLACE_MS) {
+        const replaceSlot = `${account}:replace`
+        if (Date.now() - (staleWakeAt.get(replaceSlot) ?? 0) >= WAKE_COOLDOWN_MS) {
+          staleWakeAt.set(replaceSlot, Date.now())
+          saveWakeState()
+          const created = await createDefaultApp({
+            token,
+            fetchImpl,
+            timeoutMs: Math.max(5_000, Math.min(20_000, num(timeoutMs, 20_000)))
+          })
+          if (created.ok && str(created.meta?.host_ip)) {
+            staleWakeAt.delete(slot)
+            saveWakeState()
+            return { ok: true, metas: [created.meta], replaced: true }
+          }
+          if (created.ok) {
+            return {
+              ok: false,
+              error: "旧容器未恢复，已自动创建新项目；新容器部署中，稍后重试",
+              reason: "busy",
+              starting: true,
+              retryAfterMs: 15_000
+            }
+          }
+          if (created.reason === "auth") return created
+          createError = str(created.hint) || str(created.error)
+          if (/USER_PERMISSION_BLOCKED|权限.*限制|限制使用/u.test(createError)) {
+            staleWakeAt.set(`${account}:blocked`, Date.now() + 24 * 3600_000)
+            saveWakeState()
+            return {
+              ok: false,
+              reason: "blocked",
+              error: `VibeX 账号已被限制使用免费编码能力：${createError}；请改用网关模型，或更换账号`
+            }
+          }
+        }
+      } else if (!firstSeen) {
+        staleWakeAt.set(slot, Date.now())
+        saveWakeState()
+      }
+      const wake = await wakeStoppedApps({ token, fetchImpl, appIds: staleIds })
+      if (wake?.reason === "auth") return { ok: false, error: "VibeX 登录态无效或已过期", reason: "auth" }
+      const waited = Date.now() - (staleWakeAt.get(slot) ?? Date.now())
+      const etaSeconds = createError ? 600 : Math.max(30, Math.round((STALE_REPLACE_MS - waited) / 1000))
+      return {
+        ok: false,
+        error: `VibeX 项目容器已停机（not_created），已自动触发启动；预计 ${Math.ceil(etaSeconds / 60)} 分钟内恢复，超时会自动新建项目${createError ? `（自动新建失败：${createError}）` : ""}`,
+        reason: "busy",
+        starting: true,
+        retryAfterMs: 15_000,
+        etaSeconds
+      }
     }
     // 1.3.3：新建项目后几分钟内必然全部 not_created/deleting，是瞬时态（createDefaultApp 已顺手 /start）。
     // 必须带瞬时的 reason 语义。旧写法不带 reason → codingChat 回落 "meta" → llm 侧没有 meta 分支
@@ -433,6 +537,17 @@ export function flattenMessages(messages) {
   return flattenMessagesWithMeta(messages).prompt
 }
 
+// 从尾部保留 n 个字符，避免把代理对（emoji/生僻字）切成两个半个 UTF-16 单元。
+function tailChars(text, n) {
+  const value = str(text)
+  let start = Math.max(0, value.length - Math.max(0, n))
+  if (start > 0) {
+    const code = value.charCodeAt(start)
+    if (code >= 0xdc00 && code <= 0xdfff) start += 1
+  }
+  return value.slice(start)
+}
+
 // 1.3.11：把截断元数据和 prompt 一起返回，供 codingChat 透传给上游/宿主。
 // 不改 flattenMessages 的字符串签名（既有 20+ 调用方/测试依赖它）。
 export function flattenMessagesWithMeta(messages) {
@@ -506,7 +621,7 @@ export function flattenMessagesWithMeta(messages) {
     if (budget <= 0) { truncatedChars = historyPart.length; historyPart = "" }
     else {
       truncatedChars = historyPart.length - budget
-      historyPart = historyPart.slice(historyPart.length - budget) // 保留最近的历史
+      historyPart = tailChars(historyPart, budget) // 保留最近的历史
     }
   }
   // 1.3.11：截断必须可观测——旧版静默丢最旧历史，宿主按 limit.context=1M 永不压缩，
@@ -528,7 +643,7 @@ export function flattenMessagesWithMeta(messages) {
         const markerLen = truncMarker(truncatedChars).length
         const body = historyPart.slice(markerLen)
         if (room >= markerLen) {
-          const keepBody = body.slice(Math.max(0, body.length - (room - markerLen)))
+          const keepBody = tailChars(body, room - markerLen)
           // 1.3.13：第二遍额外丢弃的字符累加进 truncatedChars（旧版欠计，窄窗口实测少报 32），
           // 提示头用更新后的总数重建，prompt 内文案与元数据一致。
           truncatedChars += body.length - keepBody.length
@@ -537,7 +652,7 @@ export function flattenMessagesWithMeta(messages) {
           truncatedChars += body.length
         }
       } else {
-        keepHistory = historyPart.slice(Math.max(0, historyPart.length - room))
+        keepHistory = tailChars(historyPart, room)
         truncatedChars += historyPart.length - keepHistory.length
       }
     } else if (historyPart) {
@@ -546,7 +661,7 @@ export function flattenMessagesWithMeta(messages) {
     }
     out = [PROMPT_STYLE, keepHistory, tail].filter(Boolean).join("\n\n")
     // 连 prompt 风格 + system + 问题都放不下时，从尾部保留（问题 > 风格）
-    if (out.length > MAX_PROMPT_CHARS) out = out.slice(out.length - MAX_PROMPT_CHARS)
+    if (out.length > MAX_PROMPT_CHARS) out = tailChars(out, MAX_PROMPT_CHARS)
   }
   return { prompt: out, truncatedChars }
 }
@@ -1819,6 +1934,7 @@ export const poolInternals = {
   lastSwitch,
   freeGates,
   appCooldowns,
+  staleWakeAt,
   markCooldown,
   cooledUntil,
   putPooled,
@@ -1828,5 +1944,6 @@ export const poolInternals = {
   releaseFreeGate,
   accountKeyOf,
   POOL_MAX,
-  POOL_TTL_MS
+  POOL_TTL_MS,
+  STALE_REPLACE_MS
 }

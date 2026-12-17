@@ -1,5 +1,30 @@
 # CHANGELOG
 
+## 1.6.0 — 2026-12-18
+
+**容器自愈、动态免费模型、统一错误映射与工程化门。**
+
+### 新增
+
+- 免费容器 `/start` 后 10 分钟仍 `not_created`：自动创建新项目并复用，不再永久返回“稍后重试”。
+- 自动新建被上游 `USER_PERMISSION_BLOCKED` 拒绝时返回 403 + 明确原因，并记住 24h，避免每 10 分钟重试。
+- `discoverFreeModels()`：从 `/vc/api/llm-providers` 动态发现 `billing_tier=lite`，失败回退静态 5 条并缓存 10 分钟。
+- `src/errors.mjs` 统一错误映射：ws-bridge 只产稳定 reason，HTTP 状态/Retry-After/kept 单表决定。
+- `MAGPIE_VIBEX_MAX_APPS`（1–10）配置 app 池上限。
+- `.github/workflows/plugin-check.yml`：Node 22/24 跑离线自检、全量回归、发布一致性。
+- `scripts/verify-release.mjs`：版本/README/CHANGELOG/工具桥/工作区/远端 SHA 验收。
+- `docs/PROTOCOL-MATRIX.md`：已实测与候选未证实协议分表。
+
+### 修复
+
+- 上下文截断改用代理对安全切尾（emoji/生僻字不再被切成半个 UTF-16 单元）。
+- 动态发现的免费模型会进入 `isFreeCodingModel`/`freeModelEntry`，不依赖静态表。
+- 免费可见性仍保持 `every`，混合账号不会看到不可用 free-*。
+
+### 验证
+
+`node --test "tests/*.test.mjs"`、`node scripts/check.mjs`、`node scripts/verify-release.mjs --offline`。
+
 ## 1.5.0 — 2026-12-18
 
 **删除免费通道文本工具桥，修协议解析、上下文声明与流式收口。**
